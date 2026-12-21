@@ -41,9 +41,13 @@ const HTML_ELEMENTS: &[(&str, &str)] = &[
     ("h2", "Heading level 2"),
     ("h3", "Heading level 3"),
     ("button", "Clickable button element"),
-    ("input", "Single-line focusable text input (`value`, `oninput`, `onkeydown`, `onkeyup`, `onfocus`, `onblur`, `placeholder`)"),
-    ("textarea", "Multi-line focusable text input (`value`, `oninput`, `placeholder`)"),
-    ("select", "Focusable selection control"),
+    ("input", "Single-line focusable text input (`type`, `value`, `checked`, `disabled`, `oninput`, `onchange`, `onkeydown`, `onkeyup`, `onfocus`, `onblur`, `placeholder`)"),
+    ("checkbox", "Checkbox form control (`checked`, `disabled`, `onchange`)"),
+    ("textarea", "Multi-line focusable text input (`value`, `placeholder`, `oninput`, `disabled`)"),
+    ("select", "Focusable selection control (`value`, `disabled`, `onchange`)"),
+    ("option", "Option child of `<select>` (`value`)"),
+    ("img", "Image element loading a local asset via `src` (`width`, `height`, `border-radius`)"),
+    ("svg", "Tinted SVG icon element via `src` (`text_color`)"),
     ("section", "Semantic section container"),
     ("header", "Semantic header container"),
     ("main", "Semantic main content container"),
@@ -61,10 +65,18 @@ const BUILTIN_ATTRS: &[(&str, &str, &str, u32)] = &[
     ("oninput", "oninput={(e) -> $1}", "Input change handler (`Consumer<InputEvent>`)", KIND_EVENT),
     ("onkeydown", "onkeydown={(e) -> $1}", "Key press handler (`Consumer<KeyEvent>`)", KIND_EVENT),
     ("onkeyup", "onkeyup={(e) -> $1}", "Key release handler (`Consumer<KeyEvent>`)", KIND_EVENT),
+    ("onchange", "onchange={(e) -> $1}", "Change handler for checkbox/select (`Consumer<InputEvent>`)", KIND_EVENT),
+    ("onmouseenter", "onmouseenter={() -> $1}", "Mouse enter handler (`Runnable`)", KIND_EVENT),
+    ("onmouseleave", "onmouseleave={() -> $1}", "Mouse leave handler (`Runnable`)", KIND_EVENT),
+    ("onmousedown", "onmousedown={() -> $1}", "Mouse down handler (`Runnable`)", KIND_EVENT),
+    ("onmouseup", "onmouseup={() -> $1}", "Mouse up handler (`Runnable`)", KIND_EVENT),
     ("tabindex", "tabindex={$1}", "Focus order (`0` or positive integer; negative disables Tab focus)", KIND_PROPERTY),
-    ("disabled", "disabled", "Disables input and focus for this element", KIND_PROPERTY),
-    ("value", "value={$1}", "Controlled `<input>` value expression", KIND_PROPERTY),
-    ("placeholder", "placeholder=\"$1\"", "Placeholder text shown when `<input>` is empty", KIND_PROPERTY),
+    ("disabled", "disabled", "Disables input, click, and focus for this element", KIND_PROPERTY),
+    ("type", "type=\"$1\"", "Input type (e.g. `text`, `checkbox`)", KIND_PROPERTY),
+    ("checked", "checked={$1}", "Controlled checkbox checked state (`true`/`false`)", KIND_PROPERTY),
+    ("value", "value={$1}", "Controlled `<input>` / `<textarea>` / `<select>` / `<option>` value expression", KIND_PROPERTY),
+    ("placeholder", "placeholder=\"$1\"", "Placeholder text shown when input is empty", KIND_PROPERTY),
+    ("src", "src=\"$1\"", "Asset path resolved relative to the app assets directory", KIND_PROPERTY),
 ];
 
 const TAILWIND_CLASSES: &[(&str, &str)] = &[
@@ -266,6 +278,7 @@ pub fn completions(
             }
             items.push(plain_item(":hover", "Hover pseudo-class state in GPUI", KIND_KEYWORD));
             items.push(plain_item(":focus", "Focus pseudo-class state in GPUI", KIND_KEYWORD));
+            items.push(plain_item(":disabled", "Disabled pseudo-class state for form controls", KIND_KEYWORD));
         }
         CursorContext::InMarkupText => {
             items.push(snippet_item(
@@ -762,12 +775,29 @@ mod tests {
         assert!(has_label(&items, "onblur"), "onblur completion expected");
         assert!(has_label(&items, "onkeydown"), "onkeydown completion expected");
         assert!(has_label(&items, "onkeyup"), "onkeyup completion expected");
+        assert!(has_label(&items, "onchange"), "onchange completion expected");
+        assert!(has_label(&items, "onmouseenter"), "onmouseenter completion expected");
+        assert!(has_label(&items, "onmouseleave"), "onmouseleave completion expected");
+        assert!(has_label(&items, "onmousedown"), "onmousedown completion expected");
+        assert!(has_label(&items, "onmouseup"), "onmouseup completion expected");
         assert!(has_label(&items, "tabindex"), "tabindex completion expected");
+        assert!(has_label(&items, "type"), "type completion expected");
+        assert!(has_label(&items, "checked"), "checked completion expected");
+        assert!(has_label(&items, "disabled"), "disabled completion expected");
+        assert!(has_label(&items, "src"), "src completion expected");
+        assert!(has_label(&items, "value"), "value completion expected");
 
         let style_text = "<style>\n\n</style>";
         let style_items = completions_at(style_text, 1, 0);
         assert!(has_label(&style_items, ":hover"));
         assert!(has_label(&style_items, ":focus"));
+        assert!(has_label(&style_items, ":disabled"));
+
+        let tag_text = "<te";
+        let tag_items = completions_at(tag_text, 0, 3);
+        for tag in ["textarea", "select", "option", "img", "svg"] {
+            assert!(has_label(&tag_items, tag), "{tag} tag completion expected");
+        }
 
         let class_text = r#"<div class=""></div>"#;
         let class_offset = r#"<div class=""#.len() as u32;

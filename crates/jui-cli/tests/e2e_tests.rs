@@ -1,6 +1,9 @@
 mod support;
 
-use jui_gpui::protocol::{Command as DomCommand, EVENT_CLICK, EVENT_INPUT, EVENT_KEYDOWN};
+use jui_gpui::protocol::{
+    Command as DomCommand, EVENT_CHANGE, EVENT_CLICK, EVENT_INPUT, EVENT_KEYDOWN, EVENT_MOUSEENTER,
+};
+use jui_gpui::style::{parse_color, resolve_element_style_with_state};
 use support::{click_node, mount_inline, E2eProject};
 
 #[test]
@@ -305,3 +308,165 @@ fn inline_fixture_if_branch_unmount_releases_handlers() {
     assert!(app.arena().root_children().is_empty());
 }
 
+
+const INLINE_FORM_WIDGETS_FIXTURE: &str = r#"
+<script>
+    package demo;
+
+    boolean checked = $state(false);
+    String choice = $state("a");
+    String bio = $state("start");
+    int clicks = $state(0);
+    boolean hovered = $state(false);
+
+    void onChecked(InputEvent e) {
+        checked = "true".equals(e.value());
+    }
+
+    void onChoice(InputEvent e) {
+        choice = e.value();
+    }
+
+    void onBio(InputEvent e) {
+        bio = e.value();
+    }
+
+    void bump() {
+        clicks++;
+    }
+
+    void onHover() {
+        hovered = true;
+    }
+</script>
+
+<div class="form">
+    <input class="check" type="checkbox" checked={checked} onchange={onChecked} />
+    <select class="pick" value={choice} onchange={onChoice}>
+        <option value="a">Alpha</option>
+        <option value="b">Beta</option>
+    </select>
+    <textarea class="bio" value={bio} oninput={onBio}></textarea>
+    <button class="blocked" disabled onclick={bump}>Blocked</button>
+    <div class="hover-box" onmouseenter={onHover}>Hover</div>
+    <img class="pic" src="icons/logo.png" />
+    <svg class="icon" src="icons/check.svg" />
+    <p class="checked">{checked}</p>
+    <p class="choice">{choice}</p>
+    <p class="bio-text">{bio}</p>
+    <p class="clicks">{clicks}</p>
+    <p class="hovered">{hovered}</p>
+</div>
+
+<style>
+    .blocked:disabled { background-color: #222222; }
+</style>
+"#;
+
+#[test]
+fn inline_fixture_checkbox_select_textarea_disabled_and_pointer_events() {
+    let mut app =
+        mount_inline("FormWidgets", INLINE_FORM_WIDGETS_FIXTURE).expect("mount form fixture");
+
+    // ---- Checkbox: click/native toggle emits EVENT_CHANGE with "true"/"false" ----
+    let checkbox = app.one_by_class("check");
+    assert_eq!(app.element(checkbox).tag, "input");
+    assert_eq!(app.attr(checkbox, "type"), Some("checkbox"));
+    assert_eq!(app.attr(checkbox, "checked"), Some("false"));
+    let check_cb = app
+        .callback(checkbox, EVENT_CHANGE)
+        .expect("checkbox has onchange callback");
+    let out = app.change(check_cb, "true").expect("dispatch CHANGE true");
+    assert!(out.commands.iter().any(|c| matches!(
+        c,
+        DomCommand::SetAttr { node_id, key, value }
+            if *node_id == checkbox && key == "checked" && value == "true"
+    )));
+    assert_eq!(app.attr(checkbox, "checked"), Some("true"));
+    assert_eq!(
+        app.text_content(app.one_by_class("checked")),
+        "true"
+    );
+    let out = app.change(check_cb, "false").expect("dispatch CHANGE false");
+    assert!(out
+        .commands
+        .iter()
+        .any(|c| matches!(c, DomCommand::SetAttr { value, .. } if value == "false")));
+    assert_eq!(app.attr(checkbox, "checked"), Some("false"));
+
+    // ---- Select with <option> children emits EVENT_CHANGE with selected value ----
+    let select = app.one_by_class("pick");
+    assert_eq!(app.element(select).tag, "select");
+    assert_eq!(app.attr(select, "value"), Some("a"));
+    let options = app.find_by_tag("option");
+    assert_eq!(options.len(), 2);
+    assert_eq!(app.attr(options[0], "value"), Some("a"));
+    assert_eq!(app.text_content(options[0]), "Alpha");
+    assert_eq!(app.attr(options[1], "value"), Some("b"));
+    assert_eq!(app.text_content(options[1]), "Beta");
+    let select_cb = app
+        .callback(select, EVENT_CHANGE)
+        .expect("select has onchange callback");
+    let out = app.change(select_cb, "b").expect("dispatch select CHANGE");
+    assert!(out.commands.iter().any(|c| matches!(
+        c,
+        DomCommand::SetAttr { node_id, key, value }
+            if *node_id == select && key == "value" && value == "b"
+    )));
+    assert_eq!(app.attr(select, "value"), Some("b"));
+    assert_eq!(app.text_content(app.one_by_class("choice")), "b");
+
+    // ---- Textarea multi-line input preserves newlines ----
+    let textarea = app.one_by_class("bio");
+    assert_eq!(app.element(textarea).tag, "textarea");
+    assert_eq!(app.attr(textarea, "value"), Some("start"));
+    let bio_cb = app
+        .callback(textarea, EVENT_INPUT)
+        .expect("textarea has oninput callback");
+    let multiline = "line1\nline2\nline3";
+    let out = app.input(bio_cb, multiline).expect("dispatch multiline input");
+    assert!(out.commands.iter().any(|c| matches!(
+        c,
+        DomCommand::SetAttr { node_id, key, value }
+            if *node_id == textarea && key == "value" && value == multiline
+    )));
+    assert_eq!(app.attr(textarea, "value"), Some(multiline));
+    assert_eq!(app.text_content(app.one_by_class("bio-text")), multiline);
+
+    // ---- Disabled button is not focusable and styles via :disabled ----
+    let blocked = app.one_by_class("blocked");
+    assert_eq!(app.element(blocked).tag, "button");
+    assert_eq!(app.attr(blocked, "disabled"), Some("true"));
+    assert!(!app.arena().is_focusable(blocked));
+    let classes = app.classes(blocked).to_vec();
+    let resolved = resolve_element_style_with_state(
+        "button",
+        &classes,
+        app.attr(blocked, "style"),
+        app.arena().css_rules(),
+        false,
+        true,
+    );
+    assert_eq!(resolved.base.bg, parse_color("#222222"));
+
+    // ---- Mouse enter event registration and dispatch ----
+    let hover_box = app.one_by_class("hover-box");
+    let enter_cb = app
+        .callback(hover_box, EVENT_MOUSEENTER)
+        .expect("hover box has onmouseenter callback");
+    app.mouseenter(enter_cb).expect("dispatch MOUSEENTER");
+    assert_eq!(app.text_content(app.one_by_class("hovered")), "true");
+
+    // ---- Media element src attributes flow through to DomArena ----
+    let img = app.one_by_class("pic");
+    assert_eq!(app.element(img).tag, "img");
+    assert_eq!(app.attr(img, "src"), Some("icons/logo.png"));
+    let svg = app.one_by_class("icon");
+    assert_eq!(app.element(svg).tag, "svg");
+    assert_eq!(app.attr(svg, "src"), Some("icons/check.svg"));
+
+    assert_eq!(app.registered_count(), 5);
+    app.dispose().expect("dispose");
+    assert_eq!(app.registered_count(), 0);
+    assert!(app.arena().root_children().is_empty());
+}

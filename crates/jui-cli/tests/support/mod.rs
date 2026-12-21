@@ -454,6 +454,19 @@ pub fn mount_project(dir: impl AsRef<Path>) -> Result<E2eSession, String> {
     E2eProject::from_dir(dir).mount()
 }
 
+fn encode_line_payload(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -648,10 +661,13 @@ impl E2eSession {
     }
 
     pub fn input(&mut self, callback_id: u32, text: &str) -> Result<EventOutcome, String> {
-        if text.contains('\n') || text.contains('\r') {
-            return Err("input payload must not contain newlines".to_string());
-        }
-        self.dispatch_line(format!("INPUT {callback_id} {text}"))
+        let encoded = encode_line_payload(text);
+        self.dispatch_line(format!("INPUT {callback_id} {encoded}"))
+    }
+
+    pub fn change(&mut self, callback_id: u32, value: &str) -> Result<EventOutcome, String> {
+        let encoded = encode_line_payload(value);
+        self.dispatch_line(format!("CHANGE {callback_id} {encoded}"))
     }
 
     pub fn keydown(&mut self, callback_id: u32, key: &str) -> Result<EventOutcome, String> {
@@ -659,6 +675,22 @@ impl E2eSession {
             return Err("key payload must not contain newlines".to_string());
         }
         self.dispatch_line(format!("KEYDOWN {callback_id} {key}"))
+    }
+
+    pub fn mouseenter(&mut self, callback_id: u32) -> Result<EventOutcome, String> {
+        self.dispatch_line(format!("MOUSEENTER {callback_id}"))
+    }
+
+    pub fn mouseleave(&mut self, callback_id: u32) -> Result<EventOutcome, String> {
+        self.dispatch_line(format!("MOUSELEAVE {callback_id}"))
+    }
+
+    pub fn mousedown(&mut self, callback_id: u32) -> Result<EventOutcome, String> {
+        self.dispatch_line(format!("MOUSEDOWN {callback_id}"))
+    }
+
+    pub fn mouseup(&mut self, callback_id: u32) -> Result<EventOutcome, String> {
+        self.dispatch_line(format!("MOUSEUP {callback_id}"))
     }
 
     pub fn dispose(&mut self) -> Result<EventOutcome, String> {

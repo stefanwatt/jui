@@ -25,6 +25,11 @@ public final class Element extends Node {
     private int focusCallbackId;
     private int blurCallbackId;
     private int keyUpCallbackId;
+    private int changeCallbackId;
+    private int mouseEnterCallbackId;
+    private int mouseLeaveCallbackId;
+    private int mouseDownCallbackId;
+    private int mouseUpCallbackId;
 
     Element(int id) {
         this(id, "");
@@ -98,6 +103,10 @@ public final class Element extends Node {
         return key.toLowerCase(Locale.ROOT);
     }
 
+    private boolean isDisabledAttr() {
+        return lastAttrs.containsKey("disabled");
+    }
+
     public Element onClick(Runnable handler) {
         if (clickCallbackId != 0) {
             EventRegistry.unregister(clickCallbackId);
@@ -106,7 +115,11 @@ public final class Element extends Node {
         if (handler == null) {
             Dom.emitUnregisterEvent(id(), EventRegistry.EVENT_CLICK);
         } else {
-            clickCallbackId = EventRegistry.registerClick(handler);
+            clickCallbackId = EventRegistry.registerClick(() -> {
+                if (!isDisabledAttr()) {
+                    handler.run();
+                }
+            });
             Dom.emitRegisterEvent(id(), EventRegistry.EVENT_CLICK, clickCallbackId);
         }
         return this;
@@ -120,7 +133,11 @@ public final class Element extends Node {
         if (handler == null) {
             Dom.emitUnregisterEvent(id(), EventRegistry.EVENT_INPUT);
         } else {
-            inputCallbackId = EventRegistry.registerInput(handler);
+            inputCallbackId = EventRegistry.registerInput(e -> {
+                if (!isDisabledAttr()) {
+                    handler.accept(e);
+                }
+            });
             Dom.emitRegisterEvent(id(), EventRegistry.EVENT_INPUT, inputCallbackId);
         }
         return this;
@@ -134,7 +151,11 @@ public final class Element extends Node {
         if (handler == null) {
             Dom.emitUnregisterEvent(id(), EventRegistry.EVENT_KEYDOWN);
         } else {
-            keyDownCallbackId = EventRegistry.registerKeyDown(handler);
+            keyDownCallbackId = EventRegistry.registerKeyDown(e -> {
+                if (!isDisabledAttr()) {
+                    handler.accept(e);
+                }
+            });
             Dom.emitRegisterEvent(id(), EventRegistry.EVENT_KEYDOWN, keyDownCallbackId);
         }
         return this;
@@ -148,7 +169,11 @@ public final class Element extends Node {
         if (handler == null) {
             Dom.emitUnregisterEvent(id(), EventRegistry.EVENT_KEYUP);
         } else {
-            keyUpCallbackId = EventRegistry.registerKeyUp(handler);
+            keyUpCallbackId = EventRegistry.registerKeyUp(e -> {
+                if (!isDisabledAttr()) {
+                    handler.accept(e);
+                }
+            });
             Dom.emitRegisterEvent(id(), EventRegistry.EVENT_KEYUP, keyUpCallbackId);
         }
         return this;
@@ -162,7 +187,11 @@ public final class Element extends Node {
         if (handler == null) {
             Dom.emitUnregisterEvent(id(), EventRegistry.EVENT_FOCUS);
         } else {
-            focusCallbackId = EventRegistry.registerFocus(handler);
+            focusCallbackId = EventRegistry.registerFocus(() -> {
+                if (!isDisabledAttr()) {
+                    handler.run();
+                }
+            });
             Dom.emitRegisterEvent(id(), EventRegistry.EVENT_FOCUS, focusCallbackId);
         }
         return this;
@@ -176,8 +205,86 @@ public final class Element extends Node {
         if (handler == null) {
             Dom.emitUnregisterEvent(id(), EventRegistry.EVENT_BLUR);
         } else {
-            blurCallbackId = EventRegistry.registerBlur(handler);
+            blurCallbackId = EventRegistry.registerBlur(() -> {
+                if (!isDisabledAttr()) {
+                    handler.run();
+                }
+            });
             Dom.emitRegisterEvent(id(), EventRegistry.EVENT_BLUR, blurCallbackId);
+        }
+        return this;
+    }
+
+    public Element onChange(Consumer<InputEvent> handler) {
+        if (changeCallbackId != 0) {
+            EventRegistry.unregister(changeCallbackId);
+            changeCallbackId = 0;
+        }
+        if (handler == null) {
+            Dom.emitUnregisterEvent(id(), EventRegistry.EVENT_CHANGE);
+        } else {
+            changeCallbackId = EventRegistry.registerChange(e -> {
+                if (!isDisabledAttr()) {
+                    handler.accept(e);
+                }
+            });
+            Dom.emitRegisterEvent(id(), EventRegistry.EVENT_CHANGE, changeCallbackId);
+        }
+        return this;
+    }
+
+    public Element onMouseEnter(Runnable handler) {
+        if (mouseEnterCallbackId != 0) {
+            EventRegistry.unregister(mouseEnterCallbackId);
+            mouseEnterCallbackId = 0;
+        }
+        if (handler == null) {
+            Dom.emitUnregisterEvent(id(), EventRegistry.EVENT_MOUSEENTER);
+        } else {
+            mouseEnterCallbackId = EventRegistry.registerMouseEnter(handler);
+            Dom.emitRegisterEvent(id(), EventRegistry.EVENT_MOUSEENTER, mouseEnterCallbackId);
+        }
+        return this;
+    }
+
+    public Element onMouseLeave(Runnable handler) {
+        if (mouseLeaveCallbackId != 0) {
+            EventRegistry.unregister(mouseLeaveCallbackId);
+            mouseLeaveCallbackId = 0;
+        }
+        if (handler == null) {
+            Dom.emitUnregisterEvent(id(), EventRegistry.EVENT_MOUSELEAVE);
+        } else {
+            mouseLeaveCallbackId = EventRegistry.registerMouseLeave(handler);
+            Dom.emitRegisterEvent(id(), EventRegistry.EVENT_MOUSELEAVE, mouseLeaveCallbackId);
+        }
+        return this;
+    }
+
+    public Element onMouseDown(Runnable handler) {
+        if (mouseDownCallbackId != 0) {
+            EventRegistry.unregister(mouseDownCallbackId);
+            mouseDownCallbackId = 0;
+        }
+        if (handler == null) {
+            Dom.emitUnregisterEvent(id(), EventRegistry.EVENT_MOUSEDOWN);
+        } else {
+            mouseDownCallbackId = EventRegistry.registerMouseDown(handler);
+            Dom.emitRegisterEvent(id(), EventRegistry.EVENT_MOUSEDOWN, mouseDownCallbackId);
+        }
+        return this;
+    }
+
+    public Element onMouseUp(Runnable handler) {
+        if (mouseUpCallbackId != 0) {
+            EventRegistry.unregister(mouseUpCallbackId);
+            mouseUpCallbackId = 0;
+        }
+        if (handler == null) {
+            Dom.emitUnregisterEvent(id(), EventRegistry.EVENT_MOUSEUP);
+        } else {
+            mouseUpCallbackId = EventRegistry.registerMouseUp(handler);
+            Dom.emitRegisterEvent(id(), EventRegistry.EVENT_MOUSEUP, mouseUpCallbackId);
         }
         return this;
     }
@@ -218,6 +325,26 @@ public final class Element extends Node {
         if (keyUpCallbackId != 0) {
             EventRegistry.unregister(keyUpCallbackId);
             keyUpCallbackId = 0;
+        }
+        if (changeCallbackId != 0) {
+            EventRegistry.unregister(changeCallbackId);
+            changeCallbackId = 0;
+        }
+        if (mouseEnterCallbackId != 0) {
+            EventRegistry.unregister(mouseEnterCallbackId);
+            mouseEnterCallbackId = 0;
+        }
+        if (mouseLeaveCallbackId != 0) {
+            EventRegistry.unregister(mouseLeaveCallbackId);
+            mouseLeaveCallbackId = 0;
+        }
+        if (mouseDownCallbackId != 0) {
+            EventRegistry.unregister(mouseDownCallbackId);
+            mouseDownCallbackId = 0;
+        }
+        if (mouseUpCallbackId != 0) {
+            EventRegistry.unregister(mouseUpCallbackId);
+            mouseUpCallbackId = 0;
         }
         if (!children.isEmpty()) {
             List<Node> snapshot = new ArrayList<>(children);

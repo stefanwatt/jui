@@ -9,6 +9,11 @@ pub const EVENT_KEYDOWN: u8 = 3;
 pub const EVENT_FOCUS: u8 = 4;
 pub const EVENT_BLUR: u8 = 5;
 pub const EVENT_KEYUP: u8 = 6;
+pub const EVENT_CHANGE: u8 = 7;
+pub const EVENT_MOUSEENTER: u8 = 8;
+pub const EVENT_MOUSELEAVE: u8 = 9;
+pub const EVENT_MOUSEDOWN: u8 = 10;
+pub const EVENT_MOUSEUP: u8 = 11;
 
 /// Command opcodes.
 pub const OP_CREATE_ELEMENT: u8 = 0x01;

@@ -17,6 +17,11 @@ public final class EventRegistry {
     public static final byte EVENT_FOCUS = 4;
     public static final byte EVENT_BLUR = 5;
     public static final byte EVENT_KEYUP = 6;
+    public static final byte EVENT_CHANGE = 7;
+    public static final byte EVENT_MOUSEENTER = 8;
+    public static final byte EVENT_MOUSELEAVE = 9;
+    public static final byte EVENT_MOUSEDOWN = 10;
+    public static final byte EVENT_MOUSEUP = 11;
 
     private static int nextCallbackId = 1;
     private static final Map<Integer, Runnable> clickHandlers = new HashMap<>();
@@ -25,6 +30,8 @@ public final class EventRegistry {
     private static final Map<Integer, Runnable> focusHandlers = new HashMap<>();
     private static final Map<Integer, Runnable> blurHandlers = new HashMap<>();
     private static final Map<Integer, Consumer<KeyEvent>> keyUpHandlers = new HashMap<>();
+    private static final Map<Integer, Consumer<InputEvent>> changeHandlers = new HashMap<>();
+    private static final Map<Integer, Runnable> mouseHandlers = new HashMap<>();
 
     private EventRegistry() {}
 
@@ -76,6 +83,38 @@ public final class EventRegistry {
         return id;
     }
 
+    public static int registerChange(Consumer<InputEvent> handler) {
+        Signal.checkUiThread();
+        Objects.requireNonNull(handler, "handler");
+        int id = nextCallbackId++;
+        changeHandlers.put(id, handler);
+        return id;
+    }
+
+    public static int registerMouseEnter(Runnable handler) {
+        return registerMouse(handler);
+    }
+
+    public static int registerMouseLeave(Runnable handler) {
+        return registerMouse(handler);
+    }
+
+    public static int registerMouseDown(Runnable handler) {
+        return registerMouse(handler);
+    }
+
+    public static int registerMouseUp(Runnable handler) {
+        return registerMouse(handler);
+    }
+
+    private static int registerMouse(Runnable handler) {
+        Signal.checkUiThread();
+        Objects.requireNonNull(handler, "handler");
+        int id = nextCallbackId++;
+        mouseHandlers.put(id, handler);
+        return id;
+    }
+
     public static void unregister(int callbackId) {
         Signal.checkUiThread();
         if (callbackId == 0) {
@@ -87,6 +126,8 @@ public final class EventRegistry {
         focusHandlers.remove(callbackId);
         blurHandlers.remove(callbackId);
         keyUpHandlers.remove(callbackId);
+        changeHandlers.remove(callbackId);
+        mouseHandlers.remove(callbackId);
     }
 
     /**
@@ -132,6 +173,18 @@ public final class EventRegistry {
                         handler.accept(KeyEvent.fromPayload(payload));
                     }
                 }
+                case EVENT_CHANGE -> {
+                    Consumer<InputEvent> handler = changeHandlers.get(callbackId);
+                    if (handler != null) {
+                        handler.accept(new InputEvent(payload == null ? "" : payload));
+                    }
+                }
+                case EVENT_MOUSEENTER, EVENT_MOUSELEAVE, EVENT_MOUSEDOWN, EVENT_MOUSEUP -> {
+                    Runnable handler = mouseHandlers.get(callbackId);
+                    if (handler != null) {
+                        handler.run();
+                    }
+                }
                 default -> {
                     // Ignore unknown event types
                 }
@@ -150,7 +203,9 @@ public final class EventRegistry {
                 + keyDownHandlers.size()
                 + focusHandlers.size()
                 + blurHandlers.size()
-                + keyUpHandlers.size();
+                + keyUpHandlers.size()
+                + changeHandlers.size()
+                + mouseHandlers.size();
     }
 
     static void reset() {
@@ -161,5 +216,7 @@ public final class EventRegistry {
         focusHandlers.clear();
         blurHandlers.clear();
         keyUpHandlers.clear();
+        changeHandlers.clear();
+        mouseHandlers.clear();
     }
 }
