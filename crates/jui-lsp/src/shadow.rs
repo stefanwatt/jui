@@ -1247,11 +1247,8 @@ fn is_component_element_parent(node: Node<'_>, jui_source: &str) -> bool {
     start_tag
         .child_by_field_name("name")
         .map(|n| {
-            node_text(n, jui_source)
-                .trim()
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_uppercase())
+            let tag = node_text(n, jui_source).trim();
+            tag == "jui:boundary" || tag.chars().next().is_some_and(|c| c.is_ascii_uppercase())
         })
         .unwrap_or(false)
 }
@@ -2328,7 +2325,10 @@ mod tests {
             java.contains("(err, reset) -> onError(err, reset)"),
             "onerror lambda types must be inferred:\n{java}"
         );
-        assert!(java.contains("Snippet2<Throwable, Runnable> failed = null;"), "{java}");
+        assert!(
+            !java.contains("Snippet2<Throwable, Runnable> failed = null;"),
+            "boundary failed snippet should not emit a colliding local variable:\n{java}"
+        );
         assert!(java.contains("Throwable err = null;"), "{java}");
         assert!(java.contains("Runnable reset = null;"), "{java}");
     }

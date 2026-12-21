@@ -442,11 +442,24 @@ fn lower_await_block(node: Node<'_>, source: &str) -> Result<AwaitBlockNode, Com
         }
     }
 
+    if shorthand_then.is_some() && explicit_then.is_some() {
+        return Err(CompileError::at(
+            line,
+            1,
+            "{#await ... then ...} cannot also have an explicit {:then} clause",
+        ));
+    }
+    if shorthand_catch.is_some() && explicit_catch.is_some() {
+        return Err(CompileError::at(
+            line,
+            1,
+            "{#await ... catch ...} cannot also have an explicit {:catch} clause",
+        ));
+    }
+
     let (pending_body, then_binding, then_body, catch_binding, catch_body) =
         if let Some(then_name) = shorthand_then {
-            let catch = explicit_catch.or_else(|| {
-                shorthand_catch.map(|name| (name, top_nodes.clone()))
-            });
+            let catch = explicit_catch;
             (
                 None,
                 Some(then_name),

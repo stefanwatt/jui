@@ -273,7 +273,7 @@ pub fn completions(
         CursorContext::InTagName => {
             items.push(snippet_item(
                 "jui:boundary",
-                "jui:boundary onerror={(${1:err}, ${2:reset}) -> {$3}}>\n\t$4\n{/jui:boundary}",
+                "jui:boundary onerror={(${1:err}, ${2:reset}) -> {$3}}>\n\t$4\n</jui:boundary>",
                 "Error boundary element (catch subtree mount/effect errors and render fallback snippet)",
                 KIND_SNIPPET,
             ));

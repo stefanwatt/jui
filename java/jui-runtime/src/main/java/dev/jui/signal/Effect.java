@@ -57,7 +57,7 @@ public final class Effect implements ReactiveObserver {
         if (deferInitialRun) {
             ReactiveRuntime.enqueueDeferredEffect(this);
         } else {
-            execute();
+            execute(false);
         }
     }
 
@@ -121,11 +121,11 @@ public final class Effect implements ReactiveObserver {
         if (hasRun && !anyDependencyChanged()) {
             return false;
         }
-        execute();
+        execute(true);
         return true;
     }
 
-    private void execute() {
+    private void execute(boolean reportToBoundary) {
         if (disposed) {
             return;
         }
@@ -147,7 +147,7 @@ public final class Effect implements ReactiveObserver {
             ReactiveRuntime.swapObserver(prevObserver);
         }
         if (failure != null) {
-            if (!runOwner.reportError(failure)) {
+            if (!reportToBoundary || !runOwner.reportError(failure)) {
                 if (failure instanceof RuntimeException runtime) {
                     throw runtime;
                 }

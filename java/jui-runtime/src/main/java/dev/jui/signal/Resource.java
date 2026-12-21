@@ -4,6 +4,7 @@ import dev.jui.App;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.function.Supplier;
 
 /**
@@ -30,9 +31,28 @@ public final class Resource<T> {
 
     public Resource(Supplier<? extends CompletableFuture<T>> loader, boolean loadImmediately) {
         this.loader = Objects.requireNonNull(loader, "loader");
+        Owner owner = Signal.currentOwner();
+        if (owner != null) {
+            owner.onCleanup(this::dispose);
+        }
         if (loadImmediately) {
             reload();
         }
+    }
+
+    /**
+     * Cancels any in-flight request and ignores all future completions. Registered automatically on
+     * the enclosing reactive {@link Owner} if one is active at construction time.
+     */
+    public void dispose() {
+        Signal.checkUiThread();
+        ++requestToken;
+        CompletableFuture<T> previous = inFlight;
+        inFlight = null;
+        if (previous != null && !previous.isDone()) {
+            previous.cancel(true);
+        }
+        Signal.batch(() -> loading.set(false));
     }
 
     public static <T> Resource<T> create(Supplier<? extends CompletableFuture<T>> loader) {
@@ -64,8 +84,6 @@ public final class Resource<T> {
             previous.cancel(true);
         }
 
-        error.set(null);
-
         CompletableFuture<T> next;
         try {
             next = loader.get();
@@ -73,27 +91,29 @@ public final class Resource<T> {
                 next = CompletableFuture.completedFuture(null);
             }
         } catch (Throwable t) {
-            loading.set(false);
-            error.set(unwrap(t));
+            Throwable cause = unwrap(t);
+            Signal.batch(() -> {
+                loading.set(false);
+                error.set(cause);
+            });
             return CompletableFuture.failedFuture(t);
         }
 
         inFlight = next;
         if (next.isDone()) {
-            applyCompletion(token, next, next.isCompletedExceptionally() ? null : next.resultNow(), null, true);
+            final CompletableFuture<T> doneFuture = next;
+            Signal.batch(() -> applyCompletion(
+                    token, doneFuture, doneFuture.isCompletedExceptionally() ? null : doneFuture.resultNow(), null, true));
             return next;
         }
 
         final CompletableFuture<T> current = next;
-        loading.set(true);
-        current.whenComplete((value, failure) -> {
-            Runnable apply = () -> applyCompletion(token, current, value, failure, false);
-            if (Signal.isUiThread()) {
-                Signal.batch(apply);
-            } else {
-                App.dispatch(apply);
-            }
+        Signal.batch(() -> {
+            error.set(null);
+            loading.set(true);
         });
+        current.whenComplete((value, failure) -> App.dispatch(
+                () -> applyCompletion(token, current, value, failure, false)));
         return current;
     }
 
@@ -117,19 +137,24 @@ public final class Resource<T> {
         if (inFlight == source) {
             inFlight = null;
         }
-        if (resolved != null) {
+        final Throwable finalErr = resolved;
+        final T finalVal = resolvedValue;
+        Signal.batch(() -> {
+            if (finalErr != null) {
+                loading.set(false);
+                error.set(unwrap(finalErr));
+                return;
+            }
+            data.set(finalVal);
+            error.set(null);
             loading.set(false);
-            error.set(unwrap(resolved));
-            return;
-        }
-        data.set(resolvedValue);
-        error.set(null);
-        loading.set(false);
+        });
     }
 
     private static Throwable unwrap(Throwable err) {
         Throwable current = err;
-        while (current instanceof CompletionException && current.getCause() != null) {
+        while ((current instanceof CompletionException || current instanceof ExecutionException)
+                && current.getCause() != null) {
             current = current.getCause();
         }
         return current;

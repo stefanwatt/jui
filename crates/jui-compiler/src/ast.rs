@@ -322,6 +322,12 @@ impl RewriteEnv {
         self.snippet_vars.remove(name);
         self.snippet_params.remove(name);
         self.const_vars.remove(name);
+        self.plain_renames.remove(name);
+    }
+
+    pub fn bind_plain_var(&mut self, name: String, var: String) {
+        self.clear_template_binding(&name);
+        self.plain_renames.insert(name, var);
     }
 
     pub fn bind_each_var(&mut self, name: String, var: String) {

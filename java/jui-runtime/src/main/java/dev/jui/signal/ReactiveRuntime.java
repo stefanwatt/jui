@@ -94,8 +94,11 @@ public final class ReactiveRuntime {
             batchDepth--;
         }
         if (batchDepth == 0) {
-            flushIfNeeded();
-            drainDeferredFlushActions();
+            try {
+                flushIfNeeded();
+            } finally {
+                drainDeferredFlushActions();
+            }
         }
     }
 
@@ -117,16 +120,32 @@ public final class ReactiveRuntime {
             return;
         }
         drainingDeferredActions = true;
+        Throwable firstError = null;
         try {
             while (!deferredFlushActions.isEmpty()) {
                 List<Runnable> snapshot = new ArrayList<>(deferredFlushActions);
                 deferredFlushActions.clear();
                 for (Runnable action : snapshot) {
-                    action.run();
+                    try {
+                        action.run();
+                    } catch (Throwable t) {
+                        if (firstError == null) {
+                            firstError = t;
+                        }
+                    }
                 }
             }
         } finally {
             drainingDeferredActions = false;
+        }
+        if (firstError != null) {
+            if (firstError instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            if (firstError instanceof Error err) {
+                throw err;
+            }
+            throw new RuntimeException(firstError);
         }
     }
 
@@ -179,13 +198,13 @@ public final class ReactiveRuntime {
             }
         } finally {
             flushing = false;
+            if (batchDepth == 0) {
+                drainDeferredFlushActions();
+            }
         }
         if (ranAny) {
             // Flush DOM commands produced by user effects (no-op if nothing was queued).
             runPostFlushHook();
-        }
-        if (batchDepth == 0) {
-            drainDeferredFlushActions();
         }
     }
 

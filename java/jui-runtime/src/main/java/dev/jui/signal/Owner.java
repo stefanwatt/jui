@@ -41,22 +41,15 @@ public final class Owner implements Runnable, MountHandle {
     }
 
     /**
-     * Runs {@code fn} with this owner set as the active reactive owner. Unhandled exceptions are
-     * routed to the nearest ancestor error boundary owner.
+     * Runs {@code fn} with this owner set as the active reactive owner.
      */
     public void runWith(Runnable fn) {
         Objects.requireNonNull(fn, "fn");
         Owner prev = ReactiveRuntime.swapOwner(this);
-        Throwable failure = null;
         try {
             fn.run();
-        } catch (Throwable t) {
-            failure = t;
         } finally {
             ReactiveRuntime.swapOwner(prev);
-        }
-        if (failure != null && !reportError(failure)) {
-            rethrowUnchecked(failure);
         }
     }
 

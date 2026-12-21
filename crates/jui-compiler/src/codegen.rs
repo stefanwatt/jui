@@ -1964,7 +1964,7 @@ impl<'a> CodeGenerator<'a> {
             self.indent += 1;
             let mut then_env = env.clone();
             if let Some(binding) = &await_node.then_binding {
-                then_env.plain_renames.insert(binding.clone(), tv.clone());
+                then_env.bind_plain_var(binding.clone(), tv.clone());
             }
             self.emit_markup_list(then_body, &tp, Some(&ta), &mut then_env)?;
             self.indent -= 1;
@@ -1982,7 +1982,7 @@ impl<'a> CodeGenerator<'a> {
             self.indent += 1;
             let mut catch_env = env.clone();
             if let Some(binding) = &await_node.catch_binding {
-                catch_env.plain_renames.insert(binding.clone(), ce.clone());
+                catch_env.bind_plain_var(binding.clone(), ce.clone());
             }
             self.emit_markup_list(catch_body, &cp, Some(&ca), &mut catch_env)?;
             self.indent -= 1;

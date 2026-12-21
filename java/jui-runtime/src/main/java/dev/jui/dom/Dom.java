@@ -454,7 +454,7 @@ public final class Dom {
                 final T settledValue = value;
                 final Throwable settledError = error;
                 Signal.untracked(() -> {
-                    mountAwaitSettled(branches, token, settledValue, settledError, thenBranch, catchBranch);
+                    mountAwaitSettled(hostOwner, branches, token, settledValue, settledError, thenBranch, catchBranch);
                     return null;
                 });
                 return;
@@ -471,11 +471,17 @@ public final class Dom {
                         return;
                     }
                     Signal.untracked(() -> {
-                        if (failure != null) {
-                            mountAwaitSettled(
-                                    branches, token, null, unwrapCompletion(failure), thenBranch, catchBranch);
-                        } else {
-                            mountAwaitSettled(branches, token, value, null, thenBranch, catchBranch);
+                        try {
+                            if (failure != null) {
+                                mountAwaitSettled(
+                                        hostOwner, branches, token, null, unwrapCompletion(failure), thenBranch, catchBranch);
+                            } else {
+                                mountAwaitSettled(hostOwner, branches, token, value, null, thenBranch, catchBranch);
+                            }
+                        } catch (Throwable t) {
+                            if (!hostOwner.reportError(t)) {
+                                rethrowUnchecked(t);
+                            }
                         }
                         return null;
                     });
@@ -485,6 +491,7 @@ public final class Dom {
     }
 
     private static <T> void mountAwaitSettled(
+            Owner hostOwner,
             BranchManager<AwaitBranchKey> branches,
             long token,
             T value,
@@ -493,30 +500,37 @@ public final class Dom {
             TriConsumer<Element, Node, Throwable> catchBranch
     ) {
         if (error != null) {
-            ErrorAwareMounter catchMounter = catchBranch == null
-                    ? null
-                    : (p, a) -> catchBranch.accept(p, a, error);
+            if (catchBranch == null) {
+                branches.mount(new AwaitBranchKey(token, AWAIT_CATCH), null);
+                if (!hostOwner.reportError(error)) {
+                    rethrowUnchecked(error);
+                }
+                return;
+            }
             branches.mount(
                     new AwaitBranchKey(token, AWAIT_CATCH),
-                    catchMounter == null ? null : catchMounter::mount);
+                    (p, a) -> catchBranch.accept(p, a, error));
         } else {
-            ErrorAwareMounter thenMounter = thenBranch == null
-                    ? null
-                    : (p, a) -> thenBranch.accept(p, a, value);
             branches.mount(
                     new AwaitBranchKey(token, AWAIT_THEN),
-                    thenMounter == null ? null : thenMounter::mount);
+                    thenBranch == null ? null : (p, a) -> thenBranch.accept(p, a, value));
         }
     }
 
-    @FunctionalInterface
-    private interface ErrorAwareMounter {
-        void mount(Element parent, Node anchor);
+    private static void rethrowUnchecked(Throwable error) {
+        if (error instanceof RuntimeException runtime) {
+            throw runtime;
+        }
+        if (error instanceof Error err) {
+            throw err;
+        }
+        throw new RuntimeException(error);
     }
 
     private static Throwable unwrapCompletion(Throwable err) {
         Throwable current = err;
-        while (current instanceof CompletionException && current.getCause() != null) {
+        while ((current instanceof CompletionException || current instanceof java.util.concurrent.ExecutionException)
+                && current.getCause() != null) {
             current = current.getCause();
         }
         return current;
@@ -554,6 +568,7 @@ public final class Dom {
         private final Snippet2<Throwable, Runnable> failed;
         private final Runnable reset = this::doReset;
         private boolean showingFailed;
+        private boolean inOnError;
 
         BoundaryRunner(
                 Element parent,
@@ -583,7 +598,11 @@ public final class Dom {
             }
             showingFailed = false;
             installHandler();
-            branches.mount("primary", (p, a) -> children.accept(p, a));
+            try {
+                branches.mount("primary", (p, a) -> children.accept(p, a));
+            } catch (Throwable t) {
+                handleError(t);
+            }
         }
 
         private void handleError(Throwable error) {
@@ -601,6 +620,7 @@ public final class Dom {
             hostOwner.setErrorHandler(null);
 
             if (onError != null) {
+                inOnError = true;
                 try {
                     onError.handle(error, reset);
                 } catch (Throwable handlerError) {
@@ -608,6 +628,8 @@ public final class Dom {
                         return;
                     }
                     rethrowBoundary(handlerError);
+                } finally {
+                    inOnError = false;
                 }
             }
 
@@ -615,11 +637,18 @@ public final class Dom {
                 return;
             }
 
-            branches.mount("failed", (p, a) -> {
-                if (failed != null) {
-                    failed.mount(p, a, () -> error, () -> reset);
+            try {
+                branches.mount("failed", (p, a) -> {
+                    if (failed != null) {
+                        failed.mount(p, a, () -> error, () -> reset);
+                    }
+                });
+            } catch (Throwable fallbackError) {
+                branches.clearActive();
+                if (!hostOwner.reportErrorToParent(fallbackError)) {
+                    rethrowBoundary(fallbackError);
                 }
-            });
+            }
         }
 
         private void doReset() {
@@ -627,13 +656,16 @@ public final class Dom {
             if (!showingFailed) {
                 return;
             }
+            if (inOnError) {
+                App.dispatch(this::doReset);
+                return;
+            }
             branches.clearActive();
             showingFailed = false;
             if (hostOwner.isDisposed()) {
                 return;
             }
-            installHandler();
-            branches.mount("primary", (p, a) -> children.accept(p, a));
+            mountPrimary();
         }
 
         private static void rethrowBoundary(Throwable error) {

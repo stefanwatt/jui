@@ -1,5 +1,6 @@
 package dev.jui.signal;
 
+import dev.jui.App;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -37,7 +38,10 @@ final class SubscriberSource implements ReactiveSource {
     }
 
     private void bumpVersion() {
-        ReactiveRuntime.checkUiThread();
+        if (!ReactiveRuntime.isUiThread()) {
+            App.dispatch(this::bumpVersion);
+            return;
+        }
         version++;
         if (subscribers.isEmpty()) {
             return;
@@ -54,12 +58,17 @@ final class SubscriberSource implements ReactiveSource {
             return;
         }
         active = true;
+        ReactiveObserver prevObserver = ReactiveRuntime.swapObserver(null);
+        Owner prevOwner = ReactiveRuntime.swapOwner(null);
         try {
             cleanup = start.apply(update);
         } catch (Throwable t) {
             active = false;
             cleanup = null;
             throw t;
+        } finally {
+            ReactiveRuntime.swapOwner(prevOwner);
+            ReactiveRuntime.swapObserver(prevObserver);
         }
     }
 
@@ -83,7 +92,12 @@ final class SubscriberSource implements ReactiveSource {
     @Override
     public void addSubscriber(ReactiveObserver observer) {
         if (subscribers.add(observer)) {
-            startIfNeeded();
+            try {
+                startIfNeeded();
+            } catch (Throwable t) {
+                subscribers.remove(observer);
+                throw t;
+            }
         }
     }
 
