@@ -97,12 +97,16 @@ Every command begins with a 1-byte opcode:
 | `0x09` | `REGISTER_EVENT` | `node_id: u32`, `event_type: u8`, `callback_id: u32` |
 | `0x0A` | `UNREGISTER_EVENT` | `node_id: u32`, `event_type: u8` |
 | `0x0B` | `REGISTER_CSS_RULE` | `selector_len: u16`, `selector_utf8: [u8; selector_len]`, `props_len: u32`, `props_utf8: [u8; props_len]` |
+| `0x0C` | `CREATE_ANCHOR` | `node_id: u32` (creates a non-text structural anchor node; renders nothing and never interferes with adjacent text coalescing) |
+| `0x0D` | `REMOVE_ATTR` | `node_id: u32`, `key_len: u16`, `key_utf8: [u8; key_len]` (removes `key`, lowercased, from the element's attributes) |
+| `0x0E` | `CLEAR_CHILDREN` | `parent_id: u32` (removes all child subtrees of `parent_id` in one command) |
+| `0x0F` | `CLEAR_CSS_RULES` | (no payload — clears all registered CSS rules; used by hot reload) |
 
-### Supported Elements (v0.1)
+### Supported Elements (v0.2)
 - Layout / block containers: `div`, `section`, `main`, `header`, `footer`, `ul`, `li`, `p`, `h1`, `h2`, `h3`
 - Inline text containers: `span`, `label`
 - Interactive: `button`, `input` (single-line editable text input supporting `value` and `placeholder` attrs, `EVENT_INPUT`, `EVENT_KEYDOWN`)
-- Comment/marker anchor (optional): `comment` or `CREATE_TEXT` with `""` (empty text node used as `{#if}` / `{#each}` anchor; renders nothing in GPUI).
+- Comment/marker anchor (optional): `comment` or `CREATE_ANCHOR` (`NodeKind::Anchor`, used as a `{#if}` / `{#each}` anchor; renders nothing in GPUI without affecting adjacent text coalescing).
 
 ### Styling Resolution (Tailwind Utilities + Scoped `<style>` CSS)
 - Classes in `SET_CLASS` are whitespace-separated (e.g. `"flex flex-col gap-4 p-6 card jui-abc123"`).
@@ -170,10 +174,12 @@ Rust crate export:
   - `public void dispose()`
 
 ### `dev.jui.dom`
-- `public sealed class Node permits Element, TextNode` (has `public int id()`, `public void remove()`)
+- `public sealed class Node permits Element, TextNode, AnchorNode` (has `public int id()`, `public void remove()`)
 - `public final class Element extends Node`:
   - `public Element setClass(String className)`
-  - `public Element setAttr(String key, String value)`
+  - `public Element setAttr(String key, String value)` (if `value == null`, removes the attribute)
+  - `public Element removeAttr(String key)`
+  - `public void syncAttrFromNative(String key, String value)` (updates the Java-side diff cache after a native-side mutation such as `<input>` typing)
   - `public Element onClick(Runnable handler)`
   - `public Element onInput(Consumer<InputEvent> handler)`
   - `public Element onKeyDown(Consumer<KeyEvent> handler)`
@@ -181,14 +187,16 @@ Rust crate export:
   - `public Element insertBefore(Node child, Node anchor)`
 - `public final class TextNode extends Node`:
   - `public TextNode setText(String text)`
+- `public final class AnchorNode extends Node` (non-text structural anchor created by `CREATE_ANCHOR`)
 - `public record InputEvent(String value) {}`
 - `public record KeyEvent(String key) {}`
 - `public final class Dom`:
   - `public static Element root()` (returns virtual root element with `id == 0`)
   - `public static Element createElement(String tag)`
   - `public static TextNode createText(String text)`
-  - `public static TextNode createAnchor()` (creates empty text node used as structural anchor)
+  - `public static AnchorNode createAnchor()` (creates a non-text structural anchor via `CREATE_ANCHOR`)
   - `public static void registerCssRule(String selector, String declarations)`
+  - `public static void clearCssRules()` (clears all registered CSS rules via `CLEAR_CSS_RULES`)
   - `public static void flush()`
   - `public static void mountIf(Element parent, Node anchor, Supplier<Boolean> condition, BiConsumer<Element, Node> thenBranch, BiConsumer<Element, Node> elseBranch)` (elseBranch may be null)
   - `public static <T> void mountEach(Element parent, Node anchor, Supplier<Iterable<T>> items, Function<T, Object> keyFn, EachItemMounter<T> factory)`

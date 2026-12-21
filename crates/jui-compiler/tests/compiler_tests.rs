@@ -24,6 +24,7 @@ fn compiles_example_app_jui() {
     assert!(java.contains("import counter.model.Task;"));
     assert!(java.contains("import java.util.List;"));
     assert!(java.contains("import java.util.ArrayList;"));
+    assert!(java.contains("import dev.jui.dom.AnchorNode;"));
 
     // State & derived fields + constructors
     assert!(java.contains("private final State<Integer> count;"));
@@ -65,6 +66,7 @@ fn compiles_example_app_jui() {
     assert!(java.contains(".setAttr(\"placeholder\", \"Type a new task...\");"));
 
     // Control flow & child component
+    assert!(java.contains("AnchorNode __anchor_"));
     assert!(java.contains("Dom.mountIf("));
     assert!(java.contains("() -> (this.isEmpty.get()),"));
     assert!(java.contains("Dom.mountEach("));

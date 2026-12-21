@@ -3,6 +3,7 @@ package dev.jui;
 import dev.jui.component.Component;
 import dev.jui.component.Slot;
 import dev.jui.dom.Dom;
+import dev.jui.dom.AnchorNode;
 import dev.jui.dom.Element;
 import dev.jui.dom.EventRegistry;
 import dev.jui.dom.InputEvent;
@@ -41,6 +42,8 @@ public final class RuntimeTest {
         run("testOwnerHierarchyAndUntracked", RuntimeTest::testOwnerHierarchyAndUntracked);
         run("testCommandBufferExactByteLayoutAllOpcodes", RuntimeTest::testCommandBufferExactByteLayoutAllOpcodes);
         run("testEventsAndSubtreeCleanup", RuntimeTest::testEventsAndSubtreeCleanup);
+        run("testDomDiffCachesAndNewOpcodes", RuntimeTest::testDomDiffCachesAndNewOpcodes);
+        run("testControlledInputResetEdgeCase", RuntimeTest::testControlledInputResetEdgeCase);
         run("testMountIfTogglingAndDisposal", RuntimeTest::testMountIfTogglingAndDisposal);
         run("testMountIfFragmentAndNestedSameParent", RuntimeTest::testMountIfFragmentAndNestedSameParent);
         run("testMountEachKeyedReconciliation", RuntimeTest::testMountEachKeyedReconciliation);
@@ -343,7 +346,7 @@ public final class RuntimeTest {
     }
 
     // =========================================================================
-    // 2. CommandBuffer Exact Binary Layout Tests (0x01..0x0B)
+    // 2. CommandBuffer Exact Binary Layout Tests (0x01..0x0F)
     // =========================================================================
 
     private static void testCommandBufferExactByteLayoutAllOpcodes() {
@@ -473,6 +476,47 @@ public final class RuntimeTest {
                 cb.toByteArray(),
                 "0x0B REGISTER_CSS_RULE"
         );
+        cb.clear();
+
+        // 0x0C CREATE_ANCHOR: node_id=13
+        cb.createAnchor(13);
+        assertBytesEquals(
+                new byte[] { 0x0C, 0x0D, 0x00, 0x00, 0x00 },
+                cb.toByteArray(),
+                "0x0C CREATE_ANCHOR"
+        );
+        cb.clear();
+
+        // 0x0D REMOVE_ATTR: node_id=11, key="title" (u16)
+        cb.removeAttr(11, "title");
+        assertBytesEquals(
+                new byte[] {
+                        0x0D,
+                        0x0B, 0x00, 0x00, 0x00,
+                        0x05, 0x00,
+                        't', 'i', 't', 'l', 'e'
+                },
+                cb.toByteArray(),
+                "0x0D REMOVE_ATTR"
+        );
+        cb.clear();
+
+        // 0x0E CLEAR_CHILDREN: parent_id=1
+        cb.clearChildren(1);
+        assertBytesEquals(
+                new byte[] { 0x0E, 0x01, 0x00, 0x00, 0x00 },
+                cb.toByteArray(),
+                "0x0E CLEAR_CHILDREN"
+        );
+        cb.clear();
+
+        // 0x0F CLEAR_CSS_RULES: no payload
+        cb.clearCssRules();
+        assertBytesEquals(
+                new byte[] { 0x0F },
+                cb.toByteArray(),
+                "0x0F CLEAR_CSS_RULES"
+        );
 
         // flushTo clears buffer and is a no-op when empty
         AtomicInteger flushes = new AtomicInteger();
@@ -561,7 +605,7 @@ public final class RuntimeTest {
 
         Element parent = Dom.createElement("div");
         Dom.root().appendChild(parent);
-        TextNode anchor = Dom.createAnchor();
+        AnchorNode anchor = Dom.createAnchor();
         parent.appendChild(anchor);
 
         Owner root = Signal.createRoot(owner -> Dom.mountIf(
@@ -643,7 +687,7 @@ public final class RuntimeTest {
 
         Element parent = Dom.createElement("div");
         Dom.root().appendChild(parent);
-        TextNode outerAnchor = Dom.createAnchor();
+        AnchorNode outerAnchor = Dom.createAnchor();
         parent.appendChild(outerAnchor);
 
         List<Integer> outerNodeIds = new ArrayList<>();
@@ -658,7 +702,7 @@ public final class RuntimeTest {
                     p.insertBefore(h2, a);
                     outerNodeIds.add(h2.id());
 
-                    TextNode innerAnchor = Dom.createAnchor();
+                    AnchorNode innerAnchor = Dom.createAnchor();
                     p.insertBefore(innerAnchor, a);
                     outerNodeIds.add(innerAnchor.id());
 
@@ -707,7 +751,7 @@ public final class RuntimeTest {
         State<List<String>> items = Signal.state(List.of("A", "B", "C"));
         Element listEl = Dom.createElement("div");
         Dom.root().appendChild(listEl);
-        TextNode anchor = Dom.createAnchor();
+        AnchorNode anchor = Dom.createAnchor();
         listEl.appendChild(anchor);
 
         Map<String, Integer> mountCounts = new HashMap<>();
@@ -816,7 +860,7 @@ public final class RuntimeTest {
         State<List<String>> items = Signal.state(List.of("Milk", "Milk"));
         Element listEl = Dom.createElement("ul");
         Dom.root().appendChild(listEl);
-        TextNode anchor = Dom.createAnchor();
+        AnchorNode anchor = Dom.createAnchor();
         listEl.appendChild(anchor);
 
         AtomicInteger mounted = new AtomicInteger();
@@ -987,7 +1031,7 @@ public final class RuntimeTest {
             inputRow.appendChild(inputEl).appendChild(addButton);
             todoCard.appendChild(inputRow);
 
-            TextNode ifAnchor = Dom.createAnchor();
+            AnchorNode ifAnchor = Dom.createAnchor();
             todoCard.appendChild(ifAnchor);
             Dom.mountIf(
                     todoCard,
@@ -1000,7 +1044,7 @@ public final class RuntimeTest {
                     },
                     (branchParent, branchAnchor) -> {
                         Element listDiv = Dom.createElement("div").setClass("flex flex-col gap-2 " + SCOPE);
-                        TextNode eachAnchor = Dom.createAnchor();
+                        AnchorNode eachAnchor = Dom.createAnchor();
                         listDiv.appendChild(eachAnchor);
                         Dom.mountEach(
                                 listDiv,
@@ -1112,6 +1156,178 @@ public final class RuntimeTest {
     }
 
     // =========================================================================
+    // 7. DOM Diff Caches & Protocol v0.2 New Opcodes Tests
+    // =========================================================================
+
+    private static void testDomDiffCachesAndNewOpcodes() {
+        RecordingSink sink = resetRuntime();
+
+        // TextNode diff cache: setText("same") twice emits only 1 SET_TEXT.
+        TextNode text = Dom.createText("same");
+        text.setText("same");
+        text.setText("same");
+        Dom.flush();
+        assertEquals(1, sink.commandsOfOpcode(CommandBuffer.OP_SET_TEXT).size(),
+                "setText same twice emits 1 SET_TEXT");
+        assertEquals("same", sink.commandsOfOpcode(CommandBuffer.OP_SET_TEXT).get(0).s1(),
+                "emitted text value");
+        sink.clear();
+        text.setText("changed");
+        text.setText("changed");
+        Dom.flush();
+        assertEquals(1, sink.commandsOfOpcode(CommandBuffer.OP_SET_TEXT).size(),
+                "setText changed twice emits 1 SET_TEXT");
+
+        // Element class diff cache: setClass("same") twice emits only 1 SET_CLASS.
+        sink.clear();
+        Element div = Dom.createElement("div");
+        div.setClass("same");
+        div.setClass("same");
+        Dom.flush();
+        assertEquals(1, sink.commandsOfOpcode(CommandBuffer.OP_SET_CLASS).size(),
+                "setClass same twice emits 1 SET_CLASS");
+        div.setClass("changed");
+        div.setClass("changed");
+        Dom.flush();
+        assertEquals(2, sink.commandsOfOpcode(CommandBuffer.OP_SET_CLASS).size(),
+                "class change then same emits 1 additional SET_CLASS");
+
+        // Element attr diff cache: setAttr("title", "same") twice emits only 1 SET_ATTR.
+        sink.clear();
+        div.setAttr("title", "same");
+        div.setAttr("title", "same");
+        Dom.flush();
+        assertEquals(1, sink.commandsOfOpcode(CommandBuffer.OP_SET_ATTR).size(),
+                "setAttr title same twice emits 1 SET_ATTR");
+
+        // setAttr(key, null) delegates to removeAttr; second remove is suppressed by cache.
+        sink.clear();
+        div.setAttr("title", null);
+        div.setAttr("title", null);
+        div.removeAttr("TITLE");
+        Dom.flush();
+        List<DecodedCmd> removals = sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_ATTR);
+        assertEquals(1, removals.size(), "removeAttr repeated twice emits 1 REMOVE_ATTR");
+        assertEquals(div.id(), removals.get(0).a1(), "REMOVE_ATTR node id");
+        assertEquals("title", removals.get(0).s1(), "REMOVE_ATTR key");
+
+        // removeAttr on never-set attribute is a no-op; changing attr again emits.
+        sink.clear();
+        div.removeAttr("never-set");
+        div.setAttr("title", "again");
+        Dom.flush();
+        assertEquals(0, sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_ATTR).size(),
+                "removing never-set attr emits nothing");
+        assertEquals(1, sink.commandsOfOpcode(CommandBuffer.OP_SET_ATTR).size(),
+                "setAttr after remove emits SET_ATTR");
+
+        // syncAttrFromNative updates cache without emitting and suppresses matching setAttr.
+        sink.clear();
+        div.syncAttrFromNative("title", "again");
+        div.setAttr("title", "again");
+        div.syncAttrFromNative("data-native", "v");
+        div.setAttr("data-native", "v");
+        Dom.flush();
+        assertEquals(0, sink.commandsOfOpcode(CommandBuffer.OP_SET_ATTR).size(),
+                "syncAttrFromNative updates cache without emitting");
+
+        // Dom.createAnchor emits CREATE_ANCHOR and returns AnchorNode.
+        sink.clear();
+        AnchorNode anchor = Dom.createAnchor();
+        Dom.root().appendChild(anchor);
+        Dom.flush();
+        assertTrue(anchor instanceof Node, "AnchorNode extends Node");
+        List<DecodedCmd> anchors = sink.commandsOfOpcode(CommandBuffer.OP_CREATE_ANCHOR);
+        assertEquals(1, anchors.size(), "CREATE_ANCHOR emitted");
+        assertEquals(anchor.id(), anchors.get(0).a1(), "anchor node id");
+        assertEquals(0, sink.commandsOfOpcode(CommandBuffer.OP_CREATE_TEXT).size(),
+                "anchor does not emit CREATE_TEXT");
+
+        // Dom.clearCssRules emits CLEAR_CSS_RULES.
+        sink.clear();
+        Dom.registerCssRule(".x", "color: red;");
+        Dom.clearCssRules();
+        Dom.flush();
+        assertEquals(1, sink.commandsOfOpcode(CommandBuffer.OP_CLEAR_CSS_RULES).size(),
+                "CLEAR_CSS_RULES emitted");
+    }
+
+    private static void testControlledInputResetEdgeCase() {
+        RecordingSink sink = resetRuntime();
+
+        State<String> draft = Signal.state("");
+        Element input = Dom.createElement("input");
+        input.onInput(e -> draft.set(e.value()));
+        Signal.effect(() -> input.setAttr("value", draft.get()));
+        Dom.root().appendChild(input);
+        Dom.flush();
+
+        int inputCb = 0;
+        for (DecodedCmd cmd : sink.commandsOfOpcode(CommandBuffer.OP_REGISTER_EVENT)) {
+            if (cmd.a2() == EventRegistry.EVENT_INPUT) {
+                inputCb = cmd.a3();
+            }
+        }
+        assertTrue(inputCb != 0, "input callback registered");
+        assertEquals(1, sink.commandsOfOpcode(CommandBuffer.OP_SET_ATTR).size(),
+                "initial controlled value emitted");
+        assertEquals("", sink.commandsOfOpcode(CommandBuffer.OP_SET_ATTR).get(0).s2(),
+                "initial controlled value is empty");
+
+        // Native keystrokes mutate the Rust-side value; dispatch EVENT_INPUT with the new text.
+        sink.clear();
+        input.syncAttrFromNative("value", "abc");
+        EventRegistry.dispatch(inputCb, EventRegistry.EVENT_INPUT, "abc");
+        assertEquals("abc", draft.get(), "draft updated from input event");
+        List<DecodedCmd> typedAttrs = sink.commandsOfOpcode(CommandBuffer.OP_SET_ATTR);
+        assertEquals(1, typedAttrs.size(), "typing emits value attr update");
+        assertEquals("value", typedAttrs.get(0).s1(), "typed attr key");
+        assertEquals("abc", typedAttrs.get(0).s2(), "typed attr value");
+
+        // Resetting bound state to "" MUST always emit SET_ATTR("value", "").
+        sink.clear();
+        draft.set("");
+        Dom.flush();
+        List<DecodedCmd> resetAttrs = sink.commandsOfOpcode(CommandBuffer.OP_SET_ATTR);
+        assertEquals(1, resetAttrs.size(), "reset to empty always emits SET_ATTR");
+        assertEquals("value", resetAttrs.get(0).s1(), "reset attr key");
+        assertEquals("", resetAttrs.get(0).s2(), "reset attr value is empty");
+
+        // Even if Java's cached value matches the reset value while native diverged,
+        // controlled value updates on <input>/<textarea> are never cache-suppressed.
+        sink.clear();
+        input.syncAttrFromNative("value", "diverged-native");
+        input.setAttr("value", "");
+        Dom.flush();
+        List<DecodedCmd> forcedReset = sink.commandsOfOpcode(CommandBuffer.OP_SET_ATTR);
+        assertEquals(1, forcedReset.size(),
+                "reset emits even when cache diverges/matches");
+        assertEquals("", forcedReset.get(0).s2(), "forced reset value is empty");
+
+        // If cache still holds "" from mount while native diverged without sync, reset still emits.
+        sink.clear();
+        Element staleInput = Dom.createElement("input");
+        staleInput.setAttr("value", "");
+        Dom.flush();
+        sink.clear();
+        staleInput.setAttr("value", "");
+        Dom.flush();
+        List<DecodedCmd> staleReset = sink.commandsOfOpcode(CommandBuffer.OP_SET_ATTR);
+        assertEquals(1, staleReset.size(),
+                "input value set is never suppressed even when cached value equals new value");
+        assertEquals("", staleReset.get(0).s2(), "stale reset value is empty");
+
+        // <textarea> gets the same controlled value protection.
+        sink.clear();
+        Element textarea = Dom.createElement("textarea");
+        textarea.setAttr("value", "x");
+        textarea.setAttr("value", "x");
+        Dom.flush();
+        assertEquals(2, sink.commandsOfOpcode(CommandBuffer.OP_SET_ATTR).size(),
+                "textarea value updates are never cache-suppressed");
+    }
+
+    // =========================================================================
     // Test Infrastructure: Recording Sink & Little-Endian Binary Command Decoder
     // =========================================================================
 
@@ -1211,6 +1427,21 @@ public final class RuntimeTest {
                         String props = new String(b, p, pLen, StandardCharsets.UTF_8); p += pLen;
                         out.add(new DecodedCmd(op, 0, 0, 0, sel, props));
                     }
+                    case CommandBuffer.OP_CREATE_ANCHOR -> {
+                        int id = readU32(b, p); p += 4;
+                        out.add(new DecodedCmd(op, id, 0, 0, null, null));
+                    }
+                    case CommandBuffer.OP_REMOVE_ATTR -> {
+                        int id = readU32(b, p); p += 4;
+                        int kLen = readU16(b, p); p += 2;
+                        String k = new String(b, p, kLen, StandardCharsets.UTF_8); p += kLen;
+                        out.add(new DecodedCmd(op, id, 0, 0, k, null));
+                    }
+                    case CommandBuffer.OP_CLEAR_CHILDREN -> {
+                        int parent = readU32(b, p); p += 4;
+                        out.add(new DecodedCmd(op, parent, 0, 0, null, null));
+                    }
+                    case CommandBuffer.OP_CLEAR_CSS_RULES -> out.add(new DecodedCmd(op, 0, 0, 0, null, null));
                     default -> throw new AssertionError("Unknown opcode: 0x" + Integer.toHexString(op & 0xFF));
                 }
             }

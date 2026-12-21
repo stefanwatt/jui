@@ -60,7 +60,7 @@ public final class Dom {
         Objects.requireNonNull(tag, "tag");
         int id = nextNodeId++;
         commandBuffer.createElement(id, tag);
-        return new Element(id);
+        return new Element(id, tag);
     }
 
     /**
@@ -73,10 +73,12 @@ public final class Dom {
     }
 
     /**
-     * Creates an empty text node used as a structural anchor for {@code #if} and {@code #each}.
+     * Creates a non-text structural anchor node used for {@code #if} and {@code #each}.
      */
-    public static TextNode createAnchor() {
-        return createText("");
+    public static AnchorNode createAnchor() {
+        int id = nextNodeId++;
+        commandBuffer.createAnchor(id);
+        return new AnchorNode(id);
     }
 
     /**
@@ -84,6 +86,13 @@ public final class Dom {
      */
     public static void registerCssRule(String selector, String declarations) {
         commandBuffer.registerCssRule(selector, declarations);
+    }
+
+    /**
+     * Clears all registered CSS rules on the native host (used by hot reload).
+     */
+    public static void clearCssRules() {
+        commandBuffer.clearCssRules();
     }
 
     /**
@@ -427,6 +436,10 @@ public final class Dom {
 
     static void emitSetAttr(int nodeId, String key, String value) {
         commandBuffer.setAttr(nodeId, key, value);
+    }
+
+    static void emitRemoveAttr(int nodeId, String key) {
+        commandBuffer.removeAttr(nodeId, key);
     }
 
     static void emitRegisterEvent(int nodeId, byte eventType, int callbackId) {

@@ -3,7 +3,7 @@ package dev.jui.dom;
 /**
  * Base class for retained DOM nodes mirrored on the native GPUI host.
  */
-public sealed class Node permits Element, TextNode {
+public sealed class Node permits Element, TextNode, AnchorNode {
     private final int id;
     Element parent;
     boolean removed;

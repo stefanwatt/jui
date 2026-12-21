@@ -26,6 +26,7 @@ pub struct ElementData {
 pub enum NodeKind {
     Element(ElementData),
     Text(String),
+    Anchor,
 }
 
 /// A retained DOM node.
@@ -140,6 +141,39 @@ impl DomArena {
         {
             el.attrs.insert(key.to_owned(), value);
         }
+    }
+
+    /// Removes an attribute (case-insensitive key, matching `SET_ATTR` lowercasing).
+    pub fn remove_attr(&mut self, node_id: u32, key: &str) {
+        if let Some(DomNode {
+            kind: NodeKind::Element(el),
+            ..
+        }) = self.nodes.get_mut(&node_id)
+        {
+            el.attrs.remove(&key.to_ascii_lowercase());
+        }
+    }
+
+    /// Removes every child subtree of `parent_id` in one operation.
+    pub fn clear_children(&mut self, parent_id: u32) {
+        let children = match self.nodes.get_mut(&parent_id) {
+            Some(DomNode {
+                kind: NodeKind::Element(el),
+                ..
+            }) => std::mem::take(&mut el.children),
+            _ => return,
+        };
+        for child_id in children {
+            if let Some(child) = self.nodes.get_mut(&child_id) {
+                child.parent = None;
+            }
+            self.remove_subtree(child_id);
+        }
+    }
+
+    /// Clears all registered CSS rules (used by hot reload).
+    pub fn clear_css_rules(&mut self) {
+        self.css_rules.clear();
     }
 
     /// Applies a single decoded [`Command`] to the arena.
@@ -307,6 +341,28 @@ impl DomArena {
                     }
                 }
             }
+            Command::CreateAnchor { node_id } => {
+                if node_id == ROOT_NODE_ID {
+                    return;
+                }
+                self.nodes.insert(
+                    node_id,
+                    DomNode {
+                        id: node_id,
+                        parent: None,
+                        kind: NodeKind::Anchor,
+                    },
+                );
+            }
+            Command::RemoveAttr { node_id, key } => {
+                self.remove_attr(node_id, &key);
+            }
+            Command::ClearChildren { parent_id } => {
+                self.clear_children(parent_id);
+            }
+            Command::ClearCssRules => {
+                self.clear_css_rules();
+            }
         }
     }
 
@@ -458,5 +514,113 @@ mod tests {
             event_type: EVENT_CLICK,
         });
         assert_eq!(arena.get_event_callback(10, EVENT_CLICK), None);
+    }
+
+    #[test]
+    fn anchor_remove_attr_clear_children_and_clear_css_rules() {
+        let mut arena = DomArena::new();
+
+        arena.apply_command(Command::CreateElement {
+            node_id: 1,
+            tag: "DIV".into(),
+        });
+        arena.apply_command(Command::AppendChild {
+            parent_id: 0,
+            child_id: 1,
+        });
+        arena.apply_command(Command::SetAttr {
+            node_id: 1,
+            key: "Title".into(),
+            value: "hello".into(),
+        });
+        arena.apply_command(Command::SetAttr {
+            node_id: 1,
+            key: "style".into(),
+            value: "color: red;".into(),
+        });
+        assert_eq!(arena.get_attr(1, "title"), Some("hello"));
+
+        // 0x0D REMOVE_ATTR removes case-insensitively and leaves other attrs intact.
+        arena.apply_command(Command::RemoveAttr {
+            node_id: 1,
+            key: "STYLE".into(),
+        });
+        assert_eq!(arena.get_attr(1, "style"), None);
+        assert_eq!(arena.get_attr(1, "title"), Some("hello"));
+        // Removing a missing attr is a harmless no-op.
+        arena.apply_command(Command::RemoveAttr {
+            node_id: 1,
+            key: "missing".into(),
+        });
+
+        // 0x0C CREATE_ANCHOR creates NodeKind::Anchor; root anchor id is ignored.
+        arena.apply_command(Command::CreateAnchor { node_id: 2 });
+        arena.apply_command(Command::AppendChild {
+            parent_id: 1,
+            child_id: 2,
+        });
+        assert!(matches!(
+            arena.get(2).map(|n| &n.kind),
+            Some(NodeKind::Anchor)
+        ));
+        arena.apply_command(Command::CreateAnchor { node_id: 0 });
+        assert!(matches!(
+            arena.get(0).map(|n| &n.kind),
+            Some(NodeKind::Element(_))
+        ));
+
+        // Nested subtree to be cleared in one command.
+        arena.apply_command(Command::CreateElement {
+            node_id: 3,
+            tag: "p".into(),
+        });
+        arena.apply_command(Command::AppendChild {
+            parent_id: 1,
+            child_id: 3,
+        });
+        arena.apply_command(Command::CreateText {
+            node_id: 4,
+            text: "nested".into(),
+        });
+        arena.apply_command(Command::AppendChild {
+            parent_id: 3,
+            child_id: 4,
+        });
+        arena.apply_command(Command::CreateElement {
+            node_id: 5,
+            tag: "span".into(),
+        });
+        arena.apply_command(Command::AppendChild {
+            parent_id: 1,
+            child_id: 5,
+        });
+
+        // 0x0E CLEAR_CHILDREN removes all child subtrees, keeping parent alive.
+        arena.apply_command(Command::ClearChildren { parent_id: 1 });
+        assert!(arena.contains(1));
+        assert!(!arena.contains(2));
+        assert!(!arena.contains(3));
+        assert!(!arena.contains(4));
+        assert!(!arena.contains(5));
+        let children = match &arena.get(1).unwrap().kind {
+            NodeKind::Element(e) => e.children.clone(),
+            _ => panic!("expected element"),
+        };
+        assert!(children.is_empty());
+        // Clearing a missing/non-element parent is a no-op.
+        arena.apply_command(Command::ClearChildren { parent_id: 999 });
+
+        // 0x0F CLEAR_CSS_RULES clears all registered rules.
+        arena.apply_command(Command::RegisterCssRule {
+            selector: ".a".into(),
+            props: "color: red;".into(),
+        });
+        arena.apply_command(Command::RegisterCssRule {
+            selector: ".b".into(),
+            props: "padding: 4px;".into(),
+        });
+        assert_eq!(arena.css_rules().len(), 2);
+        arena.apply_command(Command::ClearCssRules);
+        assert!(arena.css_rules().is_empty());
     }
 }
