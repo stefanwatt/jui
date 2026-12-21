@@ -13,6 +13,7 @@ import dev.jui.context.Context;
 import dev.jui.context.ContextKey;
 import dev.jui.dom.Dom;
 import dev.jui.dom.AnchorNode;
+import dev.jui.dom.BranchManager;
 import dev.jui.dom.Element;
 import dev.jui.dom.EventRegistry;
 import dev.jui.dom.InputEvent;
@@ -34,10 +35,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
@@ -79,6 +84,8 @@ public final class RuntimeTest {
         run("testMountEachDuplicateKeys", RuntimeTest::testMountEachDuplicateKeys);
         run("testMountEachElseBranchToggling", RuntimeTest::testMountEachElseBranchToggling);
         run("testMountEachDuplicateExplicitKeysStrictMode", RuntimeTest::testMountEachDuplicateExplicitKeysStrictMode);
+        run("testMountEach1000ItemReconciliationStress", RuntimeTest::testMountEach1000ItemReconciliationStress);
+        run("testBranchManagerRangeMoveAndDispose", RuntimeTest::testBranchManagerRangeMoveAndDispose);
         run("testMountKeyRemountsAndDisposesBranch", RuntimeTest::testMountKeyRemountsAndDisposesBranch);
         run("testSnippetInterfacesAndMountRenderReactivity", RuntimeTest::testSnippetInterfacesAndMountRenderReactivity);
         run("testSlice1CounterAndTodoRowEndToEnd", RuntimeTest::testSlice1CounterAndTodoRowEndToEnd);
@@ -1964,14 +1971,248 @@ public final class RuntimeTest {
         assertTrue(removed.contains(elseNodes.get(0)), "else DOM node removed when list becomes non-empty");
         assertEquals(2, itemNodes.size(), "two item nodes recorded");
 
-        // Non-empty -> empty: all item nodes removed, fresh else branch mounted.
+        // Non-empty -> empty: sole-child {#each} takes the OP_CLEAR_CHILDREN fast path and mounts else.
         sink.clear();
         items.set(List.of());
         assertEquals(2, elseMounts.get(), "else branch remounted on empty transition");
-        List<Integer> removedItems = sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE)
-                .stream().map(DecodedCmd::a1).toList();
-        assertTrue(removedItems.containsAll(itemNodes), "all item DOM nodes removed");
+        List<DecodedCmd> clearCmds = sink.commandsOfOpcode(CommandBuffer.OP_CLEAR_CHILDREN);
+        assertEquals(1, clearCmds.size(), "sole-child {#each} empty transition emits one CLEAR_CHILDREN");
+        assertEquals(listEl.id(), clearCmds.get(0).a1(), "CLEAR_CHILDREN targets the each parent");
+        assertTrue(sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE).isEmpty(),
+                "fast clear emits no per-item REMOVE_NODE commands");
+        assertTrue(sink.commandsOfOpcode(CommandBuffer.OP_CREATE_ANCHOR).stream()
+                        .anyMatch(c -> c.a1() == anchor.id()),
+                "trailing anchor recreated after CLEAR_CHILDREN");
         assertEquals(2, elseNodes.size(), "new else node created");
+        List<Integer> simulated = new ArrayList<>(List.of(itemNodes.get(0), itemNodes.get(1), anchor.id()));
+        applyTopLevelCommands(simulated, sink.allCommands(), listEl.id());
+        assertEquals(List.of(elseNodes.get(1), anchor.id()), simulated,
+                "fast clear leaves only the new else branch and recreated anchor");
+    }
+
+    private static void testMountEach1000ItemReconciliationStress() {
+        RecordingSink sink = resetRuntime();
+
+        final int n = 1000;
+        List<Integer> current = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            current.add(i);
+        }
+        State<List<Integer>> items = Signal.state(new ArrayList<>(current));
+        Element listEl = Dom.createElement("ul");
+        Dom.root().appendChild(listEl);
+        AnchorNode anchor = Dom.createAnchor();
+        listEl.appendChild(anchor);
+
+        Map<Integer, Integer> nodeByKey = new HashMap<>();
+        java.util.concurrent.atomic.AtomicInteger mountCount = new java.util.concurrent.atomic.AtomicInteger();
+        Owner root = Signal.createRoot(r -> Dom.mountEach(
+                listEl,
+                anchor,
+                items::get,
+                item -> item,
+                (p, a, item, index) -> {
+                    int key = item.get();
+                    mountCount.incrementAndGet();
+                    Element li = Dom.createElement("li");
+                    li.appendChild(Dom.createText("row-" + key));
+                    li.onClick(() -> {});
+                    p.insertBefore(li, a);
+                    nodeByKey.put(key, li.id());
+                }
+        ));
+        Dom.flush();
+
+        assertEquals(n, mountCount.get(), "1000 rows mounted once");
+        assertEquals(n, EventRegistry.registeredCount(), "1000 row handlers registered");
+        List<Integer> simChildren = new ArrayList<>(n + 1);
+        for (int key : current) {
+            simChildren.add(nodeByKey.get(key));
+        }
+        simChildren.add(anchor.id());
+
+        // 1. Full reversal: every existing row reused, exactly n-1 INSERT_BEFORE moves.
+        sink.clear();
+        Collections.reverse(current);
+        items.set(new ArrayList<>(current));
+        Dom.flush();
+        assertEquals(n, mountCount.get(), "reverse remounts zero rows");
+        List<DecodedCmd> cmds = sink.allCommands();
+        assertEquals(n - 1, countOpcode(cmds, CommandBuffer.OP_INSERT_BEFORE),
+                "1000-row reversal emits exactly 999 INSERT_BEFORE moves");
+        assertEquals(0, countOpcode(cmds, CommandBuffer.OP_CREATE_ELEMENT), "reverse creates no elements");
+        assertEquals(0, countOpcode(cmds, CommandBuffer.OP_REMOVE_NODE), "reverse removes no nodes");
+        applyTopLevelCommands(simChildren, cmds, listEl.id());
+        assertRowOrder(simChildren, current, nodeByKey, anchor.id(), "reverse");
+
+        // 2. Deterministic shuffle: still zero remounts and bounded moves.
+        sink.clear();
+        Collections.shuffle(current, new Random(12345));
+        items.set(new ArrayList<>(current));
+        Dom.flush();
+        assertEquals(n, mountCount.get(), "shuffle remounts zero rows");
+        cmds = sink.allCommands();
+        int shuffleMoves = countOpcode(cmds, CommandBuffer.OP_INSERT_BEFORE);
+        assertTrue(shuffleMoves > 0, "shuffle emits INSERT_BEFORE moves");
+        assertTrue(shuffleMoves <= n, "shuffle INSERT_BEFORE count bounded by n, got " + shuffleMoves);
+        assertEquals(0, countOpcode(cmds, CommandBuffer.OP_CREATE_ELEMENT), "shuffle creates no elements");
+        assertEquals(0, countOpcode(cmds, CommandBuffer.OP_REMOVE_NODE), "shuffle removes no nodes");
+        applyTopLevelCommands(simChildren, cmds, listEl.id());
+        assertRowOrder(simChildren, current, nodeByKey, anchor.id(), "shuffle");
+
+        // 3. Insert 100 new keyed rows at deterministic positions.
+        sink.clear();
+        Random insertRnd = new Random(777);
+        List<Integer> withInserted = new ArrayList<>(current);
+        for (int i = 0; i < 100; i++) {
+            int key = 10_000 + i;
+            withInserted.add(insertRnd.nextInt(withInserted.size() + 1), key);
+        }
+        current = withInserted;
+        items.set(new ArrayList<>(current));
+        Dom.flush();
+        assertEquals(n + 100, mountCount.get(), "100 new rows mounted");
+        assertEquals(100, EventRegistry.registeredCount() - n, "100 new row handlers registered");
+        cmds = sink.allCommands();
+        assertEquals(100, countOpcode(cmds, CommandBuffer.OP_CREATE_ELEMENT), "only new rows created");
+        assertEquals(100, countOpcode(cmds, CommandBuffer.OP_INSERT_BEFORE),
+                "inserting 100 rows emits exactly 100 INSERT_BEFORE");
+        assertEquals(0, countOpcode(cmds, CommandBuffer.OP_REMOVE_NODE), "insert removes no rows");
+        applyTopLevelCommands(simChildren, cmds, listEl.id());
+        assertRowOrder(simChildren, current, nodeByKey, anchor.id(), "insert");
+
+        // 4. Delete a deterministic subset of existing rows: no reorder moves needed.
+        sink.clear();
+        Random deleteRnd = new Random(999);
+        List<Integer> afterDelete = new ArrayList<>();
+        Set<Integer> deletedKeys = new HashSet<>();
+        for (int key : current) {
+            if (deleteRnd.nextInt(5) == 0) {
+                deletedKeys.add(key);
+            } else {
+                afterDelete.add(key);
+            }
+        }
+        int deletedCount = deletedKeys.size();
+        assertTrue(deletedCount > 0 && afterDelete.size() > 0, "delete subset non-trivial");
+        current = afterDelete;
+        items.set(new ArrayList<>(current));
+        Dom.flush();
+        assertEquals(n + 100, mountCount.get(), "delete remounts zero rows");
+        assertEquals(n + 100 - deletedCount, EventRegistry.registeredCount(),
+                "deleted row handlers unregistered");
+        cmds = sink.allCommands();
+        assertEquals(0, countOpcode(cmds, CommandBuffer.OP_CREATE_ELEMENT), "delete creates no elements");
+        assertEquals(0, countOpcode(cmds, CommandBuffer.OP_INSERT_BEFORE), "delete keeps order => no moves");
+        List<DecodedCmd> removeCmds = sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE);
+        assertEquals(deletedCount, removeCmds.size(), "one REMOVE_NODE per deleted key");
+        Set<Integer> removedIds = new HashSet<>();
+        for (DecodedCmd cmd : removeCmds) {
+            removedIds.add(cmd.a1());
+        }
+        for (int key : deletedKeys) {
+            assertTrue(removedIds.contains(nodeByKey.get(key)), "deleted key node removed: " + key);
+        }
+        applyTopLevelCommands(simChildren, cmds, listEl.id());
+        assertRowOrder(simChildren, current, nodeByKey, anchor.id(), "delete");
+
+        // 5. Clear remaining rows: sole-child fast path emits CLEAR_CHILDREN + anchor recreate.
+        sink.clear();
+        current.clear();
+        items.set(new ArrayList<>());
+        Dom.flush();
+        assertEquals(0, EventRegistry.registeredCount(), "all row handlers cleaned on clear");
+        cmds = sink.allCommands();
+        assertEquals(1, countOpcode(cmds, CommandBuffer.OP_CLEAR_CHILDREN), "one CLEAR_CHILDREN command");
+        assertEquals(listEl.id(), sink.commandsOfOpcode(CommandBuffer.OP_CLEAR_CHILDREN).get(0).a1(),
+                "CLEAR_CHILDREN parent");
+        assertEquals(0, countOpcode(cmds, CommandBuffer.OP_REMOVE_NODE),
+                "fast clear emits no per-row REMOVE_NODE");
+        applyTopLevelCommands(simChildren, cmds, listEl.id());
+        assertEquals(List.of(anchor.id()), simChildren, "only recreated anchor remains after fast clear");
+
+        // 6. Remount a few rows on the fast-cleared host and verify clean teardown.
+        sink.clear();
+        current.addAll(List.of(1, 2, 3));
+        items.set(new ArrayList<>(current));
+        Dom.flush();
+        applyTopLevelCommands(simChildren, sink.allCommands(), listEl.id());
+        assertRowOrder(simChildren, current, nodeByKey, anchor.id(), "remount after fast clear");
+        assertEquals(3, EventRegistry.registeredCount(), "remounted handlers registered");
+
+        root.dispose();
+        Dom.flush();
+        assertEquals(0, EventRegistry.registeredCount(), "root dispose cleans all handlers");
+    }
+
+    private static int countOpcode(List<DecodedCmd> commands, byte opcode) {
+        int count = 0;
+        for (DecodedCmd cmd : commands) {
+            if (cmd.opcode() == opcode) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static void applyTopLevelCommands(List<Integer> children, List<DecodedCmd> commands, int parentId) {
+        for (DecodedCmd cmd : commands) {
+            switch (cmd.opcode()) {
+                case CommandBuffer.OP_INSERT_BEFORE -> {
+                    if (cmd.a1() != parentId) {
+                        continue;
+                    }
+                    int child = cmd.a2();
+                    children.remove((Integer) child);
+                    int anchorId = cmd.a3();
+                    if (anchorId == 0) {
+                        children.add(child);
+                    } else {
+                        int idx = children.indexOf(anchorId);
+                        if (idx < 0) {
+                            children.add(child);
+                        } else {
+                            children.add(idx, child);
+                        }
+                    }
+                }
+                case CommandBuffer.OP_APPEND_CHILD -> {
+                    if (cmd.a1() != parentId) {
+                        continue;
+                    }
+                    int child = cmd.a2();
+                    children.remove((Integer) child);
+                    children.add(child);
+                }
+                case CommandBuffer.OP_REMOVE_NODE -> children.remove((Integer) cmd.a1());
+                case CommandBuffer.OP_CLEAR_CHILDREN -> {
+                    if (cmd.a1() == parentId) {
+                        children.clear();
+                    }
+                }
+                default -> {
+                    // Node creation, text/attr/event updates do not affect top-level child order.
+                }
+            }
+        }
+    }
+
+    private static void assertRowOrder(
+            List<Integer> actualChildren,
+            List<Integer> expectedKeys,
+            Map<Integer, Integer> nodeByKey,
+            int anchorId,
+            String label
+    ) {
+        assertEquals(expectedKeys.size() + 1, actualChildren.size(), label + " child count");
+        for (int i = 0; i < expectedKeys.size(); i++) {
+            assertEquals(
+                    nodeByKey.get(expectedKeys.get(i)),
+                    actualChildren.get(i),
+                    label + " child order at index " + i
+            );
+        }
+        assertEquals(anchorId, actualChildren.get(actualChildren.size() - 1), label + " trailing anchor last");
     }
 
     private static void testMountEachDuplicateExplicitKeysStrictMode() {
@@ -2002,6 +2243,61 @@ public final class RuntimeTest {
                 System.setProperty("jui.duplicateKeyMode", prev);
             }
         }
+    }
+
+    private static void testBranchManagerRangeMoveAndDispose() {
+        RecordingSink sink = resetRuntime();
+
+        Element parent = Dom.createElement("div");
+        Dom.root().appendChild(parent);
+        Element beforeEl = Dom.createElement("i");
+        parent.appendChild(beforeEl);
+        AnchorNode trailing = Dom.createAnchor();
+        parent.appendChild(trailing);
+        Dom.flush();
+
+        Element[] branchEl = new Element[1];
+        Owner root = Signal.createRoot(rootOwner -> {
+            BranchManager<Boolean> manager = new BranchManager<>(parent, trailing, rootOwner);
+            manager.mount(Boolean.TRUE, (p, a) -> {
+                Element span = Dom.createElement("span");
+                p.insertBefore(span, a);
+                branchEl[0] = span;
+            });
+            Dom.flush();
+
+            // Move the whole branch range before an earlier sibling in one contiguous walk.
+            sink.clear();
+            manager.moveBefore(beforeEl);
+            Dom.flush();
+            List<DecodedCmd> moves = sink.commandsOfOpcode(CommandBuffer.OP_INSERT_BEFORE);
+            assertEquals(1, moves.size(), "moving branch range emits one INSERT_BEFORE");
+            assertEquals(parent.id(), moves.get(0).a1(), "move parent");
+            assertEquals(branchEl[0].id(), moves.get(0).a2(), "moved branch node");
+            assertEquals(beforeEl.id(), moves.get(0).a3(), "move target anchor");
+            List<Integer> simulated = new ArrayList<>(List.of(beforeEl.id(), branchEl[0].id(), trailing.id()));
+            applyTopLevelCommands(simulated, sink.allCommands(), parent.id());
+            assertEquals(List.of(branchEl[0].id(), beforeEl.id(), trailing.id()), simulated,
+                    "range moved before earlier sibling");
+
+            // Replacing with an empty branch disposes the prior range content cleanly.
+            sink.clear();
+            manager.mount(Boolean.FALSE, null);
+            Dom.flush();
+            assertTrue(manager.hasActiveBranch(), "empty branch is still an active branch");
+            assertTrue(manager.isActive(Boolean.FALSE), "active key updated for empty branch");
+            List<DecodedCmd> removes = sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE);
+            assertEquals(1, removes.size(), "replacing branch removes previous DOM");
+            assertEquals(branchEl[0].id(), removes.get(0).a1(), "removed previous branch node");
+        });
+
+        assertTrue(branchEl[0] != null, "branch node mounted");
+        sink.clear();
+        root.dispose();
+        Dom.flush();
+        assertEquals(0, EventRegistry.registeredCount(), "no handlers leaked by branch manager");
+        assertTrue(sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE).isEmpty(),
+                "disposing branch manager removes only internal anchors");
     }
 
     private static void testMountKeyRemountsAndDisposesBranch() {

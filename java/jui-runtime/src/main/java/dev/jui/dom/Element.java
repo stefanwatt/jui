@@ -1,8 +1,6 @@
 package dev.jui.dom;
 
-import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -12,7 +10,8 @@ import java.util.function.Consumer;
  * Retained DOM element node supporting classes, attributes, events, and child manipulation.
  */
 public final class Element extends Node {
-    final List<Node> children = new ArrayList<>();
+    Node firstChild;
+    Node lastChild;
 
     private final String tag;
     private String lastClass;
@@ -312,6 +311,30 @@ public final class Element extends Node {
         return this;
     }
 
+    /**
+     * Unlinks {@code child} from this element's intrusive doubly-linked child chain in O(1).
+     */
+    void unlinkChild(Node child) {
+        if (child.parent != this) {
+            return;
+        }
+        Node prev = child.prevSibling;
+        Node next = child.nextSibling;
+        if (prev != null) {
+            prev.nextSibling = next;
+        } else {
+            firstChild = next;
+        }
+        if (next != null) {
+            next.prevSibling = prev;
+        } else {
+            lastChild = prev;
+        }
+        child.prevSibling = null;
+        child.nextSibling = null;
+        child.parent = null;
+    }
+
     @Override
     void markRemovedAndCleanupSubtree() {
         super.markRemovedAndCleanupSubtree();
@@ -359,12 +382,16 @@ public final class Element extends Node {
             EventRegistry.unregister(mouseUpCallbackId);
             mouseUpCallbackId = 0;
         }
-        if (!children.isEmpty()) {
-            List<Node> snapshot = new ArrayList<>(children);
-            children.clear();
-            for (Node child : snapshot) {
-                child.markRemovedAndCleanupSubtree();
-            }
+        Node child = firstChild;
+        firstChild = null;
+        lastChild = null;
+        while (child != null) {
+            Node next = child.nextSibling;
+            child.parent = null;
+            child.prevSibling = null;
+            child.nextSibling = null;
+            child.markRemovedAndCleanupSubtree();
+            child = next;
         }
     }
 }

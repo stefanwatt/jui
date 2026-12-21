@@ -9,7 +9,6 @@ import dev.jui.signal.Signal;
 import dev.jui.signal.State;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -45,6 +44,7 @@ public final class Dom {
 
     private static final CommandBuffer commandBuffer = new CommandBuffer();
     private static final Deque<MountRegion> mountRegionStack = new ArrayDeque<>();
+    private static final MountRegion NON_TRACKING_REGION = new MountRegion(null);
 
     private static CommandSink commandSink = NativeHost::flushCommands;
     private static int nextNodeId = 1;
@@ -228,6 +228,10 @@ public final class Dom {
      * Mounts markup inside a new root {@link Owner} whose disposal automatically removes every
      * top-level DOM node inserted into {@code parent}, disposes all nested effects/owners, and
      * unregisters all subtree event listeners. Used for root mounting and in-window hot reload.
+     *
+     * <p>This is the only place {@link MountRegion} is still used: nested control-flow branches and
+     * keyed list items manage their own DOM ranges through {@link BranchManager} and per-entry
+     * ranges.
      */
     public static Owner mountTracked(Element parent, Node anchor, BiConsumer<Element, Node> mounter) {
         Objects.requireNonNull(parent, "parent");
@@ -264,44 +268,15 @@ public final class Dom {
 
         Owner enclosingOwner = Signal.currentOwner();
         Owner hostOwner = enclosingOwner != null ? enclosingOwner.createChild() : Signal.createChildOwner();
-
-        final MountRegion[] activeRegionRef = new MountRegion[1];
-        registerNestedRegionIfSameParent(parent, anchor, () -> {
-            MountRegion r = activeRegionRef[0];
-            return r == null ? Collections.emptyList() : List.of(r);
-        });
-
-        final Owner[] branchOwnerRef = new Owner[1];
-        final Boolean[] currentBranchRef = new Boolean[1];
+        BranchManager<Boolean> branches = new BranchManager<>(parent, anchor, hostOwner);
 
         hostOwner.runWith(() -> Signal.renderEffect(() -> {
             boolean next = Boolean.TRUE.equals(condition.get());
-            Boolean prev = currentBranchRef[0];
-            if (prev != null && prev.booleanValue() == next) {
+            if (branches.isActive(next)) {
                 return;
             }
             Signal.untracked(() -> {
-                if (branchOwnerRef[0] != null) {
-                    branchOwnerRef[0].dispose();
-                    branchOwnerRef[0] = null;
-                    activeRegionRef[0] = null;
-                }
-                currentBranchRef[0] = next;
-                BiConsumer<Element, Node> branch = next ? thenBranch : elseBranch;
-                if (branch != null) {
-                    Owner branchOwner = hostOwner.createChild();
-                    MountRegion region = new MountRegion(parent);
-                    branchOwner.onCleanup(region::removeAll);
-                    branchOwnerRef[0] = branchOwner;
-                    activeRegionRef[0] = region;
-
-                    mountRegionStack.push(region);
-                    try {
-                        branchOwner.runWith(() -> branch.accept(parent, anchor));
-                    } finally {
-                        mountRegionStack.pop();
-                    }
-                }
+                branches.mount(next, next ? thenBranch : elseBranch);
                 return null;
             });
         }));
@@ -352,14 +327,8 @@ public final class Dom {
 
         Owner enclosingOwner = Signal.currentOwner();
         Owner hostOwner = enclosingOwner != null ? enclosingOwner.createChild() : Signal.createChildOwner();
+        BranchManager<Object> branches = new BranchManager<>(parent, anchor, hostOwner);
 
-        final MountRegion[] activeRegionRef = new MountRegion[1];
-        registerNestedRegionIfSameParent(parent, anchor, () -> {
-            MountRegion r = activeRegionRef[0];
-            return r == null ? Collections.emptyList() : List.of(r);
-        });
-
-        final Owner[] snippetOwnerRef = new Owner[1];
         final Object[] currentSnippetRef = new Object[1];
         final boolean[] initializedRef = new boolean[1];
 
@@ -369,32 +338,18 @@ public final class Dom {
                 return;
             }
             Signal.untracked(() -> {
-                if (snippetOwnerRef[0] != null) {
-                    snippetOwnerRef[0].dispose();
-                    snippetOwnerRef[0] = null;
-                    activeRegionRef[0] = null;
-                }
                 initializedRef[0] = true;
                 currentSnippetRef[0] = next;
                 if (next == null) {
+                    branches.mount(null, null);
                     if (!optional) {
                         throw new NullPointerException(
                                 "Cannot render a null snippet (`{@render ...}`); use `?.(...)` for an optional snippet");
                     }
                     return null;
                 }
-                Owner snippetOwner = hostOwner.createChild();
-                MountRegion region = new MountRegion(parent);
-                snippetOwner.onCleanup(region::removeAll);
-                snippetOwnerRef[0] = snippetOwner;
-                activeRegionRef[0] = region;
-                mountRegionStack.push(region);
-                try {
-                    final S snippet = next;
-                    snippetOwner.runWith(() -> binder.mount(snippet, parent, anchor));
-                } finally {
-                    mountRegionStack.pop();
-                }
+                final S snippet = next;
+                branches.mount(snippet, (p, a) -> binder.mount(snippet, p, a));
                 return null;
             });
         }));
@@ -416,43 +371,15 @@ public final class Dom {
 
         Owner enclosingOwner = Signal.currentOwner();
         Owner hostOwner = enclosingOwner != null ? enclosingOwner.createChild() : Signal.createChildOwner();
-
-        final MountRegion[] activeRegionRef = new MountRegion[1];
-        registerNestedRegionIfSameParent(parent, anchor, () -> {
-            MountRegion r = activeRegionRef[0];
-            return r == null ? Collections.emptyList() : List.of(r);
-        });
-
-        final Owner[] branchOwnerRef = new Owner[1];
-        final Object[] currentKeyRef = new Object[1];
-        final boolean[] initializedRef = new boolean[1];
+        BranchManager<Object> branches = new BranchManager<>(parent, anchor, hostOwner);
 
         hostOwner.runWith(() -> Signal.renderEffect(() -> {
             Object nextKey = keySupplier.get();
-            if (initializedRef[0] && Objects.equals(currentKeyRef[0], nextKey)) {
+            if (branches.isActive(nextKey)) {
                 return;
             }
             Signal.untracked(() -> {
-                if (branchOwnerRef[0] != null) {
-                    branchOwnerRef[0].dispose();
-                    branchOwnerRef[0] = null;
-                    activeRegionRef[0] = null;
-                }
-                initializedRef[0] = true;
-                currentKeyRef[0] = nextKey;
-                if (body != null) {
-                    Owner branchOwner = hostOwner.createChild();
-                    MountRegion region = new MountRegion(parent);
-                    branchOwner.onCleanup(region::removeAll);
-                    branchOwnerRef[0] = branchOwner;
-                    activeRegionRef[0] = region;
-                    mountRegionStack.push(region);
-                    try {
-                        branchOwner.runWith(() -> body.accept(parent, anchor));
-                    } finally {
-                        mountRegionStack.pop();
-                    }
-                }
+                branches.mount(nextKey, body);
                 return null;
             });
         }));
@@ -477,8 +404,10 @@ public final class Dom {
      * Reactive keyed list reconciliation with an optional empty-list {@code {:else}} branch.
      *
      * <p>When the list is empty, all item entries are disposed and {@code elseBranch} is mounted
-     * inside its own {@link Owner} + {@link MountRegion}. When the list becomes non-empty, the
-     * {@code else} branch is disposed before mounting/reconciling items.
+     * inside its own {@link Owner} branch. When the list becomes non-empty, the {@code else} branch
+     * is disposed before mounting/reconciling items. When the {@code {#each}} is the sole child
+     * region of {@code parent}, clearing a non-empty list emits a single {@code CLEAR_CHILDREN}
+     * command and restores the trailing anchor.
      *
      * <p>Duplicate keys returned by an explicit {@code keyFn} are never silently hidden: a clear
      * warning is logged to {@code System.err} by default. Set the system property
@@ -500,21 +429,17 @@ public final class Dom {
         Owner enclosingOwner = Signal.currentOwner();
         Owner hostOwner = enclosingOwner != null ? enclosingOwner.createChild() : Signal.createChildOwner();
 
+        final EachList<T> entryList = new EachList<>();
         final List<EachEntry<T>> currentEntries = new ArrayList<>();
         final Map<Object, EachEntry<T>> entriesByKey = new LinkedHashMap<>();
-        final Owner[] elseOwnerRef = new Owner[1];
-        final MountRegion[] elseRegionRef = new MountRegion[1];
 
-        registerNestedRegionIfSameParent(parent, anchor, () -> {
-            List<MountRegion> regions = new ArrayList<>(currentEntries.size() + (elseRegionRef[0] == null ? 0 : 1));
-            for (EachEntry<T> entry : currentEntries) {
-                regions.add(entry.region);
-            }
-            if (elseRegionRef[0] != null) {
-                regions.add(elseRegionRef[0]);
-            }
-            return regions;
-        });
+        final AnchorNode rangeStart = AnchorNode.rangeBoundary();
+        final AnchorNode rangeEnd = AnchorNode.rangeBoundary();
+        insertInternalBefore(parent, rangeStart, anchor);
+        insertInternalBefore(parent, rangeEnd, anchor);
+        hostOwner.onCleanup(() -> removeRange(parent, rangeStart, rangeEnd));
+
+        final BranchManager<Boolean> elseManager = new BranchManager<>(parent, anchor, hostOwner);
 
         hostOwner.runWith(() -> Signal.renderEffect(() -> {
             Iterable<T> iterable = items.get();
@@ -529,34 +454,38 @@ public final class Dom {
                 int count = nextItems.size();
 
                 if (count == 0) {
-                    // Empty list: dispose all item entries and show the {:else} branch (if any).
-                    for (EachEntry<T> entry : currentEntries) {
-                        entry.owner.dispose();
-                    }
-                    currentEntries.clear();
-                    entriesByKey.clear();
-
-                    if (elseBranch != null && elseOwnerRef[0] == null) {
-                        Owner elseOwner = hostOwner.createChild();
-                        MountRegion region = new MountRegion(parent);
-                        elseOwner.onCleanup(region::removeAll);
-                        elseOwnerRef[0] = elseOwner;
-                        elseRegionRef[0] = region;
-                        mountRegionStack.push(region);
-                        try {
-                            elseOwner.runWith(() -> elseBranch.accept(parent, anchor));
-                        } finally {
-                            mountRegionStack.pop();
+                    if (!currentEntries.isEmpty()) {
+                        if (canFastClearEach(parent, anchor, rangeStart, rangeEnd)) {
+                            emitClearChildren(parent.id());
+                            discardRangeContent(parent, rangeStart, rangeEnd);
+                            if (anchor != null
+                                    && !anchor.isInternal()
+                                    && anchor.parent == parent
+                                    && anchor instanceof AnchorNode) {
+                                emitRecreateAnchor(parent, anchor);
+                            }
+                            for (EachEntry<T> entry : currentEntries) {
+                                entry.owner.dispose();
+                            }
+                        } else {
+                            for (EachEntry<T> entry : currentEntries) {
+                                entry.owner.dispose();
+                            }
                         }
+                        currentEntries.clear();
+                        entriesByKey.clear();
+                        entryList.clear();
+                    }
+
+                    if (elseBranch != null && !elseManager.isActive(Boolean.TRUE)) {
+                        elseManager.mount(Boolean.TRUE, elseBranch);
                     }
                     return null;
                 }
 
                 // Non-empty list: dispose any active {:else} branch first.
-                if (elseOwnerRef[0] != null) {
-                    elseOwnerRef[0].dispose();
-                    elseOwnerRef[0] = null;
-                    elseRegionRef[0] = null;
+                if (elseManager.hasActiveBranch()) {
+                    elseManager.clearActive();
                 }
 
                 List<Object> nextKeys = new ArrayList<>(count);
@@ -575,60 +504,74 @@ public final class Dom {
                     nextKeySet.add(effectiveKey);
                 }
 
-                // 1. Dispose and remove entries whose keys are no longer present
+                // 1. Dispose and remove entries whose keys are no longer present.
                 for (Map.Entry<Object, EachEntry<T>> existing : entriesByKey.entrySet()) {
                     if (!nextKeySet.contains(existing.getKey())) {
-                        existing.getValue().owner.dispose();
+                        EachEntry<T> entry = existing.getValue();
+                        entryList.unlink(entry);
+                        entry.owner.dispose();
                     }
                 }
 
-                // 2. Reuse existing entries (updating item/index signals) and mount new entries in forward order
+                // 2. Reuse existing entries (updating item/index signals) and reserve slots for new keys.
                 List<EachEntry<T>> nextEntries = new ArrayList<>(count);
+                for (int i = 0; i < count; i++) {
+                    nextEntries.add(null);
+                }
                 Map<Object, EachEntry<T>> nextEntriesByKey = new LinkedHashMap<>(count * 2);
 
                 for (int i = 0; i < count; i++) {
-                    T item = nextItems.get(i);
-                    Object key = nextKeys.get(i);
-                    EachEntry<T> entry = entriesByKey.get(key);
+                    EachEntry<T> entry = entriesByKey.get(nextKeys.get(i));
                     if (entry != null) {
-                        entry.itemState.set(item);
+                        entry.itemState.set(nextItems.get(i));
                         entry.indexState.set(i);
-                    } else {
-                        Node mountAnchor = findInitialMountAnchor(parent, anchor, nextKeys, i, entriesByKey);
-                        Owner itemOwner = hostOwner.createChild();
-                        State<T> itemState = Signal.state(item);
-                        State<Integer> indexState = Signal.state(i);
-                        MountRegion region = new MountRegion(parent);
-                        itemOwner.onCleanup(region::removeAll);
-
-                        entry = new EachEntry<>(itemOwner, itemState, indexState, region);
-                        mountRegionStack.push(region);
-                        try {
-                            final State<T> itemSignal = itemState;
-                            final State<Integer> indexSignal = indexState;
-                            itemOwner.runWith(() -> factory.mount(parent, mountAnchor, itemSignal::get, indexSignal::get));
-                        } finally {
-                            mountRegionStack.pop();
-                        }
-                    }
-                    nextEntries.add(entry);
-                    nextEntriesByKey.put(key, entry);
-                }
-
-                // 3. Reconcile DOM positions back-to-front, emitting INSERT_BEFORE only when a node is out of order
-                Node nextAnchor = anchor;
-                List<Node> liveNodes = new ArrayList<>();
-                for (int i = count - 1; i >= 0; i--) {
-                    liveNodes.clear();
-                    nextEntries.get(i).region.collectLiveNodes(liveNodes);
-                    for (int k = liveNodes.size() - 1; k >= 0; k--) {
-                        Node node = liveNodes.get(k);
-                        if (!isImmediatelyBefore(parent, node, nextAnchor)) {
-                            moveBefore(parent, node, nextAnchor);
-                        }
-                        nextAnchor = node;
+                        nextEntries.set(i, entry);
+                        nextEntriesByKey.put(nextKeys.get(i), entry);
                     }
                 }
+
+                // 3. Mount new entries for new keys in forward order, before the next existing entry.
+                for (int i = 0; i < count; i++) {
+                    if (nextEntries.get(i) != null) {
+                        continue;
+                    }
+                    EachEntry<T> before = null;
+                    for (int j = i + 1; j < count; j++) {
+                        EachEntry<T> candidate = nextEntries.get(j);
+                        if (candidate != null) {
+                            before = candidate;
+                            break;
+                        }
+                    }
+                    Node targetBoundary = before != null ? before.startAnchor : rangeEnd;
+                    AnchorNode start = AnchorNode.rangeBoundary();
+                    AnchorNode end = AnchorNode.rangeBoundary();
+                    insertInternalBefore(parent, start, targetBoundary);
+                    insertInternalBefore(parent, end, targetBoundary);
+
+                    Owner itemOwner = hostOwner.createChild();
+                    State<T> itemState = Signal.state(nextItems.get(i));
+                    State<Integer> indexState = Signal.state(i);
+                    EachEntry<T> entry = new EachEntry<>(itemOwner, itemState, indexState, start, end);
+                    itemOwner.onCleanup(() -> removeRange(parent, start, end));
+                    entryList.insertBefore(entry, before);
+
+                    pushNonTrackingRegion();
+                    try {
+                        final State<T> itemSignal = itemState;
+                        final State<Integer> indexSignal = indexState;
+                        itemOwner.runWith(() -> factory.mount(
+                                parent, end, itemSignal::get, indexSignal::get));
+                    } finally {
+                        popNonTrackingRegion();
+                    }
+
+                    nextEntries.set(i, entry);
+                    nextEntriesByKey.put(nextKeys.get(i), entry);
+                }
+
+                // 4. Linear-time forward reconciliation: move the shorter contiguous run of entries.
+                reconcileEachOrder(parent, entryList, nextEntries, rangeEnd);
 
                 currentEntries.clear();
                 currentEntries.addAll(nextEntries);
@@ -655,17 +598,86 @@ public final class Dom {
         }
     }
 
-    // ---- Package-private DOM mutation & emission helpers ----
+    // ---- Linear-time {#each} range reconciliation ----
+
+    /**
+     * Reorders entry ranges to match {@code desired} using a forward matched/stashed run-length
+     * heuristic. Each iteration finds the matched desired run {@code M} starting at the next desired
+     * entry and the stashed old prefix {@code S} preceding it in the current sibling order, then
+     * moves whichever contiguous block is shorter ({@code S} after {@code M} or {@code M} before
+     * {@code S}). Total work is linear because each entry is finalized as part of a matched run at
+     * most once and the bounded scan of {@code S} is capped by the matched run length.
+     */
+    private static <T> void reconcileEachOrder(
+            Element parent,
+            EachList<T> list,
+            List<EachEntry<T>> desired,
+            AnchorNode rangeEnd
+    ) {
+        int count = desired.size();
+        int d = 0;
+        EachEntry<T> cursor = list.head;
+        while (d < count) {
+            EachEntry<T> target = desired.get(d);
+
+            // Compute forward matched run length m starting at target (desired adjacency in current order).
+            int matched = 1;
+            EachEntry<T> tailM = target;
+            while (d + matched < count && tailM.nextEntry == desired.get(d + matched)) {
+                tailM = desired.get(d + matched);
+                matched++;
+            }
+
+            // Scan the current prefix S before target, capped at matched entries to stay linear.
+            int scanned = 0;
+            EachEntry<T> scan = cursor;
+            while (scanned <= matched && scan != null && scan != target) {
+                scan = scan.nextEntry;
+                scanned++;
+            }
+            boolean foundWithinMatched = scan == target && scanned <= matched;
+
+            if (scanned == 0 && foundWithinMatched) {
+                // target is already at cursor; matched run M stays put.
+            } else if (foundWithinMatched && scanned < matched) {
+                // Shorter block is S (stashed prefix): move S after M, before R (or range end).
+                EachEntry<T> sHead = cursor;
+                EachEntry<T> sTail = target.prevEntry;
+                EachEntry<T> rHead = tailM.nextEntry;
+                moveEntryBlock(parent, list, sHead, sTail, rHead, rangeEnd);
+            } else {
+                // Shorter (or equal) block is M: move M before S (cursor).
+                moveEntryBlock(parent, list, target, tailM, cursor, rangeEnd);
+            }
+
+            d += matched;
+            cursor = tailM.nextEntry;
+        }
+    }
+
+    private static <T> void moveEntryBlock(
+            Element parent,
+            EachList<T> list,
+            EachEntry<T> first,
+            EachEntry<T> last,
+            EachEntry<T> before,
+            AnchorNode rangeEnd
+    ) {
+        if (last.nextEntry == before) {
+            return;
+        }
+        Node targetNode = before != null ? before.startAnchor : rangeEnd;
+        moveRangeBefore(parent, first.startAnchor, last.endAnchor, targetNode);
+        list.moveBefore(first, last, before);
+    }
+
+    // ---- Package-private DOM mutation & range helpers ----
 
     static void appendChild(Element parent, Node child) {
         Signal.checkUiThread();
         Objects.requireNonNull(parent, "parent");
         Objects.requireNonNull(child, "child");
-        if (child.parent != null) {
-            child.parent.children.remove(child);
-        }
-        child.parent = parent;
-        parent.children.add(child);
+        linkChildBefore(parent, child, null);
         recordInsertedNode(parent, child);
         commandBuffer.appendChild(parent.id(), child.id());
     }
@@ -679,85 +691,267 @@ public final class Dom {
         }
         linkChildBefore(parent, child, anchor);
         recordInsertedNode(parent, child);
-        commandBuffer.insertBefore(parent.id(), child.id(), anchor == null ? 0 : anchor.id());
+        commandBuffer.insertBefore(parent.id(), child.id(), resolveNativeAnchor(parent, anchor));
     }
 
     private static void moveBefore(Element parent, Node child, Node anchor) {
         Signal.checkUiThread();
-        if (child == anchor) {
+        if (child == anchor || isImmediatelyBefore(parent, child, anchor)) {
             return;
         }
         linkChildBefore(parent, child, anchor);
-        commandBuffer.insertBefore(parent.id(), child.id(), anchor == null ? 0 : anchor.id());
+        commandBuffer.insertBefore(parent.id(), child.id(), resolveNativeAnchor(parent, anchor));
+    }
+
+    /**
+     * Inserts an internal range-boundary anchor into the Java sibling chain without emitting any
+     * native command.
+     */
+    static void insertInternalBefore(Element parent, Node internal, Node anchor) {
+        Signal.checkUiThread();
+        linkChildBefore(parent, internal, anchor);
     }
 
     private static void linkChildBefore(Element parent, Node child, Node anchor) {
         if (child.parent != null) {
-            child.parent.children.remove(child);
+            child.parent.unlinkChild(child);
         }
         child.parent = parent;
-        if (anchor == null) {
-            parent.children.add(child);
-        } else {
-            int idx = parent.children.indexOf(anchor);
-            if (idx >= 0) {
-                parent.children.add(idx, child);
+        Node insertAnchor = (anchor != null && anchor.parent == parent) ? anchor : null;
+        if (insertAnchor == null) {
+            Node last = parent.lastChild;
+            child.prevSibling = last;
+            child.nextSibling = null;
+            if (last != null) {
+                last.nextSibling = child;
             } else {
-                parent.children.add(child);
+                parent.firstChild = child;
+            }
+            parent.lastChild = child;
+        } else {
+            Node prev = insertAnchor.prevSibling;
+            child.prevSibling = prev;
+            child.nextSibling = insertAnchor;
+            insertAnchor.prevSibling = child;
+            if (prev != null) {
+                prev.nextSibling = child;
+            } else {
+                parent.firstChild = child;
             }
         }
     }
 
+    private static int resolveNativeAnchor(Element parent, Node anchor) {
+        if (anchor == null) {
+            return 0;
+        }
+        if (!anchor.isInternal()) {
+            return anchor.id();
+        }
+        if (anchor.parent != parent) {
+            return 0;
+        }
+        Node next = anchor.nextSibling;
+        while (next != null && next.isInternal()) {
+            next = next.nextSibling;
+        }
+        return next == null ? 0 : next.id();
+    }
+
     private static void recordInsertedNode(Element parent, Node child) {
+        if (child.isInternal()) {
+            return;
+        }
         MountRegion top = mountRegionStack.peek();
         if (top != null && top.targetParent == parent) {
             top.recordNode(child);
         }
     }
 
-    private static void registerNestedRegionIfSameParent(
-            Element parent,
-            Node anchor,
-            Supplier<List<MountRegion>> childRegionsSupplier
-    ) {
-        MountRegion top = mountRegionStack.peek();
-        if (top != null && top.targetParent == parent) {
-            top.recordChildRegionsBefore(anchor, childRegionsSupplier);
+    static void pushNonTrackingRegion() {
+        mountRegionStack.push(NON_TRACKING_REGION);
+    }
+
+    static void popNonTrackingRegion() {
+        mountRegionStack.pop();
+    }
+
+    /**
+     * Removes all nodes strictly between {@code start} and {@code end}, leaving the two range
+     * boundaries linked in place. Real nodes emit {@code REMOVE_NODE}; internal nested range
+     * boundaries are discarded silently.
+     */
+    static void clearRangeContent(Element parent, Node start, Node end) {
+        if (start == null || end == null) {
+            return;
+        }
+        if (start.parent != parent || end.parent != parent) {
+            return;
+        }
+        Node node = start.nextSibling;
+        while (node != null && node != end) {
+            Node next = node.nextSibling;
+            if (node.parent == parent) {
+                if (node.isInternal()) {
+                    parent.unlinkChild(node);
+                    node.markRemovedAndCleanupSubtree();
+                } else {
+                    node.remove();
+                }
+            }
+            node = next;
         }
     }
 
-    private static <T> Node findInitialMountAnchor(
-            Element parent,
-            Node fallbackAnchor,
-            List<Object> nextKeys,
-            int currentIndex,
-            Map<Object, EachEntry<T>> oldEntriesByKey
-    ) {
-        List<Node> temp = new ArrayList<>();
-        for (int j = currentIndex + 1; j < nextKeys.size(); j++) {
-            EachEntry<T> existing = oldEntriesByKey.get(nextKeys.get(j));
-            if (existing != null) {
-                temp.clear();
-                existing.region.collectLiveNodes(temp);
-                if (!temp.isEmpty() && temp.get(0).parent == parent) {
-                    return temp.get(0);
-                }
-            }
+    /**
+     * Removes all nodes strictly between {@code start} and {@code end} without emitting per-node
+     * removal commands (used after a native {@code CLEAR_CHILDREN}), marking every subtree clean.
+     */
+    static void discardRangeContent(Element parent, Node start, Node end) {
+        if (start == null || end == null) {
+            return;
         }
-        return fallbackAnchor;
+        if (start.parent != parent || end.parent != parent) {
+            return;
+        }
+        Node node = start.nextSibling;
+        while (node != null && node != end) {
+            Node next = node.nextSibling;
+            if (node.parent == parent) {
+                parent.unlinkChild(node);
+            }
+            node.markRemovedAndCleanupSubtree();
+            node = next;
+        }
+    }
+
+    /**
+     * Removes all nodes in the inclusive range {@code [start, end]} together with the two internal
+     * boundary anchors.
+     */
+    static void removeRange(Element parent, Node start, Node end) {
+        if (start == null || end == null) {
+            return;
+        }
+        if (start.parent == parent && end.parent == parent) {
+            clearRangeContent(parent, start, end);
+        }
+        unlinkInternal(parent, start);
+        unlinkInternal(parent, end);
+    }
+
+    static void unlinkInternal(Element parent, Node node) {
+        if (node == null) {
+            return;
+        }
+        if (node.parent != null) {
+            node.parent.unlinkChild(node);
+        }
+        node.markRemovedAndCleanupSubtree();
+    }
+
+    /**
+     * Moves the contiguous sibling range {@code [start, end]} (including both internal boundaries
+     * and any nested internal boundaries) before {@code target}, emitting {@code INSERT_BEFORE}
+     * only for real nodes in forward order.
+     */
+    static void moveRangeBefore(Element parent, Node start, Node end, Node target) {
+        Signal.checkUiThread();
+        if (start == null || end == null) {
+            return;
+        }
+        if (start.parent != parent || end.parent != parent) {
+            return;
+        }
+        Node actualTarget = (target != null && target.parent == parent) ? target : null;
+        if (end.nextSibling == actualTarget) {
+            return;
+        }
+        int nativeTarget = resolveNativeAnchor(parent, actualTarget);
+
+        Node node = start.nextSibling;
+        while (node != null && node != end) {
+            if (!node.isInternal() && node.parent == parent && !node.isRemoved()) {
+                commandBuffer.insertBefore(parent.id(), node.id(), nativeTarget);
+            }
+            node = node.nextSibling;
+        }
+
+        Node before = start.prevSibling;
+        Node after = end.nextSibling;
+        if (before != null) {
+            before.nextSibling = after;
+        } else {
+            parent.firstChild = after;
+        }
+        if (after != null) {
+            after.prevSibling = before;
+        } else {
+            parent.lastChild = before;
+        }
+
+        Node targetPrev = actualTarget == null ? parent.lastChild : actualTarget.prevSibling;
+        start.prevSibling = targetPrev;
+        end.nextSibling = actualTarget;
+        if (targetPrev != null) {
+            targetPrev.nextSibling = start;
+        } else {
+            parent.firstChild = start;
+        }
+        if (actualTarget != null) {
+            actualTarget.prevSibling = end;
+        } else {
+            parent.lastChild = end;
+        }
+    }
+
+    static void emitClearChildren(int parentId) {
+        Signal.checkUiThread();
+        commandBuffer.clearChildren(parentId);
+    }
+
+    static void emitRecreateAnchor(Element parent, Node anchor) {
+        Signal.checkUiThread();
+        commandBuffer.createAnchor(anchor.id());
+        commandBuffer.appendChild(parent.id(), anchor.id());
+    }
+
+    private static boolean canFastClearEach(Element parent, Node anchor, Node rangeStart, Node rangeEnd) {
+        if (rangeStart == null || rangeEnd == null
+                || rangeStart.parent != parent || rangeEnd.parent != parent) {
+            return false;
+        }
+        if (anchor != null && !anchor.isInternal() && !(anchor instanceof AnchorNode)) {
+            return false;
+        }
+        boolean insideItems = false;
+        boolean sawEnd = false;
+        for (Node node = parent.firstChild; node != null; node = node.nextSibling) {
+            if (node == rangeStart) {
+                insideItems = true;
+                continue;
+            }
+            if (node == rangeEnd) {
+                insideItems = false;
+                sawEnd = true;
+                continue;
+            }
+            if (node.isInternal() || node == anchor || insideItems) {
+                continue;
+            }
+            return false;
+        }
+        return sawEnd;
     }
 
     private static boolean isImmediatelyBefore(Element parent, Node node, Node anchor) {
-        List<Node> children = parent.children;
-        int nodeIdx = children.indexOf(node);
-        if (nodeIdx < 0) {
+        if (node == null || node.parent != parent) {
             return false;
         }
         if (anchor == null) {
-            return nodeIdx == children.size() - 1;
+            return node.nextSibling == null;
         }
-        int anchorIdx = children.indexOf(anchor);
-        return anchorIdx >= 0 && nodeIdx + 1 == anchorIdx;
+        return anchor.parent == parent && node.nextSibling == anchor;
     }
 
     static void emitRemoveNode(int nodeId) {
@@ -803,68 +997,136 @@ public final class Dom {
         final Owner owner;
         final State<T> itemState;
         final State<Integer> indexState;
-        final MountRegion region;
+        final AnchorNode startAnchor;
+        final AnchorNode endAnchor;
+        EachEntry<T> prevEntry;
+        EachEntry<T> nextEntry;
 
-        EachEntry(Owner owner, State<T> itemState, State<Integer> indexState, MountRegion region) {
+        EachEntry(
+                Owner owner,
+                State<T> itemState,
+                State<Integer> indexState,
+                AnchorNode startAnchor,
+                AnchorNode endAnchor
+        ) {
             this.owner = owner;
             this.itemState = itemState;
             this.indexState = indexState;
-            this.region = region;
+            this.startAnchor = startAnchor;
+            this.endAnchor = endAnchor;
+        }
+    }
+
+    private static final class EachList<T> {
+        EachEntry<T> head;
+        EachEntry<T> tail;
+
+        void clear() {
+            head = null;
+            tail = null;
+        }
+
+        void insertBefore(EachEntry<T> entry, EachEntry<T> before) {
+            if (before == null) {
+                EachEntry<T> last = tail;
+                entry.prevEntry = last;
+                entry.nextEntry = null;
+                if (last != null) {
+                    last.nextEntry = entry;
+                } else {
+                    head = entry;
+                }
+                tail = entry;
+            } else {
+                EachEntry<T> prev = before.prevEntry;
+                entry.prevEntry = prev;
+                entry.nextEntry = before;
+                before.prevEntry = entry;
+                if (prev != null) {
+                    prev.nextEntry = entry;
+                } else {
+                    head = entry;
+                }
+            }
+        }
+
+        void unlink(EachEntry<T> entry) {
+            EachEntry<T> prev = entry.prevEntry;
+            EachEntry<T> next = entry.nextEntry;
+            if (prev != null) {
+                prev.nextEntry = next;
+            } else if (head == entry) {
+                head = next;
+            }
+            if (next != null) {
+                next.prevEntry = prev;
+            } else if (tail == entry) {
+                tail = prev;
+            }
+            entry.prevEntry = null;
+            entry.nextEntry = null;
+        }
+
+        void moveBefore(EachEntry<T> first, EachEntry<T> last, EachEntry<T> before) {
+            if (last.nextEntry == before) {
+                return;
+            }
+            EachEntry<T> prev = first.prevEntry;
+            EachEntry<T> next = last.nextEntry;
+            if (prev != null) {
+                prev.nextEntry = next;
+            } else {
+                head = next;
+            }
+            if (next != null) {
+                next.prevEntry = prev;
+            } else {
+                tail = prev;
+            }
+
+            if (before != null) {
+                EachEntry<T> beforePrev = before.prevEntry;
+                first.prevEntry = beforePrev;
+                last.nextEntry = before;
+                before.prevEntry = last;
+                if (beforePrev != null) {
+                    beforePrev.nextEntry = first;
+                } else {
+                    head = first;
+                }
+            } else {
+                EachEntry<T> lastExisting = tail;
+                first.prevEntry = lastExisting;
+                last.nextEntry = null;
+                if (lastExisting != null) {
+                    lastExisting.nextEntry = first;
+                } else {
+                    head = first;
+                }
+                tail = last;
+            }
         }
     }
 
     private static final class MountRegion {
         final Element targetParent;
-        final List<Object> entries = new ArrayList<>();
+        final List<Node> nodes = new ArrayList<>();
 
         MountRegion(Element targetParent) {
             this.targetParent = targetParent;
         }
 
         void recordNode(Node node) {
-            if (!entries.contains(node)) {
-                entries.add(node);
+            if (!nodes.contains(node)) {
+                nodes.add(node);
             }
-        }
-
-        void recordChildRegionsBefore(Node anchor, Supplier<List<MountRegion>> supplier) {
-            if (anchor != null) {
-                int idx = entries.indexOf(anchor);
-                if (idx >= 0) {
-                    entries.add(idx, supplier);
-                    return;
-                }
-            }
-            entries.add(supplier);
         }
 
         void removeAll() {
-            for (Object entry : entries) {
-                if (entry instanceof Node node) {
-                    node.remove();
-                }
+            for (Node node : nodes) {
+                node.remove();
             }
-            entries.clear();
-        }
-
-        @SuppressWarnings("unchecked")
-        void collectLiveNodes(List<Node> out) {
-            for (Object entry : entries) {
-                if (entry instanceof Node node) {
-                    if (!node.isRemoved() && node.parent == targetParent) {
-                        out.add(node);
-                    }
-                } else if (entry instanceof Supplier<?> supplier) {
-                    List<MountRegion> children = ((Supplier<List<MountRegion>>) supplier).get();
-                    if (children != null) {
-                        for (MountRegion child : children) {
-                            if (child != null) {
-                                child.collectLiveNodes(out);
-                            }
-                        }
-                    }
-                }
-            }
+            nodes.clear();
         }
     }
 }

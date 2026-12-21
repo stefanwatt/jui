@@ -4,7 +4,7 @@ use jui_gpui::protocol::{
     Command as DomCommand, EVENT_CHANGE, EVENT_CLICK, EVENT_INPUT, EVENT_KEYDOWN, EVENT_MOUSEENTER,
 };
 use jui_gpui::style::{parse_color, resolve_element_style_with_state};
-use support::{click_node, mount_inline, E2eProject};
+use support::{click_node, mount_inline, E2eProject, E2eSession};
 
 #[test]
 fn counter_example_full_pipeline_e2e() {
@@ -627,6 +627,217 @@ fn inline_fixture_each_else_toggles_empty_and_items() {
     app.dispose().expect("dispose");
     assert_eq!(app.registered_count(), 0);
     assert!(app.arena().root_children().is_empty());
+}
+
+const STRESS_DATA_JAVA: &str = r#"
+package demo;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+public final class StressData {
+    public static final int COUNT = 1000;
+    private StressData() {}
+    public static List<String> initial() {
+        List<String> out = new ArrayList<>(COUNT);
+        for (int i = 0; i < COUNT; i++) out.add("item-" + i);
+        return out;
+    }
+    public static List<String> reversed(List<String> in) {
+        List<String> out = new ArrayList<>(in);
+        Collections.reverse(out);
+        return out;
+    }
+    public static List<String> shuffled(List<String> in) {
+        List<String> out = new ArrayList<>(in);
+        int n = out.size();
+        for (int i = 0; i < n; i++) {
+            int j = (i * 37 + 11) % n;
+            String tmp = out.get(i);
+            out.set(i, out.get(j));
+            out.set(j, tmp);
+        }
+        return out;
+    }
+    public static List<String> inserted(List<String> in) {
+        List<String> out = new ArrayList<>(in);
+        for (int i = 0; i < 100; i++) {
+            out.add((i * 97) % (out.size() + 1), "inserted-" + i);
+        }
+        return out;
+    }
+    public static List<String> deleted(List<String> in) {
+        List<String> out = new ArrayList<>(in);
+        for (int i = out.size() - 1; i >= 0; i--) {
+            if (i % 7 == 3) out.remove(i);
+        }
+        return out;
+    }
+    public static List<String> empty() {
+        return new ArrayList<>();
+    }
+}
+"#;
+
+const INLINE_EACH_1000_STRESS_FIXTURE: &str = r#"
+<script>
+    package demo;
+    import java.util.List;
+    List<String> items = $state(StressData.initial());
+    void reverseItems() { items = StressData.reversed(items); }
+    void shuffleItems() { items = StressData.shuffled(items); }
+    void insertItems() { items = StressData.inserted(items); }
+    void deleteItems() { items = StressData.deleted(items); }
+    void clearItems() { items = StressData.empty(); }
+</script>
+<div class="stress-host">
+    <button class="reverse" onclick={reverseItems}>Reverse</button>
+    <button class="shuffle" onclick={shuffleItems}>Shuffle</button>
+    <button class="insert" onclick={insertItems}>Insert</button>
+    <button class="delete" onclick={deleteItems}>Delete</button>
+    <button class="clear" onclick={clearItems}>Clear</button>
+    {#each items as item (item)}
+        <span class="item">{item}</span>
+    {/each}
+</div>
+"#;
+
+#[test]
+fn inline_fixture_each_1000_item_reconciliation_in_dom_arena() {
+    let mut app = E2eProject::inline("EachStress", INLINE_EACH_1000_STRESS_FIXTURE)
+        .with_java("demo/StressData.java", STRESS_DATA_JAVA)
+        .entry("EachStress")
+        .mount()
+        .expect("1,000-item #each stress fixture should compile and mount");
+
+    let mut expected: Vec<String> = (0..1000).map(|i| format!("item-{i}")).collect();
+    assert_eq!(app.registered_count(), 5, "five stress control buttons");
+    assert_eq!(app.find_by_class("item").len(), 1000);
+    assert_eq!(item_texts(&app), expected, "initial 1,000-item order in DomArena");
+
+    // 1. Reverse: every row reused, exactly 999 INSERT_BEFORE commands in DomArena order.
+    let reverse_btn = app.one_by_class("reverse");
+    let reverse_out = click_node(&mut app, reverse_btn);
+    expected.reverse();
+    assert_eq!(item_texts(&app), expected, "reversed order in DomArena");
+    assert_eq!(
+        reverse_out
+            .commands
+            .iter()
+            .filter(|c| matches!(c, DomCommand::InsertBefore { .. }))
+            .count(),
+        999,
+        "1,000-row reversal emits 999 INSERT_BEFORE moves"
+    );
+    assert_eq!(
+        reverse_out.commands.len(),
+        999,
+        "reverse emits only INSERT_BEFORE commands (no remounts/removals)"
+    );
+
+    // 2. Deterministic shuffle: reuses all rows and matches exact DomArena order.
+    let shuffle_btn = app.one_by_class("shuffle");
+    let shuffle_out = click_node(&mut app, shuffle_btn);
+    let n = expected.len();
+    for i in 0..n {
+        let j = (i * 37 + 11) % n;
+        expected.swap(i, j);
+    }
+    assert_eq!(item_texts(&app), expected, "shuffled order in DomArena");
+    let shuffle_moves = shuffle_out
+        .commands
+        .iter()
+        .filter(|c| matches!(c, DomCommand::InsertBefore { .. }))
+        .count();
+    assert!(shuffle_moves > 0 && shuffle_moves <= 1000, "bounded shuffle moves: {shuffle_moves}");
+    assert!(!shuffle_out
+        .commands
+        .iter()
+        .any(|c| matches!(c, DomCommand::CreateElement { .. } | DomCommand::RemoveNode { .. })));
+
+    // 3. Insert 100 new keyed rows: exactly 100 INSERT_BEFORE + 100 CREATE_ELEMENT.
+    let insert_btn = app.one_by_class("insert");
+    let insert_out = click_node(&mut app, insert_btn);
+    for i in 0..100 {
+        let pos = (i * 97) % (expected.len() + 1);
+        expected.insert(pos, format!("inserted-{i}"));
+    }
+    assert_eq!(item_texts(&app), expected, "inserted order in DomArena");
+    assert_eq!(
+        insert_out
+            .commands
+            .iter()
+            .filter(|c| matches!(c, DomCommand::InsertBefore { .. }))
+            .count(),
+        100,
+        "100 new rows emit 100 INSERT_BEFORE"
+    );
+    assert_eq!(
+        insert_out
+            .commands
+            .iter()
+            .filter(|c| matches!(c, DomCommand::CreateElement { .. }))
+            .count(),
+        100,
+        "only the 100 new rows are created"
+    );
+    assert!(!insert_out
+        .commands
+        .iter()
+        .any(|c| matches!(c, DomCommand::RemoveNode { .. })));
+
+    // 4. Delete deterministic subset: keeps relative order, zero moves, one REMOVE_NODE each.
+    let delete_btn = app.one_by_class("delete");
+    let delete_out = click_node(&mut app, delete_btn);
+    let before_delete = expected.len();
+    expected = expected
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| i % 7 != 3)
+        .map(|(_, item)| item)
+        .collect();
+    let deleted = before_delete - expected.len();
+    assert!(deleted > 0);
+    assert_eq!(item_texts(&app), expected, "deleted subset order in DomArena");
+    assert!(!delete_out
+        .commands
+        .iter()
+        .any(|c| matches!(c, DomCommand::InsertBefore { .. })));
+    assert_eq!(
+        delete_out
+            .commands
+            .iter()
+            .filter(|c| matches!(c, DomCommand::RemoveNode { .. }))
+            .count(),
+        deleted,
+        "one REMOVE_NODE per deleted key"
+    );
+
+    // 5. Clear all: every remaining row removed cleanly from DomArena.
+    let remaining = expected.len();
+    let clear_btn = app.one_by_class("clear");
+    let clear_out = click_node(&mut app, clear_btn);
+    expected.clear();
+    assert!(app.find_by_class("item").is_empty(), "all item DOM removed");
+    assert_eq!(
+        clear_out
+            .commands
+            .iter()
+            .filter(|c| matches!(c, DomCommand::RemoveNode { .. }))
+            .count(),
+        remaining,
+        "clear removes every remaining row"
+    );
+
+    let dispose_out = app.dispose().expect("dispose stress fixture");
+    assert_eq!(dispose_out.registered_count, 0, "no leaked handlers");
+    assert!(app.arena().root_children().is_empty());
+}
+
+fn item_texts(app: &E2eSession) -> Vec<String> {
+    app.find_by_class("item")
+        .into_iter()
+        .map(|id| app.text_content(id))
+        .collect()
 }
 
 #[test]

@@ -945,6 +945,114 @@ mod tests {
     }
 
     #[test]
+    fn dom_arena_1000_item_reorder_and_benchmark() {
+        use std::time::Instant;
+
+        const N: u32 = 1000;
+        const PARENT: u32 = 1;
+        const ANCHOR: u32 = 2;
+        const FIRST: u32 = 3;
+
+        fn build_arena() -> DomArena {
+            let mut arena = DomArena::new();
+            arena.apply_command(Command::CreateElement {
+                node_id: PARENT,
+                tag: "ul".into(),
+            });
+            arena.apply_command(Command::AppendChild {
+                parent_id: 0,
+                child_id: PARENT,
+            });
+            arena.apply_command(Command::CreateAnchor { node_id: ANCHOR });
+            arena.apply_command(Command::AppendChild {
+                parent_id: PARENT,
+                child_id: ANCHOR,
+            });
+            for i in 0..N {
+                let id = FIRST + i;
+                arena.apply_command(Command::CreateElement {
+                    node_id: id,
+                    tag: "li".into(),
+                });
+                arena.apply_command(Command::InsertBefore {
+                    parent_id: PARENT,
+                    child_id: id,
+                    anchor_id: ANCHOR,
+                });
+            }
+            arena
+        }
+
+        fn element_children(arena: &DomArena, parent: u32) -> Vec<u32> {
+            match &arena.get(parent).expect("parent exists").kind {
+                NodeKind::Element(el) => el.children.clone(),
+                other => panic!("expected element, got {other:?}"),
+            }
+        }
+
+        let mut arena = build_arena();
+        assert_eq!(element_children(&arena, PARENT).len(), (N + 1) as usize);
+
+        // The command sequence emitted by Java's shorter-block reverse heuristic:
+        // move each node N-1 down to 1 immediately before the first node.
+        let reverse_commands: Vec<Command> = (1..N)
+            .rev()
+            .map(|i| Command::InsertBefore {
+                parent_id: PARENT,
+                child_id: FIRST + i,
+                anchor_id: FIRST,
+            })
+            .collect();
+        assert_eq!(reverse_commands.len(), (N - 1) as usize);
+
+        let reverse_start = Instant::now();
+        for command in &reverse_commands {
+            arena.apply_command(command.clone());
+        }
+        let reverse_elapsed = reverse_start.elapsed();
+
+        let mut expected: Vec<u32> = (0..N).rev().map(|i| FIRST + i).collect();
+        expected.push(ANCHOR);
+        assert_eq!(
+            element_children(&arena, PARENT),
+            expected,
+            "1,000-item reversal must match exact expected child order"
+        );
+
+        // Reverse back to the original order: insert 0..N-2 immediately before the old head.
+        let restore_commands: Vec<Command> = (0..N - 1)
+            .map(|i| Command::InsertBefore {
+                parent_id: PARENT,
+                child_id: FIRST + i,
+                anchor_id: FIRST + N - 1,
+            })
+            .collect();
+        let restore_start = Instant::now();
+        for command in &restore_commands {
+            arena.apply_command(command.clone());
+        }
+        let restore_elapsed = restore_start.elapsed();
+
+        let mut original: Vec<u32> = (0..N).map(|i| FIRST + i).collect();
+        original.push(ANCHOR);
+        assert_eq!(
+            element_children(&arena, PARENT),
+            original,
+            "second 1,000-item reorder must restore exact original child order"
+        );
+
+        println!(
+            "[jui-gpui bench] DomArena 1000-item reorder ({} InsertBefore each): reverse={:?}, restore={:?}",
+            N - 1,
+            reverse_elapsed,
+            restore_elapsed
+        );
+        // Guard against accidental quadratic blowups while keeping CI timing assertions generous.
+        assert!(reverse_elapsed.as_secs_f64() < 5.0, "reverse reorder unexpectedly slow: {reverse_elapsed:?}");
+        assert!(restore_elapsed.as_secs_f64() < 5.0, "restore reorder unexpectedly slow: {restore_elapsed:?}");
+    }
+
+    #[test]
     fn focusability_rules_and_preorder_tab_cycling() {
         let mut arena = DomArena::new();
 
