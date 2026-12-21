@@ -97,14 +97,17 @@ public final class BranchManager<K> {
      * for future mounts.
      */
     public void clearActive() {
-        if (activeOwner != null) {
-            Owner owner = activeOwner;
-            activeOwner = null;
-            owner.dispose();
+        Owner owner = activeOwner;
+        activeOwner = null;
+        try {
+            if (owner != null) {
+                owner.dispose();
+            }
+        } finally {
+            Dom.clearRangeContent(parent, startAnchor, endAnchor);
+            hasActive = false;
+            activeKey = null;
         }
-        Dom.clearRangeContent(parent, startAnchor, endAnchor);
-        hasActive = false;
-        activeKey = null;
     }
 
     /**

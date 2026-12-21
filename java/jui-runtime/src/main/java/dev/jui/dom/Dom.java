@@ -530,19 +530,23 @@ public final class Dom {
                     }
                 }
 
-                // 3. Mount new entries for new keys in forward order, before the next existing entry.
+                // 3. Mount new entries for new keys in forward order in O(n) by precomputing the
+                // next existing entry after each index.
+                @SuppressWarnings("unchecked")
+                EachEntry<T>[] nextExistingAfter = new EachEntry[count];
+                EachEntry<T> nextExisting = null;
+                for (int i = count - 1; i >= 0; i--) {
+                    nextExistingAfter[i] = nextExisting;
+                    EachEntry<T> candidate = nextEntries.get(i);
+                    if (candidate != null) {
+                        nextExisting = candidate;
+                    }
+                }
                 for (int i = 0; i < count; i++) {
                     if (nextEntries.get(i) != null) {
                         continue;
                     }
-                    EachEntry<T> before = null;
-                    for (int j = i + 1; j < count; j++) {
-                        EachEntry<T> candidate = nextEntries.get(j);
-                        if (candidate != null) {
-                            before = candidate;
-                            break;
-                        }
-                    }
+                    EachEntry<T> before = nextExistingAfter[i];
                     Node targetBoundary = before != null ? before.startAnchor : rangeEnd;
                     AnchorNode start = AnchorNode.rangeBoundary();
                     AnchorNode end = AnchorNode.rangeBoundary();
@@ -867,16 +871,21 @@ public final class Dom {
         if (end.nextSibling == actualTarget) {
             return;
         }
-        int nativeTarget = resolveNativeAnchor(parent, actualTarget);
-
-        Node node = start.nextSibling;
-        while (node != null && node != end) {
-            if (!node.isInternal() && node.parent == parent && !node.isRemoved()) {
-                commandBuffer.insertBefore(parent.id(), node.id(), nativeTarget);
+        // Guard against pointer cycles if `actualTarget` lies inside `[start, end]`.
+        if (actualTarget != null) {
+            for (Node check = start; check != null; check = check.nextSibling) {
+                if (check == actualTarget) {
+                    return;
+                }
+                if (check == end) {
+                    break;
+                }
             }
-            node = node.nextSibling;
         }
 
+        // Unlink `[start, end]` from the Java sibling chain FIRST so resolving the native anchor
+        // for `actualTarget` skips past empty sibling ranges instead of hitting a node inside
+        // `[start, end]` itself.
         Node before = start.prevSibling;
         Node after = end.nextSibling;
         if (before != null) {
@@ -888,6 +897,19 @@ public final class Dom {
             after.prevSibling = before;
         } else {
             parent.lastChild = before;
+        }
+        start.prevSibling = null;
+        end.nextSibling = null;
+
+        int nativeTarget = resolveNativeAnchor(parent, actualTarget);
+
+        Node node = start.nextSibling;
+        while (node != null && node != end) {
+            if (!node.isInternal() && node.parent == parent && !node.isRemoved()
+                    && node.id() != nativeTarget) {
+                commandBuffer.insertBefore(parent.id(), node.id(), nativeTarget);
+            }
+            node = node.nextSibling;
         }
 
         Node targetPrev = actualTarget == null ? parent.lastChild : actualTarget.prevSibling;
@@ -932,6 +954,9 @@ public final class Dom {
                 continue;
             }
             if (node == rangeEnd) {
+                if (!insideItems) {
+                    return false;
+                }
                 insideItems = false;
                 sawEnd = true;
                 continue;

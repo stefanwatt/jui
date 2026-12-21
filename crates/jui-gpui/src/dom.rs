@@ -481,7 +481,7 @@ impl DomArena {
                 child_id,
                 anchor_id,
             } => {
-                if child_id == ROOT_NODE_ID || parent_id == child_id {
+                if child_id == ROOT_NODE_ID || parent_id == child_id || child_id == anchor_id {
                     return;
                 }
                 if !self.nodes.contains_key(&parent_id) || !self.nodes.contains_key(&child_id) {

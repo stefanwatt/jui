@@ -341,6 +341,7 @@ impl<'a> CodeGenerator<'a> {
 
     fn has_explicit_children_prop(&self) -> bool {
         self.script.props.iter().any(|p| p.name == "children")
+            || self.script.bindables.iter().any(|b| b.name == "children")
     }
 
     fn emit_props_builder(&mut self) {
@@ -357,6 +358,10 @@ impl<'a> CodeGenerator<'a> {
         for bindable in &self.script.bindables {
             self.line(&format!(
                 "private Binding<{}> {};",
+                bindable.boxed_type, bindable.name
+            ));
+            self.line(&format!(
+                "private Supplier<{}> {}__ro;",
                 bindable.boxed_type, bindable.name
             ));
         }
@@ -399,6 +404,7 @@ impl<'a> CodeGenerator<'a> {
             ));
             self.indent += 1;
             self.line(&format!("this.{} = binding;", bindable.name));
+            self.line(&format!("this.{}__ro = null;", bindable.name));
             self.line("return this;");
             self.indent -= 1;
             self.line("}");
@@ -409,10 +415,8 @@ impl<'a> CodeGenerator<'a> {
                 bindable.name, bindable.boxed_type
             ));
             self.indent += 1;
-            self.line(&format!(
-                "this.{} = Binding.fromReadOnly(supplier, () -> null);",
-                bindable.name
-            ));
+            self.line(&format!("this.{} = null;", bindable.name));
+            self.line(&format!("this.{}__ro = supplier;", bindable.name));
             self.line("return this;");
             self.indent -= 1;
             self.line("}");
@@ -426,10 +430,8 @@ impl<'a> CodeGenerator<'a> {
                     bindable.name, bindable.boxed_type
                 ));
                 self.indent += 1;
-                self.line(&format!(
-                    "this.{} = Binding.fromReadOnly(() -> value, () -> value);",
-                    bindable.name
-                ));
+                self.line(&format!("this.{} = null;", bindable.name));
+                self.line(&format!("this.{}__ro = () -> value;", bindable.name));
                 self.line("return this;");
                 self.indent -= 1;
                 self.line("}");
@@ -494,19 +496,28 @@ impl<'a> CodeGenerator<'a> {
         // 1b. Initialize bindable props
         for bindable in &self.script.bindables {
             self.src_comment(bindable.line);
-            let local_init = if let Some(default_expr) = &bindable.default_expr {
-                let rewritten = rewrite_expression(default_expr, env)?;
-                format!("Binding.<{}>local({rewritten})", bindable.boxed_type)
+            let fallback_expr = if let Some(default_expr) = &bindable.default_expr {
+                rewrite_expression(default_expr, env)?
             } else {
-                format!("Binding.<{}>local(null)", bindable.boxed_type)
+                "null".to_string()
             };
             self.line(&format!("if (__props.{} != null) {{", bindable.name));
             self.indent += 1;
             self.line(&format!("this.{} = __props.{};", bindable.name, bindable.name));
             self.indent -= 1;
+            self.line(&format!("}} else if (__props.{}__ro != null) {{", bindable.name));
+            self.indent += 1;
+            self.line(&format!(
+                "this.{} = Binding.<{}>fromReadOnly(__props.{}__ro, () -> ({fallback_expr}));",
+                bindable.name, bindable.boxed_type, bindable.name
+            ));
+            self.indent -= 1;
             self.line("} else {");
             self.indent += 1;
-            self.line(&format!("this.{} = {local_init};", bindable.name));
+            self.line(&format!(
+                "this.{} = Binding.<{}>local({fallback_expr});",
+                bindable.name, bindable.boxed_type
+            ));
             self.indent -= 1;
             self.line("}");
         }
@@ -1120,14 +1131,6 @@ impl<'a> CodeGenerator<'a> {
             }
         }
 
-        if let Some((attr, target)) = bind_this {
-            self.validate_bind_target(&target, "bind:this", attr.line)?;
-            let assign = self.target_assign(&target, &var, env)?;
-            self.line(&format!("{assign};"));
-            let reset = self.target_assign(&target, "null", env)?;
-            self.line(&format!("Signal.onCleanup(() -> {{ {reset}; }});"));
-        }
-
         if let Some((attr, target)) = bind_value {
             let tag_lower = el.tag_name.to_ascii_lowercase();
             if !matches!(tag_lower.as_str(), "input" | "textarea" | "select") {
@@ -1140,7 +1143,7 @@ impl<'a> CodeGenerator<'a> {
                     ),
                 ));
             }
-            self.validate_bind_target(&target, "bind:value", attr.line)?;
+            self.validate_bind_target(&target, "bind:value", attr.line, env)?;
             let getter = rewrite_expression(&target, env)?;
             let temp = format!("__bind_val_{}", self.next_id());
             self.line("Signal.renderEffect(() -> {");
@@ -1154,7 +1157,7 @@ impl<'a> CodeGenerator<'a> {
 
             let param = self.fresh_param("jui_ev", env);
             let value_expr = format!("{param}.value()");
-            let converted = self.bind_value_conversion(&target, &value_expr, &getter);
+            let converted = self.bind_value_conversion(&target, &value_expr, &getter, env);
             let setter = self.target_assign(&target, &converted, env)?;
             let method = if tag_lower == "select" {
                 "onChange"
@@ -1176,7 +1179,7 @@ impl<'a> CodeGenerator<'a> {
                     ),
                 ));
             }
-            self.validate_bind_target(&target, "bind:checked", attr.line)?;
+            self.validate_bind_target(&target, "bind:checked", attr.line, env)?;
             let getter = rewrite_expression(&target, env)?;
             self.line(&format!(
                 "Signal.renderEffect(() -> {var}.setAttr(\"checked\", Boolean.TRUE.equals({getter}) ? \"true\" : \"false\"));"
@@ -1202,6 +1205,14 @@ impl<'a> CodeGenerator<'a> {
         if !el.children.is_empty() {
             let mut child_env = env.clone();
             self.emit_markup_list(&el.children, &var, None, &mut child_env)?;
+        }
+
+        if let Some((attr, target)) = bind_this {
+            self.validate_bind_target(&target, "bind:this", attr.line, env)?;
+            let assign = self.target_assign(&target, &var, env)?;
+            self.line(&format!("{assign};"));
+            let reset = self.target_assign(&target, "null", env)?;
+            self.line(&format!("Signal.onCleanup(() -> {{ {reset}; }});"));
         }
         Ok(())
     }
@@ -1268,6 +1279,7 @@ impl<'a> CodeGenerator<'a> {
         target: &str,
         directive: &str,
         line: usize,
+        env: &RewriteEnv,
     ) -> Result<(), CompileError> {
         let trimmed = target.trim();
         if trimmed.is_empty() {
@@ -1277,7 +1289,25 @@ impl<'a> CodeGenerator<'a> {
                 format!("`{directive}` expects a writable target expression"),
             ));
         }
+        if !is_lvalue_expression(trimmed) {
+            return Err(CompileError::at(
+                line,
+                1,
+                format!(
+                    "`{directive}` target `{trimmed}` is not a writable field or assignable expression"
+                ),
+            ));
+        }
         if let Some(name) = self.direct_field_name(trimmed) {
+            if !trimmed.starts_with("this.") && env.has_template_binding(name) {
+                return Err(CompileError::at(
+                    line,
+                    1,
+                    format!(
+                        "`{directive}` target `{trimmed}` is read-only (template binding `{name}`); bind to a $state, $bindable, or assignable field instead"
+                    ),
+                ));
+            }
             if let Some(kind) = self.is_read_only_field(name) {
                 return Err(CompileError::at(
                     line,
@@ -1289,15 +1319,6 @@ impl<'a> CodeGenerator<'a> {
             }
             return Ok(());
         }
-        if !is_lvalue_expression(trimmed) {
-            return Err(CompileError::at(
-                line,
-                1,
-                format!(
-                    "`{directive}` target `{trimmed}` is not a writable field or assignable expression"
-                ),
-            ));
-        }
         Ok(())
     }
 
@@ -1306,9 +1327,12 @@ impl<'a> CodeGenerator<'a> {
         target: &str,
         value_expr: &str,
         getter_expr: &str,
+        env: &RewriteEnv,
     ) -> String {
+        let trimmed = target.trim();
         let java_type = self
-            .direct_field_name(target)
+            .direct_field_name(trimmed)
+            .filter(|name| trimmed.starts_with("this.") || !env.has_template_binding(name))
             .and_then(|name| {
                 self.script
                     .states
@@ -1368,9 +1392,14 @@ impl<'a> CodeGenerator<'a> {
             ));
         };
         let trimmed = expr.trim();
-        if self.script.method_names.contains(trimmed) {
+        if let Some(sup_var) = env.template_supplier_var(trimmed) {
+            Ok(format!(
+                "__userEv -> {{ var __cb = {sup_var}.get(); if (__cb != null) __cb.accept(__userEv); }}"
+            ))
+        } else if !env.has_template_binding(trimmed) && self.script.method_names.contains(trimmed) {
             Ok(format!("this::{trimmed}"))
-        } else if self.script.prop_types.contains_key(trimmed) {
+        } else if !env.has_template_binding(trimmed) && self.script.prop_types.contains_key(trimmed)
+        {
             Ok(format!(
                 "__userEv -> {{ var __cb = this.{trimmed}.get(); if (__cb != null) __cb.accept(__userEv); }}"
             ))
@@ -1417,8 +1446,10 @@ impl<'a> CodeGenerator<'a> {
     ) -> Result<String, CompileError> {
         let trimmed = target.trim();
         if let Some(name) = self.direct_field_name(trimmed) {
-            if self.script.states.iter().any(|s| s.name == name)
-                || self.script.bindables.iter().any(|b| b.name == name)
+            let refers_to_field = trimmed.starts_with("this.") || !env.has_template_binding(name);
+            if refers_to_field
+                && (self.script.states.iter().any(|s| s.name == name)
+                    || self.script.bindables.iter().any(|b| b.name == name))
             {
                 return Ok(format!("this.{name}.set({value_expr})"));
             }
@@ -1550,7 +1581,7 @@ impl<'a> CodeGenerator<'a> {
                         ));
                     }
                 };
-                self.validate_bind_target(&target, &format!("bind:{prop_name}"), attr.line)?;
+                self.validate_bind_target(&target, &format!("bind:{prop_name}"), attr.line, env)?;
                 let binding_expr = self.component_binding_expr(&target, env)?;
                 self.line(&format!(".{prop_name}({binding_expr})"));
                 continue;
@@ -1579,7 +1610,11 @@ impl<'a> CodeGenerator<'a> {
             }
         }
 
-        let mut seen_props: HashSet<&str> = el.attributes.iter().map(|a| a.name.as_str()).collect();
+        let mut seen_props: HashSet<&str> = el
+            .attributes
+            .iter()
+            .map(|a| a.name.strip_prefix("bind:").unwrap_or(a.name.as_str()))
+            .collect();
         let mut snippet_children = Vec::new();
         let mut regular_children = Vec::new();
         for child in &el.children {
@@ -1686,10 +1721,11 @@ impl<'a> CodeGenerator<'a> {
     ) -> Result<String, CompileError> {
         let trimmed = target.trim();
         if let Some(name) = self.direct_field_name(trimmed) {
-            if self.script.states.iter().any(|s| s.name == name) {
+            let refers_to_field = trimmed.starts_with("this.") || !env.has_template_binding(name);
+            if refers_to_field && self.script.states.iter().any(|s| s.name == name) {
                 return Ok(format!("Binding.ofState(this.{name})"));
             }
-            if self.script.bindables.iter().any(|b| b.name == name) {
+            if refers_to_field && self.script.bindables.iter().any(|b| b.name == name) {
                 return Ok(format!("this.{name}"));
             }
         }
@@ -1964,31 +2000,39 @@ fn is_supplier_type(ty: &str) -> bool {
 
 fn is_lvalue_expression(target: &str) -> bool {
     let trimmed = target.trim();
-    if trimmed.is_empty() || trimmed.ends_with('.') {
+    if trimmed.is_empty() {
         return false;
     }
-    let Some(first) = trimmed.chars().next() else {
+    let wrapped = format!("class __JuiLval {{ void __f() {{ ({trimmed}) = null; }} }}");
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&tree_sitter_java::LANGUAGE.into()).is_err() {
+        return false;
+    }
+    // Parse as standalone expression inside a dummy assignment `target = null;` to verify
+    // Java grammar recognizes `target` as a valid `identifier`, `field_access`, or `array_access`.
+    let assign_src = format!("class __JuiLval {{ void __f() {{ {trimmed} = null; }} }}");
+    let _ = wrapped;
+    let Some(tree) = parser.parse(&assign_src, None) else {
         return false;
     };
-    if !(first.is_alphabetic() || first == '_' || first == '$') {
+    let root = tree.root_node();
+    if root.has_error() {
         return false;
     }
-    let mut bracket_depth: i32 = 0;
-    for ch in trimmed.chars() {
-        match ch {
-            '.' | '_' | '$' => {}
-            '[' => bracket_depth += 1,
-            ']' => {
-                bracket_depth -= 1;
-                if bracket_depth < 0 {
-                    return false;
-                }
-            }
-            c if c.is_alphanumeric() || c.is_whitespace() => {}
-            _ => return false,
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "assignment_expression" {
+            let Some(left) = node.child_by_field_name("left") else {
+                return false;
+            };
+            return matches!(left.kind(), "identifier" | "field_access" | "array_access");
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
         }
     }
-    bracket_depth == 0
+    false
 }
 
 fn is_binding_type(ty: &str) -> bool {

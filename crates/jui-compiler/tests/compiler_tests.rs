@@ -760,8 +760,9 @@ fn compiles_bindable_rune_fields_props_overloads_and_rewrites() {
     assert!(java.contains("public Props value(Binding<String> binding)"), "missing Binding overload:\n{java}");
     assert!(java.contains("public Props value(Supplier<String> supplier)"), "missing Supplier overload:\n{java}");
     assert!(java.contains("public Props value(String value)"), "missing value overload:\n{java}");
-    assert!(java.contains("this.value = Binding.fromReadOnly(supplier, () -> null);"), "Supplier overload must wrap fromReadOnly:\n{java}");
-    assert!(java.contains("this.value = Binding.fromReadOnly(() -> value, () -> value);"), "value overload must wrap fromReadOnly:\n{java}");
+    assert!(java.contains("this.value__ro = supplier;"), "Supplier overload must record read-only supplier:\n{java}");
+    assert!(java.contains("this.value__ro = () -> value;"), "value overload must record read-only supplier:\n{java}");
+    assert!(java.contains("this.value = Binding.<String>fromReadOnly(__props.value__ro, () -> (\"hello\"));"), "constructor must wrap read-only supplier with default fallback:\n{java}");
     assert!(java.contains("public Props qty(Integer value)"), "missing boxed primitive value overload:\n{java}");
 
     // Constructor initializes omitted bindable from default (or null when no default)

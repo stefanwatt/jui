@@ -1380,6 +1380,21 @@ fn emit_attribute_expr(
 
     if let Some(bind_name) = attr_name.strip_prefix("bind:") {
         let id = builder.next_id();
+        let is_html_tag = node
+            .parent()
+            .and_then(|tag| tag.child_by_field_name("name"))
+            .and_then(|n| n.utf8_text(jui_source.as_bytes()).ok())
+            .map(|t| !t.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+            .unwrap_or(false);
+        let expected_type = if is_html_tag {
+            match bind_name.to_ascii_lowercase().as_str() {
+                "checked" => Some("boolean"),
+                "this" => Some("dev.jui.dom.Element"),
+                _ => None,
+            }
+        } else {
+            None
+        };
         match val_node {
             Some(v) if v.kind() == "expression" => {
                 if let Some(raw_expr) = find_child_by_kind(v, "raw_expression") {
@@ -1391,6 +1406,7 @@ fn emit_attribute_expr(
                         raw_expr.end_byte(),
                         &pad,
                         id,
+                        expected_type,
                     );
                 }
             }
@@ -1406,6 +1422,7 @@ fn emit_attribute_expr(
                         end,
                         &pad,
                         id,
+                        expected_type,
                     );
                 }
             }
@@ -1543,8 +1560,10 @@ fn emit_bind_target(
     end_byte: usize,
     pad: &str,
     id: usize,
+    expected_type: Option<&str>,
 ) {
-    let prefix = format!("{pad}var __b{id} = (");
+    let decl_type = expected_type.unwrap_or("var");
+    let prefix = format!("{pad}{decl_type} __b{id} = (");
     builder.push_mapped_expr(
         jui_source,
         line_index,
@@ -1553,14 +1572,11 @@ fn emit_bind_target(
         &prefix,
         ");",
     );
-    builder.push_mapped_expr(
-        jui_source,
-        line_index,
-        start_byte,
-        end_byte,
-        pad,
-        &format!(" = __b{id};"),
-    );
+    let target_text = jui_source[start_byte..end_byte]
+        .replace('\n', " ")
+        .trim()
+        .to_string();
+    builder.push_synthetic_line(&format!("{pad}{target_text} = __b{id};"));
 }
 
 fn find_child_by_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {

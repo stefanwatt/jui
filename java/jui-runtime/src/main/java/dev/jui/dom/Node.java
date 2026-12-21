@@ -55,6 +55,7 @@ public sealed class Node permits Element, TextNode, AnchorNode {
         if (id == 0) {
             return;
         }
+        dev.jui.signal.Signal.checkUiThread();
         if (parent != null) {
             parent.unlinkChild(this);
         }

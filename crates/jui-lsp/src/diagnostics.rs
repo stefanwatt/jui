@@ -96,6 +96,7 @@ fn validate_component_props(
                         }
 
                         for attr in attributes {
+                            let is_bind = attr.name.starts_with("bind:");
                             let prop_name = attr
                                 .name
                                 .strip_prefix("bind:")
@@ -115,6 +116,24 @@ fn validate_component_props(
                                         prop_name, tag_name
                                     ),
                                 ));
+                            } else if is_bind {
+                                if let Some(prop) = sib.props.iter().find(|p| p.name == prop_name) {
+                                    if !prop.bindable {
+                                        let l0 = attr.line.saturating_sub(1) as u32;
+                                        out.push(make_diagnostic(
+                                            l0,
+                                            0,
+                                            l0,
+                                            120,
+                                            1, // Error
+                                            "jui-lsp",
+                                            &format!(
+                                                "Prop `{}` on `<{}>` is not declared with `$bindable()` and cannot be used with `bind:{}`",
+                                                prop_name, tag_name, prop_name
+                                            ),
+                                        ));
+                                    }
+                                }
                             }
                         }
 

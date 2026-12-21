@@ -42,15 +42,15 @@ public final class Binding<T> implements Supplier<T> {
     @Override
     public T get() {
         if (parentGetter != null) {
-            T parent = parentGetter.get();
-            if (parent == null && fallback != null) {
-                parent = Signal.untracked(fallback);
-            }
-            if (!hasParent || !Objects.equals(parent, lastParent)) {
-                lastParent = parent;
+            T rawParent = parentGetter.get();
+            if (!hasParent || !Objects.equals(rawParent, lastParent)) {
+                lastParent = rawParent;
                 hasParent = true;
+                T resolved = rawParent != null
+                        ? rawParent
+                        : (fallback != null ? Signal.untracked(fallback) : null);
                 if (state != null) {
-                    state.syncExternal(parent);
+                    state.syncExternal(resolved);
                 }
             }
         }
@@ -80,7 +80,8 @@ public final class Binding<T> implements Supplier<T> {
     public T update(UnaryOperator<T> updater) {
         ReactiveRuntime.checkUiThread();
         Objects.requireNonNull(updater, "updater");
-        T next = updater.apply(get());
+        T current = Signal.untracked(this::get);
+        T next = updater.apply(current);
         set(next);
         return next;
     }
@@ -118,13 +119,11 @@ public final class Binding<T> implements Supplier<T> {
     public static <T> Binding<T> fromReadOnly(Supplier<T> parentGetter, Supplier<T> fallback) {
         Objects.requireNonNull(parentGetter, "parentGetter");
         Objects.requireNonNull(fallback, "fallback");
-        T initial = Signal.untracked(() -> {
-            T parent = parentGetter.get();
-            return parent != null ? parent : fallback.get();
-        });
+        T rawParent = Signal.untracked(parentGetter);
+        T initial = rawParent != null ? rawParent : Signal.untracked(fallback);
         State<T> local = Signal.state(initial);
         Binding<T> binding = new Binding<>(local, local::get, local::set, parentGetter, fallback);
-        binding.lastParent = initial;
+        binding.lastParent = rawParent;
         binding.hasParent = true;
         return binding;
     }
