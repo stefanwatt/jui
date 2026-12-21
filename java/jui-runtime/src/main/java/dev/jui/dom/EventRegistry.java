@@ -53,6 +53,7 @@ public final class EventRegistry {
     }
 
     public static int registerFocus(Runnable handler) {
+        Signal.checkUiThread();
         Objects.requireNonNull(handler, "handler");
         int id = nextCallbackId++;
         focusHandlers.put(id, handler);
@@ -60,6 +61,7 @@ public final class EventRegistry {
     }
 
     public static int registerBlur(Runnable handler) {
+        Signal.checkUiThread();
         Objects.requireNonNull(handler, "handler");
         int id = nextCallbackId++;
         blurHandlers.put(id, handler);
@@ -67,6 +69,7 @@ public final class EventRegistry {
     }
 
     public static int registerKeyUp(Consumer<KeyEvent> handler) {
+        Signal.checkUiThread();
         Objects.requireNonNull(handler, "handler");
         int id = nextCallbackId++;
         keyUpHandlers.put(id, handler);
