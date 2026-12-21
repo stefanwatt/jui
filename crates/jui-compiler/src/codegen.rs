@@ -1,14 +1,20 @@
 use std::collections::HashSet;
 
 use crate::ast::{
-    AttrValue, CompileError, EachBlockNode, EffectKind, ElementNode, IfBlockNode, MarkupNode,
-    RewriteEnv, ScriptIr, StyleIr,
+    AttrValue, CompileError, EachBlockNode, ElementNode, IfBlockNode, MarkupNode, RewriteEnv,
+    ScriptIr, StyleIr,
 };
 use crate::script::{is_lambda_or_method_ref, rewrite_expression, rewrite_method};
 
 const RUNTIME_IMPORTS: &[&str] = &[
     "import dev.jui.component.Component;",
+    "import dev.jui.component.Lifecycle;",
+    "import dev.jui.component.MountHandle;",
     "import dev.jui.component.Slot;",
+    "import static dev.jui.component.Lifecycle.onDestroy;",
+    "import static dev.jui.component.Lifecycle.onMount;",
+    "import dev.jui.context.Context;",
+    "import dev.jui.context.ContextKey;",
     "import dev.jui.dom.AnchorNode;",
     "import dev.jui.dom.Dom;",
     "import dev.jui.dom.Element;",
@@ -17,6 +23,10 @@ const RUNTIME_IMPORTS: &[&str] = &[
     "import dev.jui.dom.Node;",
     "import dev.jui.dom.TextNode;",
     "import dev.jui.signal.Derived;",
+    "import dev.jui.signal.Owner;",
+    "import dev.jui.signal.ReactiveList;",
+    "import dev.jui.signal.ReactiveMap;",
+    "import dev.jui.signal.ReactiveSet;",
     "import dev.jui.signal.Signal;",
     "import dev.jui.signal.State;",
     "import java.util.Objects;",
@@ -180,24 +190,24 @@ impl<'a> CodeGenerator<'a> {
         self.line("@Override");
         self.line("public void mount(Element __parent, Node __anchor) {");
         self.indent += 1;
+        self.line("Owner __owner = Signal.createChildOwner();");
+        self.line("__owner.runWith(() -> {");
+        self.indent += 1;
 
         if !self.style.rules.is_empty() {
             self.line("__registerStyles();");
         }
 
-        for eff in &self.script.effects {
-            self.src_comment(eff.line);
-            let rewritten_lambda = rewrite_expression(&eff.lambda_expr, &env)?;
-            let call = match eff.kind {
-                EffectKind::Effect => "Signal.effect",
-                EffectKind::Pre => "Signal.effectPre",
-                EffectKind::Root => "Signal.effectRoot",
-            };
-            self.emit_indented_block(&format!("{call}({rewritten_lambda});"));
+        for stmt in &self.script.mount_stmts {
+            self.src_comment(stmt.line);
+            let rewritten = rewrite_expression(&stmt.source, &env)?;
+            self.emit_indented_block(&format!("{rewritten};"));
         }
 
         self.emit_markup_list(markup, "__parent", Some("__anchor"), &mut env)?;
 
+        self.indent -= 1;
+        self.line("});");
         self.indent -= 1;
         self.line("}");
 

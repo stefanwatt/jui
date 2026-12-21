@@ -2,8 +2,8 @@ use std::collections::HashSet;
 use tree_sitter::{Node, Parser};
 
 use crate::ast::{
-    CompileError, DerivedField, EffectKind, EffectStmt, MethodDecl, PlainMember, PropField,
-    RewriteEnv, ScriptIr, StateField,
+    CompileError, DerivedField, EffectKind, EffectStmt, MethodDecl, MountStmt, MountStmtKind,
+    PlainMember, PropField, RewriteEnv, ScriptIr, StateField,
 };
 
 pub fn box_java_type(ty: &str) -> String {
@@ -120,9 +120,15 @@ fn extract_class_members(
                 });
             }
             "block" => {
-                // Instance initializer: check if this is a wrapped top-level `$effect(...)` call
-                if let Some(effect_stmt) = try_extract_effect_from_block(member, src, jui_line)? {
-                    ir.effects.push(effect_stmt);
+                // Instance initializer: check if this is a wrapped top-level mount statement
+                // (`$effect(...)`, `onMount(...)`, `onDestroy(...)`, `Context.set(...)`).
+                if let Some((effect_stmt, mount_stmt)) =
+                    try_extract_mount_stmt_from_block(member, src, jui_line)?
+                {
+                    if let Some(effect_stmt) = effect_stmt {
+                        ir.effects.push(effect_stmt);
+                    }
+                    ir.mount_stmts.push(mount_stmt);
                 } else {
                     ir.other_members.push(PlainMember {
                         source: node_text(member, src).to_string(),
@@ -248,11 +254,11 @@ fn classify_field_declaration(
     Ok(())
 }
 
-fn try_extract_effect_from_block(
+fn try_extract_mount_stmt_from_block(
     block: Node<'_>,
     src: &str,
     line: usize,
-) -> Result<Option<EffectStmt>, CompileError> {
+) -> Result<Option<(Option<EffectStmt>, MountStmt)>, CompileError> {
     let mut cursor = block.walk();
     let named_children: Vec<Node<'_>> = block
         .named_children(&mut cursor)
@@ -266,31 +272,75 @@ fn try_extract_effect_from_block(
             .named_children(&mut c2)
             .find(|n| !matches!(n.kind(), "line_comment" | "block_comment"));
         if let Some(expr) = maybe_expr {
-            if let Some((kind, args)) = extract_effect_rune_call(expr, src) {
-                if args.len() != 1 {
-                    let rune = match kind {
-                        EffectKind::Effect => "$effect",
-                        EffectKind::Pre => "$effect.pre",
-                        EffectKind::Root => "$effect.root",
-                    };
-                    return Err(CompileError::at(
+            if let Some((kind, args)) = extract_mount_call(expr, src) {
+                let effect = match kind {
+                    MountStmtKind::Effect | MountStmtKind::Pre | MountStmtKind::Root => {
+                        if args.len() != 1 {
+                            let rune = match kind {
+                                MountStmtKind::Effect => "$effect",
+                                MountStmtKind::Pre => "$effect.pre",
+                                MountStmtKind::Root => "$effect.root",
+                                _ => unreachable!(),
+                            };
+                            return Err(CompileError::at(
+                                line,
+                                1,
+                                format!("{rune}(...) expects exactly 1 argument"),
+                            ));
+                        }
+                        let effect_kind = match kind {
+                            MountStmtKind::Effect => EffectKind::Effect,
+                            MountStmtKind::Pre => EffectKind::Pre,
+                            MountStmtKind::Root => EffectKind::Root,
+                            _ => unreachable!(),
+                        };
+                        Some(EffectStmt {
+                            lambda_expr: args[0].clone(),
+                            line,
+                            kind: effect_kind,
+                        })
+                    }
+                    MountStmtKind::OnMount | MountStmtKind::OnDestroy => {
+                        if args.len() != 1 {
+                            let name = if kind == MountStmtKind::OnMount {
+                                "onMount"
+                            } else {
+                                "onDestroy"
+                            };
+                            return Err(CompileError::at(
+                                line,
+                                1,
+                                format!("{name}(...) expects exactly 1 argument"),
+                            ));
+                        }
+                        None
+                    }
+                    MountStmtKind::ContextSet => {
+                        if args.len() != 2 {
+                            return Err(CompileError::at(
+                                line,
+                                1,
+                                "Context.set(...) expects exactly 2 arguments (key, value)".to_string(),
+                            ));
+                        }
+                        None
+                    }
+                };
+                return Ok(Some((
+                    effect,
+                    MountStmt {
+                        source: node_text(expr, src).trim().to_string(),
                         line,
-                        1,
-                        format!("{rune}(...) expects exactly 1 argument"),
-                    ));
-                }
-                return Ok(Some(EffectStmt {
-                    lambda_expr: args[0].clone(),
-                    line,
-                    kind,
-                }));
+                        kind,
+                    },
+                )));
             }
         }
     }
     Ok(None)
 }
 
-fn extract_effect_rune_call(node: Node<'_>, src: &str) -> Option<(EffectKind, Vec<String>)> {
+fn extract_mount_call(node: Node<'_>, src: &str) -> Option<(MountStmtKind, Vec<String>)> {
     if node.kind() != "method_invocation" {
         return None;
     }
@@ -298,22 +348,24 @@ fn extract_effect_rune_call(node: Node<'_>, src: &str) -> Option<(EffectKind, Ve
     let name = node_text(name_node, src);
     let args_node = node.child_by_field_name("arguments")?;
     let kind = match node.child_by_field_name("object") {
-        None => {
-            if name == "$effect" {
-                EffectKind::Effect
-            } else {
+        None => match name {
+            "$effect" => MountStmtKind::Effect,
+            "onMount" => MountStmtKind::OnMount,
+            "onDestroy" => MountStmtKind::OnDestroy,
+            _ => return None,
+        },
+        Some(obj) => {
+            if obj.kind() != "identifier" {
                 return None;
             }
-        }
-        Some(obj) => {
-            if obj.kind() == "identifier" && node_text(obj, src) == "$effect" {
-                match name {
-                    "pre" => EffectKind::Pre,
-                    "root" => EffectKind::Root,
-                    _ => return None,
-                }
-            } else {
-                return None;
+            let obj_name = node_text(obj, src);
+            match (obj_name, name) {
+                ("$effect", "pre") => MountStmtKind::Pre,
+                ("$effect", "root") => MountStmtKind::Root,
+                ("Lifecycle", "onMount") => MountStmtKind::OnMount,
+                ("Lifecycle", "onDestroy") => MountStmtKind::OnDestroy,
+                ("Context", "set") => MountStmtKind::ContextSet,
+                _ => return None,
             }
         }
     };
@@ -463,60 +515,29 @@ fn preprocess_script(src: &str) -> (String, String) {
                 continue;
             }
 
-            if starts_with_keyword(src, i, "$effect") {
-                // Recognize `$effect(...)`, `$effect.pre(...)`, and `$effect.root(...)`.
-                let mut j = i + "$effect".len();
-                while j < len && bytes[j].is_ascii_whitespace() {
-                    j += 1;
+            if let Some(paren_idx) = top_level_mount_call_paren(src, i) {
+                let start = i;
+                let after_parens = scan_balanced_parens(src, paren_idx);
+                let mut end = after_parens;
+                while end < len && bytes[end].is_ascii_whitespace() {
+                    end += 1;
                 }
-                let mut paren_pos = None;
-                if j < len && bytes[j] == b'(' {
-                    paren_pos = Some(j);
-                } else if j < len && bytes[j] == b'.' {
-                    let mut k = j + 1;
-                    while k < len && bytes[k].is_ascii_whitespace() {
-                        k += 1;
-                    }
-                    let ident_start = k;
-                    while k < len
-                        && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_' || bytes[k] == b'$')
-                    {
-                        k += 1;
-                    }
-                    let ident = &src[ident_start..k];
-                    if ident == "pre" || ident == "root" {
-                        while k < len && bytes[k].is_ascii_whitespace() {
-                            k += 1;
-                        }
-                        if k < len && bytes[k] == b'(' {
-                            paren_pos = Some(k);
-                        }
-                    }
+                let has_semi = end < len && bytes[end] == b';';
+                if has_semi {
+                    end += 1;
+                } else {
+                    end = after_parens;
                 }
-                if let Some(paren_idx) = paren_pos {
-                    let start = i;
-                    let after_parens = scan_balanced_parens(src, paren_idx);
-                    let mut end = after_parens;
-                    while end < len && bytes[end].is_ascii_whitespace() {
-                        end += 1;
-                    }
-                    let has_semi = end < len && bytes[end] == b';';
-                    if has_semi {
-                        end += 1;
-                    } else {
-                        end = after_parens;
-                    }
-                    let slice = &src[start..end];
-                    body.push('{');
-                    body.push_str(slice);
-                    if !has_semi {
-                        body.push(';');
-                    }
-                    body.push('}');
-                    i = end;
-                    at_stmt_start = true;
-                    continue;
+                let slice = &src[start..end];
+                body.push('{');
+                body.push_str(slice);
+                if !has_semi {
+                    body.push(';');
                 }
+                body.push('}');
+                i = end;
+                at_stmt_start = true;
+                continue;
             }
         }
 
@@ -569,6 +590,69 @@ fn preprocess_script(src: &str) -> (String, String) {
     }
 
     (preamble, body)
+}
+
+fn top_level_mount_call_paren(src: &str, i: usize) -> Option<usize> {
+    let skip_ws = |mut j: usize| -> usize {
+        while j < src.len() && src.as_bytes()[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        j
+    };
+    let dotted_call = |root: &str, methods: &[&str]| -> Option<usize> {
+        if !starts_with_keyword(src, i, root) {
+            return None;
+        }
+        let mut j = skip_ws(i + root.len());
+        if j >= src.len() || src.as_bytes()[j] != b'.' {
+            return None;
+        }
+        j = skip_ws(j + 1);
+        for method in methods {
+            if starts_with_keyword(src, j, method) {
+                let k = skip_ws(j + method.len());
+                if k < src.len() && src.as_bytes()[k] == b'(' {
+                    return Some(k);
+                }
+            }
+        }
+        None
+    };
+
+    if starts_with_keyword(src, i, "$effect") {
+        let mut j = skip_ws(i + "$effect".len());
+        if j < src.len() && src.as_bytes()[j] == b'(' {
+            return Some(j);
+        }
+        if j < src.len() && src.as_bytes()[j] == b'.' {
+            j = skip_ws(j + 1);
+            for alias in ["pre", "root"] {
+                if starts_with_keyword(src, j, alias) {
+                    let k = skip_ws(j + alias.len());
+                    if k < src.len() && src.as_bytes()[k] == b'(' {
+                        return Some(k);
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
+    for bare in ["onMount", "onDestroy"] {
+        if starts_with_keyword(src, i, bare) {
+            let j = skip_ws(i + bare.len());
+            if j < src.len() && src.as_bytes()[j] == b'(' {
+                return Some(j);
+            }
+        }
+    }
+    if let Some(paren) = dotted_call("Lifecycle", &["onMount", "onDestroy"]) {
+        return Some(paren);
+    }
+    if let Some(paren) = dotted_call("Context", &["set"]) {
+        return Some(paren);
+    }
+    None
 }
 
 fn starts_with_keyword(src: &str, pos: usize, kw: &str) -> bool {

@@ -137,9 +137,9 @@ public final class Dom {
     public static Owner mountTracked(Element parent, Node anchor, BiConsumer<Element, Node> mounter) {
         Objects.requireNonNull(parent, "parent");
         Objects.requireNonNull(mounter, "mounter");
-        return Signal.createRoot(owner -> {
+        Owner owner = Signal.createRoot(root -> {
             MountRegion region = new MountRegion(parent);
-            owner.onCleanup(region::removeAll);
+            root.onCleanup(region::removeAll);
             mountRegionStack.push(region);
             try {
                 mounter.accept(parent, anchor);
@@ -147,6 +147,10 @@ public final class Dom {
                 mountRegionStack.pop();
             }
         });
+        // Run deferred lifecycle hooks (onMount) now that the initial DOM mount has been built;
+        // the scheduler commits buffered DOM commands before user effects run.
+        Signal.flushPendingEffects();
+        return owner;
     }
 
     /**

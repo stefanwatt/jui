@@ -77,6 +77,10 @@ public final class ReactiveRuntime {
         }
     }
 
+    static void enqueueDeferredEffect(Effect effect) {
+        scheduleEffect(effect);
+    }
+
     static void beginBatch() {
         batchDepth++;
     }

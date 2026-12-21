@@ -63,6 +63,21 @@ public final class Signal {
     }
 
     /**
+     * Creates a {@link EffectPhase#USER} effect whose first execution is deferred until the next
+     * flush (after pending DOM commands commit). Used by {@code Lifecycle.onMount(...)}.
+     */
+    public static Effect deferredEffect(Runnable fn) {
+        return new Effect(Objects.requireNonNull(fn, "fn"), EffectPhase.USER, true);
+    }
+
+    /**
+     * Deferred user-phase effect with cleanup supplier support.
+     */
+    public static Effect deferredEffect(Supplier<Runnable> fn) {
+        return new Effect(Objects.requireNonNull(fn, "fn"), EffectPhase.USER, true);
+    }
+
+    /**
      * Alias for {@link #renderEffect(Runnable)} (mirrors {@code $effect.pre(...)}).
      */
     public static Effect effectPre(Runnable fn) {
@@ -137,6 +152,13 @@ public final class Signal {
      */
     public static void flushSync() {
         ReactiveRuntime.flushSync();
+    }
+
+    /**
+     * Flushes pending reactive effects if any are scheduled (without forcing an unrelated DOM flush).
+     */
+    public static void flushPendingEffects() {
+        ReactiveRuntime.flushIfNeeded();
     }
 
     /**

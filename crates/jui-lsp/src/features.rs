@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use jui_compiler::ast::EffectKind;
+use jui_compiler::ast::MountStmtKind;
 use serde_json::{json, Value};
 
 use crate::analysis::{CursorContext, DocumentState, EachVarInfo, SiblingComponent};
@@ -551,14 +551,17 @@ pub fn document_symbols(doc: &DocumentState) -> Value {
         let (l, c) = doc.find_script_symbol_pos(&m.name, m.line);
         symbols.push(doc_symbol(&m.name, "method", SYM_METHOD, l, c));
     }
-    for (idx, e) in doc.script_ir.effects.iter().enumerate() {
-        let l = e.line.saturating_sub(1) as u32;
-        let rune = match e.kind {
-            EffectKind::Effect => "$effect",
-            EffectKind::Pre => "$effect.pre",
-            EffectKind::Root => "$effect.root",
+    for (idx, stmt) in doc.script_ir.mount_stmts.iter().enumerate() {
+        let l = stmt.line.saturating_sub(1) as u32;
+        let (label, detail) = match stmt.kind {
+            MountStmtKind::Effect => ("$effect", "reactive effect"),
+            MountStmtKind::Pre => ("$effect.pre", "render-phase effect"),
+            MountStmtKind::Root => ("$effect.root", "detached effect root"),
+            MountStmtKind::OnMount => ("onMount", "mount lifecycle hook"),
+            MountStmtKind::OnDestroy => ("onDestroy", "destroy lifecycle hook"),
+            MountStmtKind::ContextSet => ("Context.set", "context provider"),
         };
-        symbols.push(doc_symbol(&format!("{rune} #{}", idx + 1), "reactive effect", SYM_FUNCTION, l, 0));
+        symbols.push(doc_symbol(&format!("{label} #{}", idx + 1), detail, SYM_FUNCTION, l, 0));
     }
     for cls in &doc.style_classes {
         symbols.push(doc_symbol(&cls.selector, "scoped CSS rule", SYM_STRUCT, cls.line, cls.col));
@@ -602,6 +605,18 @@ fn add_rune_completions(items: &mut Vec<Value>) {
         "$prop",
         "\\$prop($1)",
         "Declare reactive component prop",
+        KIND_FUNCTION,
+    ));
+    items.push(snippet_item(
+        "onMount",
+        "onMount(() -> {\n\t$1\n});",
+        "Run once after initial DOM mount commits (optionally return cleanup)",
+        KIND_FUNCTION,
+    ));
+    items.push(snippet_item(
+        "onDestroy",
+        "onDestroy(() -> {\n\t$1\n});",
+        "Run teardown when component unmounts",
         KIND_FUNCTION,
     ));
 }
@@ -656,6 +671,15 @@ fn rune_hover_doc(ident: &str) -> Option<&'static str> {
         "$prop" => Some(
             "**`$prop([default])`** — JUI component prop rune\n\n\
              Exposes a typed fluent setter on `<Component>.Props` backed by `Supplier<T>` so parent updates stay fine-grained reactive.",
+        ),
+        "onMount" => Some(
+            "**`onMount(fn)`** — runs once, untracked, after the component's initial DOM mount commits. Return a `Runnable` cleanup (or use `onDestroy`) to tear down on unmount.",
+        ),
+        "onDestroy" => Some(
+            "**`onDestroy(fn)`** — registers a cleanup callback on the component `Owner`, run when the component unmounts.",
+        ),
+        "Context" => Some(
+            "**`Context`** — hierarchical component context. Use `Context.create(name)` for typed keys, `Context.set(key, value)` in a provider component, and `Context.get(key)` / `Context.find(key)` in descendants.",
         ),
         _ => None,
     }

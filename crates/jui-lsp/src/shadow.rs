@@ -130,14 +130,33 @@ pub fn build_shadow_java(component_name: &str, jui_source: &str) -> ShadowDoc {
         ("dev.jui.dom.InputEvent", "dev.jui.dom.*"),
         ("dev.jui.dom.KeyEvent", "dev.jui.dom.*"),
         ("dev.jui.component.Component", "dev.jui.component.*"),
+        ("dev.jui.component.Lifecycle", "dev.jui.component.*"),
+        ("dev.jui.component.MountHandle", "dev.jui.component.*"),
         ("dev.jui.component.Slot", "dev.jui.component.*"),
+        ("dev.jui.context.Context", "dev.jui.context.*"),
+        ("dev.jui.context.ContextKey", "dev.jui.context.*"),
+        ("dev.jui.signal.ReactiveList", "dev.jui.signal.*"),
+        ("dev.jui.signal.ReactiveMap", "dev.jui.signal.*"),
+        ("dev.jui.signal.ReactiveSet", "dev.jui.signal.*"),
     ];
     for (fqn, wildcard) in required_imports {
         let already = existing_imports.iter().any(|imp| {
-            imp == &format!("import {fqn};") || imp == &format!("import {wildcard};")
+            imp == &format!("import {fqn};") || imp == &format!("import {wildcard};") || imp == &format!("import static {fqn};")
         });
         if !already {
             builder.push_synthetic_line(&format!("import {fqn};"));
+        }
+    }
+    for static_fqn in [
+        "dev.jui.component.Lifecycle.onMount",
+        "dev.jui.component.Lifecycle.onDestroy",
+    ] {
+        let stmt = format!("import static {static_fqn};");
+        let already = existing_imports.iter().any(|imp| {
+            imp == &stmt || imp == "import static dev.jui.component.Lifecycle.*;"
+        });
+        if !already {
+            builder.push_synthetic_line(&stmt);
         }
     }
 
@@ -430,7 +449,7 @@ fn emit_script_body(builder: &mut ShadowBuilder, lines: &[ScriptLine<'_>]) {
         let starts_effect = !in_effect
             && !in_block_comment
             && brace_depth == 0
-            && is_effect_call_start(trimmed);
+            && is_top_level_mount_call_start(trimmed);
 
         let prefix = if starts_effect {
             in_effect = true;
@@ -476,25 +495,53 @@ fn rewrite_effect_rune_aliases(line: &str) -> String {
         .replace("$effect.root", "$effect_root")
 }
 
-fn is_effect_call_start(trimmed: &str) -> bool {
-    let Some(rest) = trimmed.strip_prefix("$effect") else {
-        return false;
+fn is_top_level_mount_call_start(trimmed: &str) -> bool {
+    let starts_bare_call = |kw: &str| {
+        let Some(rest) = trimmed.strip_prefix(kw) else {
+            return false;
+        };
+        rest.trim_start().starts_with('(')
     };
-    let rest = rest.trim_start();
-    if rest.starts_with('(') {
-        return true;
-    }
-    if let Some(after_dot) = rest.strip_prefix('.') {
+    let starts_qualified_call = |root: &str, methods: &[&str]| {
+        let Some(rest) = trimmed.strip_prefix(root) else {
+            return false;
+        };
+        let Some(after_dot) = rest.trim_start().strip_prefix('.') else {
+            return false;
+        };
         let after_dot = after_dot.trim_start();
-        for alias in ["pre", "root"] {
-            if let Some(after_alias) = after_dot.strip_prefix(alias) {
-                if after_alias.trim_start().starts_with('(') {
+        for method in methods {
+            if let Some(after_method) = after_dot.strip_prefix(method) {
+                if after_method.trim_start().starts_with('(') {
                     return true;
                 }
             }
         }
+        false
+    };
+
+    if let Some(rest) = trimmed.strip_prefix("$effect") {
+        let rest = rest.trim_start();
+        if rest.starts_with('(') {
+            return true;
+        }
+        if let Some(after_dot) = rest.strip_prefix('.') {
+            let after_dot = after_dot.trim_start();
+            for alias in ["pre", "root"] {
+                if let Some(after_alias) = after_dot.strip_prefix(alias) {
+                    if after_alias.trim_start().starts_with('(') {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
-    false
+
+    starts_bare_call("onMount")
+        || starts_bare_call("onDestroy")
+        || starts_qualified_call("Lifecycle", &["onMount", "onDestroy"])
+        || starts_qualified_call("Context", &["set"])
 }
 
 /// Scans a Java line updating `brace_depth`, `in_block_comment`, and `$effect` nesting state,
@@ -1099,6 +1146,50 @@ mod tests {
         let (sl_nested, sc_nested) = doc.jui_to_shadow(9, 8).expect("nested pre rune should map");
         assert_eq!(slice_at(&doc.java_source, sl_nested, sc_nested, 11), "$effect_pre");
         assert_eq!(doc.shadow_to_jui(sl_nested, sc_nested), Some((9, 8)));
+    }
+
+    #[test]
+    fn maps_top_level_lifecycle_context_and_reactive_collections() {
+        let src = r#"<script>
+    package demo;
+    ContextKey<String> theme = Context.create("theme");
+    ReactiveList<String> items = $state(new ReactiveList<>());
+    onMount(() -> {
+        Context.set(theme, "dark");
+    });
+    onDestroy(() -> {
+        System.out.println("bye");
+    });
+</script>
+<div>{items.size()}</div>
+"#;
+        let doc = build_shadow_java("LifecycleContext", src);
+
+        assert!(doc.java_source.contains("import dev.jui.context.Context;"));
+        assert!(doc.java_source.contains("import dev.jui.context.ContextKey;"));
+        assert!(doc.java_source.contains("import dev.jui.signal.ReactiveList;"));
+        assert!(doc.java_source.contains("import static dev.jui.component.Lifecycle.onMount;"));
+        assert!(doc.java_source.contains("import static dev.jui.component.Lifecycle.onDestroy;"));
+
+        // Top-level lifecycle statements are wrapped in instance initializer blocks like `$effect`.
+        let (sl_mount, sc_mount) = doc.jui_to_shadow(4, 4).expect("onMount line should map");
+        assert_eq!(slice_at(&doc.java_source, sl_mount, sc_mount, 8), "onMount(");
+        assert_eq!(doc.shadow_to_jui(sl_mount, sc_mount), Some((4, 4)));
+        let mount_line = doc.java_source.lines().nth(sl_mount as usize).unwrap();
+        assert!(mount_line.starts_with("{ ") && mount_line.contains("onMount("), "mount line: {mount_line}");
+
+        let (sl_context, sc_context) = doc.jui_to_shadow(5, 8).expect("Context.set line should map");
+        assert_eq!(slice_at(&doc.java_source, sl_context, sc_context, 11), "Context.set");
+        assert_eq!(doc.shadow_to_jui(sl_context, sc_context), Some((5, 8)));
+
+        let (sl_mount_close, _) = doc.jui_to_shadow(6, 4).expect("onMount close line should map");
+        let mount_close = doc.java_source.lines().nth(sl_mount_close as usize).unwrap();
+        assert!(mount_close.ends_with(" }"));
+
+        let (sl_destroy, sc_destroy) = doc.jui_to_shadow(7, 4).expect("onDestroy line should map");
+        assert_eq!(slice_at(&doc.java_source, sl_destroy, sc_destroy, 10), "onDestroy(");
+        let destroy_line = doc.java_source.lines().nth(sl_destroy as usize).unwrap();
+        assert!(destroy_line.starts_with("{ ") && destroy_line.contains("onDestroy("), "destroy line: {destroy_line}");
     }
 
     #[test]
