@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use crate::ast::{
-    AttrValue, CompileError, EachBlockNode, ElementNode, IfBlockNode, MarkupNode, RewriteEnv,
-    ScriptIr, StyleIr,
+    AttrValue, CompileError, EachBlockNode, EffectKind, ElementNode, IfBlockNode, MarkupNode,
+    RewriteEnv, ScriptIr, StyleIr,
 };
 use crate::script::{is_lambda_or_method_ref, rewrite_expression, rewrite_method};
 
@@ -187,7 +187,12 @@ impl<'a> CodeGenerator<'a> {
         for eff in &self.script.effects {
             self.src_comment(eff.line);
             let rewritten_lambda = rewrite_expression(&eff.lambda_expr, &env)?;
-            self.emit_indented_block(&format!("Signal.effect({rewritten_lambda});"));
+            let call = match eff.kind {
+                EffectKind::Effect => "Signal.effect",
+                EffectKind::Pre => "Signal.effectPre",
+                EffectKind::Root => "Signal.effectRoot",
+            };
+            self.emit_indented_block(&format!("{call}({rewritten_lambda});"));
         }
 
         self.emit_markup_list(markup, "__parent", Some("__anchor"), &mut env)?;
@@ -379,7 +384,7 @@ impl<'a> CodeGenerator<'a> {
                 self.line(&format!("TextNode {var} = Dom.createText(\"\");"));
                 self.emit_attach(parent, &var, anchor);
                 self.line(&format!(
-                    "Signal.effect(() -> {var}.setText(String.valueOf({rewritten})));"
+                    "Signal.renderEffect(() -> {var}.setText(String.valueOf({rewritten})));"
                 ));
             }
             MarkupNode::Element(el) => {
@@ -470,13 +475,13 @@ impl<'a> CodeGenerator<'a> {
                         match &scope_class {
                             Some(sc) => {
                                 self.line(&format!(
-                                    "Signal.effect(() -> {var}.setClass(String.valueOf({rewritten}) + \" {}\"));",
+                                    "Signal.renderEffect(() -> {var}.setClass(String.valueOf({rewritten}) + \" {}\"));",
                                     escape_java_string(sc)
                                 ));
                             }
                             None => {
                                 self.line(&format!(
-                                    "Signal.effect(() -> {var}.setClass(String.valueOf({rewritten})));"
+                                    "Signal.renderEffect(() -> {var}.setClass(String.valueOf({rewritten})));"
                                 ));
                             }
                         }
@@ -515,7 +520,7 @@ impl<'a> CodeGenerator<'a> {
                 AttrValue::Expr(expr) => {
                     let rewritten = rewrite_expression(expr, env)?;
                     self.line(&format!(
-                        "Signal.effect(() -> {var}.setAttr(\"{}\", String.valueOf({rewritten})));",
+                        "Signal.renderEffect(() -> {var}.setAttr(\"{}\", String.valueOf({rewritten})));",
                         escape_java_string(&attr.name)
                     ));
                 }

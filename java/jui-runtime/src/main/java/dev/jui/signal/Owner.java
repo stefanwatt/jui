@@ -9,7 +9,7 @@ import java.util.Set;
 /**
  * Hierarchical ownership scope for automatic disposal of effects, nested scopes, and DOM branches.
  */
-public final class Owner {
+public final class Owner implements Runnable {
     private final Owner parent;
     private final Set<Owner> children = new LinkedHashSet<>();
     private final List<Runnable> cleanups = new ArrayList<>();
@@ -77,6 +77,14 @@ public final class Owner {
             parent.children.remove(this);
         }
         disposeChildrenAndCleanups();
+    }
+
+    /**
+     * Runnable disposal handle alias for {@link #dispose()}.
+     */
+    @Override
+    public void run() {
+        dispose();
     }
 
     /**

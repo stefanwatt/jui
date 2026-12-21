@@ -1,6 +1,7 @@
 package dev.jui.signal;
 
 import java.util.Objects;
+import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -14,12 +15,107 @@ public final class Signal {
         return new State<>(initial);
     }
 
+    /**
+     * Creates a reactive state signal with a custom equality predicate. Values for which
+     * {@code equals.test(oldValue, newValue)} returns {@code true} do not notify subscribers.
+     */
+    public static <T> State<T> state(T initial, BiPredicate<T, T> equals) {
+        return new State<>(initial, equals);
+    }
+
     public static <T> Derived<T> derived(Supplier<T> compute) {
         return new Derived<>(compute);
     }
 
+    /**
+     * Creates a {@link EffectPhase#USER} effect that executes immediately and re-runs after DOM
+     * updates and render effects have been applied.
+     *
+     * <p>Lambda disambiguation: a void block lambda {@code () -> { ... }} selects this overload,
+     * while a block lambda returning a cleanup {@code () -> { ...; return () -> cleanup(); }}
+     * selects {@link #effect(Supplier)}.
+     */
     public static Effect effect(Runnable fn) {
-        return new Effect(fn);
+        return new Effect(fn, EffectPhase.USER);
+    }
+
+    /**
+     * Creates a {@link EffectPhase#USER} effect whose body returns an optional cleanup {@link Runnable}.
+     * The returned cleanup runs before the next re-run and when the effect is disposed.
+     */
+    public static Effect effect(Supplier<Runnable> fn) {
+        return new Effect(Objects.requireNonNull(fn, "fn"), EffectPhase.USER);
+    }
+
+    /**
+     * Creates a {@link EffectPhase#RENDER} effect used for template DOM bindings and control-flow blocks.
+     * Render effects always flush before user effects.
+     */
+    public static Effect renderEffect(Runnable fn) {
+        return new Effect(fn, EffectPhase.RENDER);
+    }
+
+    /**
+     * Render-phase effect with cleanup support.
+     */
+    public static Effect renderEffect(Supplier<Runnable> fn) {
+        return new Effect(Objects.requireNonNull(fn, "fn"), EffectPhase.RENDER);
+    }
+
+    /**
+     * Alias for {@link #renderEffect(Runnable)} (mirrors {@code $effect.pre(...)}).
+     */
+    public static Effect effectPre(Runnable fn) {
+        return renderEffect(fn);
+    }
+
+    /**
+     * Alias for {@link #renderEffect(Supplier)}.
+     */
+    public static Effect effectPre(Supplier<Runnable> fn) {
+        return renderEffect(fn);
+    }
+
+    /**
+     * Registers a cleanup callback on the currently active {@link Owner} (effect run owner or root).
+     * Throws if called outside an active ownership scope.
+     */
+    public static void onCleanup(Runnable fn) {
+        Objects.requireNonNull(fn, "fn");
+        Owner owner = ReactiveRuntime.currentOwner();
+        if (owner == null) {
+            throw new IllegalStateException(
+                    "Signal.onCleanup(...) must be called inside an active Owner "
+                            + "(e.g. within Signal.effect(...), Signal.effectRoot(...), or a mounted component)");
+        }
+        owner.onCleanup(fn);
+    }
+
+    /**
+     * Creates a detached effect root owner, executes {@code fn} with the disposal handle and root
+     * owner active (untracked), and returns the disposal handle.
+     */
+    public static Owner effectRoot(Consumer<Runnable> fn) {
+        Objects.requireNonNull(fn, "fn");
+        Owner root = new Owner(null);
+        Runnable dispose = root::dispose;
+        ReactiveObserver prevObserver = ReactiveRuntime.swapObserver(null);
+        Owner prevOwner = ReactiveRuntime.swapOwner(root);
+        try {
+            fn.accept(dispose);
+        } finally {
+            ReactiveRuntime.swapOwner(prevOwner);
+            ReactiveRuntime.swapObserver(prevObserver);
+        }
+        return root;
+    }
+
+    /**
+     * Convenience overload of {@link #effectRoot(Consumer)} for no-argument setup lambdas.
+     */
+    public static Owner effectRoot(Runnable fn) {
+        Objects.requireNonNull(fn, "fn");
+        return effectRoot(dispose -> fn.run());
     }
 
     /**
@@ -34,6 +130,34 @@ public final class Signal {
         } finally {
             ReactiveRuntime.endBatch();
         }
+    }
+
+    /**
+     * Forces any pending reactive effects and DOM commands to flush immediately, even inside a batch.
+     */
+    public static void flushSync() {
+        ReactiveRuntime.flushSync();
+    }
+
+    /**
+     * Executes {@code fn} as a batch and then synchronously flushes pending effects and DOM commands.
+     */
+    public static void flushSync(Runnable fn) {
+        Objects.requireNonNull(fn, "fn");
+        ReactiveRuntime.beginBatch();
+        try {
+            fn.run();
+        } finally {
+            ReactiveRuntime.endBatch();
+        }
+        ReactiveRuntime.flushSync();
+    }
+
+    /**
+     * Returns {@code true} when an active reactive observer (effect or derived) is currently tracking reads.
+     */
+    public static boolean tracking() {
+        return ReactiveRuntime.isTracking();
     }
 
     /**
@@ -85,6 +209,34 @@ public final class Signal {
      */
     public static void setPostFlushHook(Runnable hook) {
         ReactiveRuntime.setPostFlushHook(hook);
+    }
+
+    /**
+     * Binds UI-thread confinement to the current thread.
+     */
+    public static void bindUiThread() {
+        ReactiveRuntime.bindUiThread();
+    }
+
+    /**
+     * Binds UI-thread confinement to a specific thread.
+     */
+    public static void bindUiThread(Thread thread) {
+        ReactiveRuntime.bindUiThread(thread);
+    }
+
+    /**
+     * Clears UI-thread confinement.
+     */
+    public static void unbindUiThread() {
+        ReactiveRuntime.unbindUiThread();
+    }
+
+    /**
+     * Validates that the current thread is the bound UI thread, if any.
+     */
+    public static void checkUiThread() {
+        ReactiveRuntime.checkUiThread();
     }
 
     /**

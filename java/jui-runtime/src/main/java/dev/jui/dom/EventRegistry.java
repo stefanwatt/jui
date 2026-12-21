@@ -23,6 +23,7 @@ public final class EventRegistry {
     private EventRegistry() {}
 
     public static int registerClick(Runnable handler) {
+        Signal.checkUiThread();
         Objects.requireNonNull(handler, "handler");
         int id = nextCallbackId++;
         clickHandlers.put(id, handler);
@@ -30,6 +31,7 @@ public final class EventRegistry {
     }
 
     public static int registerInput(Consumer<InputEvent> handler) {
+        Signal.checkUiThread();
         Objects.requireNonNull(handler, "handler");
         int id = nextCallbackId++;
         inputHandlers.put(id, handler);
@@ -37,6 +39,7 @@ public final class EventRegistry {
     }
 
     public static int registerKeyDown(Consumer<KeyEvent> handler) {
+        Signal.checkUiThread();
         Objects.requireNonNull(handler, "handler");
         int id = nextCallbackId++;
         keyDownHandlers.put(id, handler);
@@ -44,6 +47,7 @@ public final class EventRegistry {
     }
 
     public static void unregister(int callbackId) {
+        Signal.checkUiThread();
         if (callbackId == 0) {
             return;
         }
@@ -53,10 +57,11 @@ public final class EventRegistry {
     }
 
     /**
-     * Dispatches a native event callback inside a reactive batch and flushes any resulting DOM mutations.
+     * Dispatches a native event callback inside an untracked reactive batch and flushes any resulting DOM mutations.
      */
     public static void dispatch(int callbackId, byte eventType, String payload) {
-        Signal.batch(() -> {
+        Signal.checkUiThread();
+        Signal.batch(() -> Signal.<Void>untracked(() -> {
             switch (eventType) {
                 case EVENT_CLICK -> {
                     Runnable handler = clickHandlers.get(callbackId);
@@ -80,7 +85,8 @@ public final class EventRegistry {
                     // Ignore unknown event types
                 }
             }
-        });
+            return null;
+        }));
         Dom.flush();
     }
 

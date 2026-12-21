@@ -2,8 +2,8 @@ use std::collections::HashSet;
 use tree_sitter::{Node, Parser};
 
 use crate::ast::{
-    CompileError, DerivedField, EffectStmt, MethodDecl, PlainMember, PropField, RewriteEnv,
-    ScriptIr, StateField,
+    CompileError, DerivedField, EffectKind, EffectStmt, MethodDecl, PlainMember, PropField,
+    RewriteEnv, ScriptIr, StateField,
 };
 
 pub fn box_java_type(ty: &str) -> String {
@@ -266,22 +266,65 @@ fn try_extract_effect_from_block(
             .named_children(&mut c2)
             .find(|n| !matches!(n.kind(), "line_comment" | "block_comment"));
         if let Some(expr) = maybe_expr {
-            if let Some(("$effect", args)) = extract_rune_call(expr, src) {
+            if let Some((kind, args)) = extract_effect_rune_call(expr, src) {
                 if args.len() != 1 {
+                    let rune = match kind {
+                        EffectKind::Effect => "$effect",
+                        EffectKind::Pre => "$effect.pre",
+                        EffectKind::Root => "$effect.root",
+                    };
                     return Err(CompileError::at(
                         line,
                         1,
-                        "$effect(...) expects exactly 1 Runnable argument",
+                        format!("{rune}(...) expects exactly 1 argument"),
                     ));
                 }
                 return Ok(Some(EffectStmt {
                     lambda_expr: args[0].clone(),
                     line,
+                    kind,
                 }));
             }
         }
     }
     Ok(None)
+}
+
+fn extract_effect_rune_call(node: Node<'_>, src: &str) -> Option<(EffectKind, Vec<String>)> {
+    if node.kind() != "method_invocation" {
+        return None;
+    }
+    let name_node = node.child_by_field_name("name")?;
+    let name = node_text(name_node, src);
+    let args_node = node.child_by_field_name("arguments")?;
+    let kind = match node.child_by_field_name("object") {
+        None => {
+            if name == "$effect" {
+                EffectKind::Effect
+            } else {
+                return None;
+            }
+        }
+        Some(obj) => {
+            if obj.kind() == "identifier" && node_text(obj, src) == "$effect" {
+                match name {
+                    "pre" => EffectKind::Pre,
+                    "root" => EffectKind::Root,
+                    _ => return None,
+                }
+            } else {
+                return None;
+            }
+        }
+    };
+    let mut args = Vec::new();
+    let mut cursor = args_node.walk();
+    for arg in args_node.named_children(&mut cursor) {
+        if !matches!(arg.kind(), "line_comment" | "block_comment") {
+            args.push(node_text(arg, src).trim().to_string());
+        }
+    }
+    Some((kind, args))
 }
 
 fn extract_rune_call<'a>(node: Node<'_>, src: &'a str) -> Option<(&'a str, Vec<String>)> {
@@ -421,14 +464,38 @@ fn preprocess_script(src: &str) -> (String, String) {
             }
 
             if starts_with_keyword(src, i, "$effect") {
-                // Verify next non-whitespace token is '('
+                // Recognize `$effect(...)`, `$effect.pre(...)`, and `$effect.root(...)`.
                 let mut j = i + "$effect".len();
                 while j < len && bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
+                let mut paren_pos = None;
                 if j < len && bytes[j] == b'(' {
+                    paren_pos = Some(j);
+                } else if j < len && bytes[j] == b'.' {
+                    let mut k = j + 1;
+                    while k < len && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    let ident_start = k;
+                    while k < len
+                        && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_' || bytes[k] == b'$')
+                    {
+                        k += 1;
+                    }
+                    let ident = &src[ident_start..k];
+                    if ident == "pre" || ident == "root" {
+                        while k < len && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if k < len && bytes[k] == b'(' {
+                            paren_pos = Some(k);
+                        }
+                    }
+                }
+                if let Some(paren_idx) = paren_pos {
                     let start = i;
-                    let after_parens = scan_balanced_parens(src, j);
+                    let after_parens = scan_balanced_parens(src, paren_idx);
                     let mut end = after_parens;
                     while end < len && bytes[end].is_ascii_whitespace() {
                         end += 1;
@@ -867,6 +934,21 @@ fn rewrite_node(
             let obj = node.child_by_field_name("object");
             let name = node.child_by_field_name("name");
             let args = node.child_by_field_name("arguments");
+
+            // Rewrite `$effect.pre(...)` / `$effect.root(...)` to their Signal runtime APIs.
+            if let (Some(obj_node), Some(name_node), Some(args_node)) = (obj, name, args) {
+                if obj_node.kind() == "identifier" && node_text(obj_node, src) == "$effect" {
+                    let mapped = match node_text(name_node, src) {
+                        "pre" => Some("Signal.effectPre"),
+                        "root" => Some("Signal.effectRoot"),
+                        _ => None,
+                    };
+                    if let Some(mapped) = mapped {
+                        let rewritten_args = rewrite_node(args_node, src, env, scopes);
+                        return format!("{mapped}{rewritten_args}");
+                    }
+                }
+            }
 
             // Rewrite bare `$effect(...)` calls inside methods/blocks to `Signal.effect(...)`
             let is_effect_call = obj.is_none()
