@@ -75,6 +75,9 @@ const BUILTIN_ATTRS: &[(&str, &str, &str, u32)] = &[
     ("type", "type=\"$1\"", "Input type (e.g. `text`, `checkbox`)", KIND_PROPERTY),
     ("checked", "checked={$1}", "Controlled checkbox checked state (`true`/`false`)", KIND_PROPERTY),
     ("value", "value={$1}", "Controlled `<input>` / `<textarea>` / `<select>` / `<option>` value expression", KIND_PROPERTY),
+    ("bind:value", "bind:value={$1}", "Two-way bind `value` on `<input>`, `<textarea>`, `<select>`, or component prop", KIND_PROPERTY),
+    ("bind:checked", "bind:checked={$1}", "Two-way bind `checked` on `<input type=\"checkbox\">` or `<checkbox>`", KIND_PROPERTY),
+    ("bind:this", "bind:this={$1}", "Bind the mounted `Element` reference to a field/variable (reset to null on unmount)", KIND_PROPERTY),
     ("placeholder", "placeholder=\"$1\"", "Placeholder text shown when input is empty", KIND_PROPERTY),
     ("src", "src=\"$1\"", "Asset path resolved relative to the app assets directory", KIND_PROPERTY),
 ];
@@ -286,10 +289,17 @@ pub fn completions(
                 add_component_symbol_completions(doc, &mut items);
             } else if let Some(sib) = siblings.iter().find(|s| s.name == *tag_name) {
                 for p in &sib.props {
-                    let req = if p.default_expr.is_some() { "optional" } else { "required" };
-                    let detail = format!("$prop ({req}): {}", p.java_type);
+                    let req = if p.default_expr.is_some() || p.bindable { "optional" } else { "required" };
+                    let rune = if p.bindable { "$bindable" } else { "$prop" };
+                    let detail = format!("{rune} ({req}): {}", p.java_type);
                     let insert = format!("{}={{$1}}", p.name);
                     items.push(snippet_item(&p.name, &insert, &detail, KIND_PROPERTY));
+                }
+                for (name, snippet, desc, kind) in BUILTIN_ATTRS
+                    .iter()
+                    .filter(|(n, _, _, _)| n.starts_with("bind:"))
+                {
+                    items.push(snippet_item(name, snippet, desc, *kind));
                 }
             } else {
                 for (name, snippet, desc, kind) in BUILTIN_ATTRS {
@@ -512,6 +522,14 @@ pub fn hover(
         ));
     }
 
+    if let Some(b) = doc.script_ir.bindables.iter().find(|b| b.name == ident) {
+        let def = b.default_expr.as_deref().unwrap_or("");
+        return markdown_hover(&format!(
+            "**`$bindable` two-way component prop**\n\n```java\n{} {} = $bindable({});\n```\n\nCompiled to `Binding<{}>` on `{}.Props`.",
+            b.java_type, b.name, def, b.boxed_type, doc.component_name
+        ));
+    }
+
     if let Some(m) = doc.script_ir.methods.iter().find(|m| m.name == ident) {
         let sig = m
             .source
@@ -601,6 +619,10 @@ pub fn goto_definition(
         let (l, c) = doc.find_script_symbol_pos(&p.name, p.line);
         return location(&doc.uri, l, c, p.name.len() as u32);
     }
+    if let Some(b) = doc.script_ir.bindables.iter().find(|b| b.name == ident) {
+        let (l, c) = doc.find_script_symbol_pos(&b.name, b.line);
+        return location(&doc.uri, l, c, b.name.len() as u32);
+    }
     if let Some(m) = doc.script_ir.methods.iter().find(|m| m.name == ident) {
         let (l, c) = doc.find_script_symbol_pos(&m.name, m.line);
         return location(&doc.uri, l, c, m.name.len() as u32);
@@ -652,6 +674,10 @@ pub fn document_symbols(doc: &DocumentState) -> Value {
     for p in &doc.script_ir.props {
         let (l, c) = doc.find_script_symbol_pos(&p.name, p.line);
         symbols.push(doc_symbol(&p.name, &format!("$prop {}", p.java_type), SYM_PROPERTY, l, c));
+    }
+    for b in &doc.script_ir.bindables {
+        let (l, c) = doc.find_script_symbol_pos(&b.name, b.line);
+        symbols.push(doc_symbol(&b.name, &format!("$bindable {}", b.java_type), SYM_PROPERTY, l, c));
     }
     for s in &doc.script_ir.states {
         let (l, c) = doc.find_script_symbol_pos(&s.name, s.line);
@@ -722,6 +748,12 @@ fn add_rune_completions(items: &mut Vec<Value>) {
         KIND_FUNCTION,
     ));
     items.push(snippet_item(
+        "$bindable",
+        "\\$bindable($1)",
+        "Declare two-way bindable component prop",
+        KIND_FUNCTION,
+    ));
+    items.push(snippet_item(
         "onMount",
         "onMount(() -> {\n\t$1\n});",
         "Run once after initial DOM mount commits (optionally return cleanup)",
@@ -744,6 +776,9 @@ fn add_component_symbol_completions(doc: &DocumentState, items: &mut Vec<Value>)
     }
     for p in &doc.script_ir.props {
         items.push(plain_item(&p.name, &format!("$prop {}", p.java_type), KIND_PROPERTY));
+    }
+    for b in &doc.script_ir.bindables {
+        items.push(plain_item(&b.name, &format!("$bindable {}", b.java_type), KIND_PROPERTY));
     }
     for m in &doc.script_ir.methods {
         items.push(plain_item(&m.name, "component method", KIND_METHOD));
@@ -785,6 +820,10 @@ fn rune_hover_doc(ident: &str) -> Option<&'static str> {
         "$prop" => Some(
             "**`$prop([default])`** — JUI component prop rune\n\n\
              Exposes a typed fluent setter on `<Component>.Props` backed by `Supplier<T>` so parent updates stay fine-grained reactive.",
+        ),
+        "$bindable" => Some(
+            "**`$bindable([default])`** — JUI two-way component prop rune\n\n\
+             Exposes a typed fluent setter on `<Component>.Props` backed by `Binding<T>` so parents can use `<Component bind:prop={state} />`.",
         ),
         "onMount" => Some(
             "**`onMount(fn)`** — runs once, untracked, after the component's initial DOM mount commits. Return a `Runnable` cleanup (or use `onDestroy`) to tear down on unmount.",
@@ -1062,4 +1101,32 @@ mod tests {
         let else_md = else_hover["contents"]["value"].as_str().unwrap_or("");
         assert!(else_md.contains("$state") && else_md.contains("State<String>"), "{else_md}");
     }
+
+    #[test]
+    fn completions_include_bind_directives_and_bindable_rune() {
+        let attr_src = "<input \n/>";
+        let attr_doc = doc_for("BindAttrs", attr_src);
+        let (line, ch) = pos_at(attr_src, attr_src.find("input ").unwrap() + "input ".len());
+        let attr_labels = labels(&completions(&attr_doc, &[], None, None, line, ch));
+        assert!(attr_labels.iter().any(|l| l == "bind:value"), "{attr_labels:?}");
+        assert!(attr_labels.iter().any(|l| l == "bind:checked"), "{attr_labels:?}");
+        assert!(attr_labels.iter().any(|l| l == "bind:this"), "{attr_labels:?}");
+
+        let script_src = "<script>\n    int x = $bindable(0);\n</script>\n<div>{x}</div>";
+        let script_doc = doc_for("BindRune", script_src);
+        let cursor = script_src.find("$bindable").unwrap() + 2;
+        let (line, ch) = pos_at(script_src, cursor);
+        let script_labels = labels(&completions(&script_doc, &[], None, None, line, ch));
+        assert!(
+            script_labels.iter().any(|l| l == "$bindable"),
+            "{script_labels:?}"
+        );
+
+        let bindable_off = script_src.find("$bindable").unwrap() + 2;
+        let (line, ch) = pos_at(script_src, bindable_off);
+        let bindable_hover = hover(&script_doc, &[], None, None, line, ch);
+        let md = bindable_hover["contents"]["value"].as_str().unwrap_or("");
+        assert!(md.contains("$bindable") && md.contains("Binding"), "{md}");
+    }
+
 }

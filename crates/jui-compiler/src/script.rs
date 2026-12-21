@@ -2,8 +2,8 @@ use std::collections::HashSet;
 use tree_sitter::{Node, Parser};
 
 use crate::ast::{
-    CompileError, DerivedField, EffectKind, EffectStmt, MethodDecl, MountStmt, MountStmtKind,
-    PlainMember, PropField, RewriteEnv, ScriptIr, StateField,
+    BindableField, CompileError, DerivedField, EffectKind, EffectStmt, MethodDecl, MountStmt,
+    MountStmtKind, PlainMember, PropField, RewriteEnv, ScriptIr, StateField,
 };
 
 pub fn box_java_type(ty: &str) -> String {
@@ -234,6 +234,28 @@ fn classify_field_declaration(
                             boxed_type: boxed_type.clone(),
                             default_expr: args.into_iter().next(),
                             line,
+                            bindable: false,
+                        });
+                        handled_reactive = true;
+                        continue;
+                    }
+                    "$bindable" => {
+                        if args.len() > 1 {
+                            return Err(CompileError::at(
+                                line,
+                                1,
+                                format!(
+                                    "$bindable(...) for `{name}` expects 0 or 1 default argument"
+                                ),
+                            ));
+                        }
+                        ir.prop_types.insert(name.clone(), java_type.clone());
+                        ir.bindables.push(BindableField {
+                            name,
+                            java_type: java_type.clone(),
+                            boxed_type: boxed_type.clone(),
+                            default_expr: args.into_iter().next(),
+                            line,
                         });
                         handled_reactive = true;
                         continue;
@@ -388,7 +410,10 @@ fn extract_rune_call<'a>(node: Node<'_>, src: &'a str) -> Option<(&'a str, Vec<S
     }
     let name_node = node.child_by_field_name("name")?;
     let name = node_text(name_node, src);
-    if !matches!(name, "$state" | "$derived" | "$prop" | "$effect") {
+    if !matches!(
+        name,
+        "$state" | "$derived" | "$prop" | "$bindable" | "$effect"
+    ) {
         return None;
     }
     let args_node = node.child_by_field_name("arguments")?;
@@ -877,8 +902,8 @@ fn is_shadowed(name: &str, scopes: &[HashSet<String>]) -> bool {
     scopes.iter().rev().any(|s| s.contains(name))
 }
 
-/// If `target` refers to a writable `$state` field (either bare unshadowed `x` or `this.x`),
-/// returns `Some(field_name)`.
+/// If `target` refers to a writable `$state` or `$bindable` field (either bare unshadowed
+/// `x` or `this.x`), returns `Some(field_name)`.
 fn target_state_field<'a>(
     node: Node<'_>,
     src: &'a str,
@@ -891,7 +916,7 @@ fn target_state_field<'a>(
             if !is_shadowed(name, scopes)
                 && !env.plain_renames.contains_key(name)
                 && !env.has_template_binding(name)
-                && env.state_fields.contains(name)
+                && (env.state_fields.contains(name) || env.bindable_fields.contains(name))
             {
                 Some(name)
             } else {
@@ -903,7 +928,7 @@ fn target_state_field<'a>(
             let field = node.child_by_field_name("field")?;
             if obj.kind() == "this" {
                 let name = node_text(field, src);
-                if env.state_fields.contains(name) {
+                if env.state_fields.contains(name) || env.bindable_fields.contains(name) {
                     return Some(name);
                 }
             }
@@ -990,6 +1015,7 @@ fn rewrite_node(
                     if env.state_fields.contains(field_name)
                         || env.derived_fields.contains(field_name)
                         || env.prop_fields.contains(field_name)
+                        || env.bindable_fields.contains(field_name)
                     {
                         return format!("this.{field_name}.get()");
                     }
@@ -1322,6 +1348,7 @@ fn rewrite_node(
             } else if env.state_fields.contains(name)
                 || env.derived_fields.contains(name)
                 || env.prop_fields.contains(name)
+                || env.bindable_fields.contains(name)
             {
                 format!("this.{name}.get()")
             } else {

@@ -61,6 +61,18 @@ public final class State<T> implements ReactiveSource {
         return this.value;
     }
 
+    /**
+     * Silently synchronizes the pending value from an external parent source without notifying
+     * subscribers (used by {@link Binding#fromReadOnly} so the read path itself can track the parent).
+     */
+    void syncExternal(T value) {
+        if (equalsFn.test(this.value, value)) {
+            return;
+        }
+        this.value = value;
+        this.version++;
+    }
+
     @Override
     public long version() {
         return version;

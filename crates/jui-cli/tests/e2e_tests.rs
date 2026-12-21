@@ -1033,3 +1033,329 @@ fn inline_fixture_typed_snippets_render_and_const_blocks() {
     assert_eq!(dispose_out.registered_count, 0);
     assert!(app.arena().root_children().is_empty());
 }
+
+const INLINE_BIND_DIRECTIVES_FIXTURE: &str = r#"
+<script>
+    package demo;
+
+    String draft = $state("hello");
+    int qty = $state(1);
+    double price = $state(1.5);
+    boolean done = $state(false);
+    String choice = $state("a");
+    String bio = $state("bio");
+    String combo = $state("");
+    String log = $state("");
+
+    void clearDraft() {
+        draft = "";
+    }
+
+    void flipDone() {
+        done = !done;
+    }
+</script>
+
+<div class="form">
+    <input class="draft" bind:value={draft} />
+    <input class="qty" bind:value={qty} />
+    <input class="price" bind:value={price} />
+    <input class="done" type="checkbox" bind:checked={done} />
+    <input class="combo" bind:value={combo} oninput={(e) -> log = e.value()} />
+    <select class="pick" bind:value={choice}>
+        <option value="a">Alpha</option>
+        <option value="b">Beta</option>
+    </select>
+    <textarea class="bio" bind:value={bio}></textarea>
+    <button class="clear" onclick={clearDraft}>Clear</button>
+    <button class="flip" onclick={flipDone}>Flip</button>
+    <p class="draft-out">{draft}</p>
+    <p class="qty-out">{qty}</p>
+    <p class="price-out">{price}</p>
+    <p class="done-out">{done}</p>
+    <p class="choice-out">{choice}</p>
+    <p class="bio-out">{bio}</p>
+    <p class="combo-out">{combo}:{log}</p>
+</div>
+"#;
+
+#[test]
+fn inline_fixture_bind_value_checked_composition_and_primitive_conversion() {
+    let mut app = mount_inline("BindDirectives", INLINE_BIND_DIRECTIVES_FIXTURE)
+        .expect("mount bind directives fixture");
+
+    let draft_input = app.one_by_class("draft");
+    assert_eq!(app.attr(draft_input, "value"), Some("hello"));
+    let qty_input = app.one_by_class("qty");
+    assert_eq!(app.attr(qty_input, "value"), Some("1"));
+    let price_input = app.one_by_class("price");
+    assert_eq!(app.attr(price_input, "value"), Some("1.5"));
+    let done_input = app.one_by_class("done");
+    assert_eq!(app.attr(done_input, "checked"), Some("false"));
+    let combo_input = app.one_by_class("combo");
+    assert_eq!(app.attr(combo_input, "value"), Some(""));
+
+    // String bind:value updates state on EVENT_INPUT.
+    let draft_cb = app
+        .callback(draft_input, EVENT_INPUT)
+        .expect("bound input has onInput callback");
+    let out = app.input(draft_cb, "world").expect("dispatch INPUT");
+    assert!(out.commands.iter().any(|c| matches!(
+        c,
+        DomCommand::SetAttr { node_id, key, value }
+            if *node_id == draft_input && key == "value" && value == "world"
+    )));
+    assert_eq!(app.attr(draft_input, "value"), Some("world"));
+    assert_eq!(app.text_content(app.one_by_class("draft-out")), "world");
+
+    // Programmatic draft = "" reflects back into the native input value.
+    let clear_btn = app.one_by_class("clear");
+    click_node(&mut app, clear_btn);
+    assert_eq!(app.attr(draft_input, "value"), Some(""));
+    assert_eq!(app.text_content(app.one_by_class("draft-out")), "");
+
+    // int bind:value parses valid numbers and tolerates empty/partial text.
+    let qty_cb = app
+        .callback(qty_input, EVENT_INPUT)
+        .expect("qty input has onInput callback");
+    let out = app.input(qty_cb, "42").expect("dispatch valid int INPUT");
+    assert!(out.commands.iter().any(|c| matches!(
+        c,
+        DomCommand::SetAttr { value, .. } if value == "42"
+    )));
+    assert_eq!(app.text_content(app.one_by_class("qty-out")), "42");
+    app.input(qty_cb, "").expect("empty transient edit must not throw");
+    assert_eq!(app.text_content(app.one_by_class("qty-out")), "42");
+    app.input(qty_cb, "-").expect("partial '-' edit must not throw");
+    assert_eq!(app.text_content(app.one_by_class("qty-out")), "42");
+    app.input(qty_cb, "7").expect("next valid int edit");
+    assert_eq!(app.text_content(app.one_by_class("qty-out")), "7");
+    assert_eq!(app.attr(qty_input, "value"), Some("7"));
+
+    // double bind:value uses safe parsing too.
+    let price_cb = app
+        .callback(price_input, EVENT_INPUT)
+        .expect("price input has onInput callback");
+    app.input(price_cb, "2.75").expect("valid double INPUT");
+    assert_eq!(app.text_content(app.one_by_class("price-out")), "2.75");
+    app.input(price_cb, "-").expect("partial double edit must not throw");
+    assert_eq!(app.text_content(app.one_by_class("price-out")), "2.75");
+
+    // bind:checked round-trips boolean state and reflects programmatic flips back.
+    let done_cb = app
+        .callback(done_input, EVENT_CHANGE)
+        .expect("bound checkbox has onChange callback");
+    let out = app.change(done_cb, "true").expect("dispatch CHANGE true");
+    assert!(out.commands.iter().any(|c| matches!(
+        c,
+        DomCommand::SetAttr { node_id, key, value }
+            if *node_id == done_input && key == "checked" && value == "true"
+    )));
+    assert_eq!(app.attr(done_input, "checked"), Some("true"));
+    assert_eq!(app.text_content(app.one_by_class("done-out")), "true");
+    app.change(done_cb, "false").expect("dispatch CHANGE false");
+    assert_eq!(app.attr(done_input, "checked"), Some("false"));
+    assert_eq!(app.text_content(app.one_by_class("done-out")), "false");
+    let flip_btn = app.one_by_class("flip");
+    click_node(&mut app, flip_btn);
+    assert_eq!(app.attr(done_input, "checked"), Some("true"));
+    assert_eq!(app.text_content(app.one_by_class("done-out")), "true");
+
+    // Composed bind:value + explicit oninput updates binding first, then user handler.
+    let combo_cb = app
+        .callback(combo_input, EVENT_INPUT)
+        .expect("combo input has onInput callback");
+    let out = app.input(combo_cb, "typed").expect("dispatch composed INPUT");
+    assert_eq!(app.text_content(app.one_by_class("combo-out")), "typed:typed");
+    assert!(out.commands.iter().any(|c| matches!(
+        c,
+        DomCommand::SetAttr { node_id, value, .. }
+            if *node_id == combo_input && value == "typed"
+    )));
+
+    // select bind:value wires onChange.
+    let select = app.one_by_class("pick");
+    assert_eq!(app.attr(select, "value"), Some("a"));
+    let select_cb = app
+        .callback(select, EVENT_CHANGE)
+        .expect("bound select has onChange callback");
+    let out = app.change(select_cb, "b").expect("dispatch select CHANGE");
+    assert!(out.commands.iter().any(|c| matches!(
+        c,
+        DomCommand::SetAttr { node_id, key, value }
+            if *node_id == select && key == "value" && value == "b"
+    )));
+    assert_eq!(app.attr(select, "value"), Some("b"));
+    assert_eq!(app.text_content(app.one_by_class("choice-out")), "b");
+
+    // textarea bind:value wires onInput.
+    let bio = app.one_by_class("bio");
+    assert_eq!(app.attr(bio, "value"), Some("bio"));
+    let bio_cb = app
+        .callback(bio, EVENT_INPUT)
+        .expect("bound textarea has onInput callback");
+    app.input(bio_cb, "line1\nline2").expect("multiline textarea INPUT");
+    assert_eq!(app.attr(bio, "value"), Some("line1\nline2"));
+    assert_eq!(app.text_content(app.one_by_class("bio-out")), "line1\nline2");
+
+    // 8 bound inputs (draft, qty, price, done, combo, select, bio) = 7 handlers; clear/flip = 2.
+    assert_eq!(app.registered_count(), 9);
+
+    app.dispose().expect("dispose");
+    assert_eq!(app.registered_count(), 0);
+    assert!(app.arena().root_children().is_empty());
+}
+
+const BINDABLE_COUNTER_CHILD: &str = r#"
+<script>
+    package demo;
+
+    int value = $bindable(0);
+
+    void inc() {
+        value++;
+    }
+</script>
+
+<div class="counter">
+    <p class="child-count">{value}</p>
+    <button class="child-inc" onclick={inc}>Inc</button>
+</div>
+"#;
+
+const BINDABLE_PARENT: &str = r#"
+<script>
+    package demo;
+
+    int count = $state(5);
+
+    void bumpParent() {
+        count += 10;
+    }
+</script>
+
+<div class="bind-parent">
+    <p class="parent-count">{count}</p>
+    <button class="bump-parent" onclick={bumpParent}>Bump</button>
+    <div class="bound-wrap">
+        <CounterInput bind:value={count} />
+    </div>
+    <div class="unbound-wrap">
+        <CounterInput />
+    </div>
+</div>
+"#;
+
+#[test]
+fn inline_fixture_bindable_props_bound_and_unbound_round_trip() {
+    let mut app = E2eProject::inline("BindParent", BINDABLE_PARENT)
+        .with_inline_component("CounterInput", BINDABLE_COUNTER_CHILD)
+        .entry("BindParent")
+        .mount()
+        .expect("mount bindable props fixture");
+
+    let bound_wrap = app.one_by_class("bound-wrap");
+    let unbound_wrap = app.one_by_class("unbound-wrap");
+    let bound_count = app.one_descendant_by_class(bound_wrap, "child-count");
+    let unbound_count = app.one_descendant_by_class(unbound_wrap, "child-count");
+    let bound_inc = app.one_descendant_by_class(bound_wrap, "child-inc");
+    let unbound_inc = app.one_descendant_by_class(unbound_wrap, "child-inc");
+    let parent_count = app.one_by_class("parent-count");
+
+    assert_eq!(app.text_content(parent_count), "5");
+    assert_eq!(app.text_content(bound_count), "5", "bound child sees parent value");
+    assert_eq!(app.text_content(unbound_count), "0", "unbound child uses $bindable(0) default");
+
+    // Child mutation with value++ flows reactively to parent state.
+    click_node(&mut app, bound_inc);
+    assert_eq!(app.text_content(bound_count), "6");
+    assert_eq!(app.text_content(parent_count), "6");
+    assert_eq!(app.text_content(unbound_count), "0", "unbound child isolated from parent");
+
+    // Unbound child uses and mutates its local binding default.
+    click_node(&mut app, unbound_inc);
+    assert_eq!(app.text_content(unbound_count), "1");
+    assert_eq!(app.text_content(parent_count), "6");
+
+    // Parent state updates flow into bound child and leave unbound child untouched.
+    let bump = app.one_by_class("bump-parent");
+    click_node(&mut app, bump);
+    assert_eq!(app.text_content(parent_count), "16");
+    assert_eq!(app.text_content(bound_count), "16");
+    assert_eq!(app.text_content(unbound_count), "1");
+
+    // 3 buttons: parent bump + bound child inc + unbound child inc.
+    assert_eq!(app.registered_count(), 3);
+    app.dispose().expect("dispose");
+    assert_eq!(app.registered_count(), 0);
+}
+
+const BIND_THIS_FIXTURE: &str = r#"
+<script>
+    package demo;
+
+    boolean show = $state(true);
+    Element stateEl = $state(null);
+    Element plainEl;
+    String plainStatus = $state("none");
+
+    void toggle() {
+        show = !show;
+    }
+
+    void checkPlain() {
+        plainStatus = plainEl == null ? "none" : "mounted";
+    }
+</script>
+
+<div class="ref-host">
+    <button class="toggle" onclick={toggle}>Toggle</button>
+    <button class="check-plain" onclick={checkPlain}>Check plain</button>
+    <p class="state-ref">{stateEl != null ? "mounted" : "none"}</p>
+    <p class="plain-ref">{plainStatus}</p>
+    {#if show}
+        <div class="state-target" bind:this={stateEl}>State target</div>
+        <div class="plain-target" bind:this={plainEl}>Plain target</div>
+    {/if}
+</div>
+"#;
+
+#[test]
+fn inline_fixture_bind_this_populates_on_mount_and_nulls_on_unmount() {
+    let mut app = mount_inline("BindThis", BIND_THIS_FIXTURE).expect("mount bind:this fixture");
+
+    assert_eq!(app.find_by_class("state-target").len(), 1);
+    assert_eq!(app.find_by_class("plain-target").len(), 1);
+    assert_eq!(app.text_content(app.one_by_class("state-ref")), "mounted");
+
+    let check_btn = app.one_by_class("check-plain");
+    click_node(&mut app, check_btn);
+    assert_eq!(app.text_content(app.one_by_class("plain-ref")), "mounted");
+
+    // Unmount the {#if} branch: cleanup resets both $state and plain Element refs to null.
+    let toggle = app.one_by_class("toggle");
+    click_node(&mut app, toggle);
+    assert!(app.find_by_class("state-target").is_empty());
+    assert!(app.find_by_class("plain-target").is_empty());
+    assert_eq!(
+        app.text_content(app.one_by_class("state-ref")),
+        "none",
+        "$state bind:this target reset on unmount"
+    );
+    click_node(&mut app, check_btn);
+    assert_eq!(
+        app.text_content(app.one_by_class("plain-ref")),
+        "none",
+        "plain field bind:this target reset on unmount"
+    );
+
+    // Remounting populates both references again.
+    click_node(&mut app, toggle);
+    assert_eq!(app.text_content(app.one_by_class("state-ref")), "mounted");
+    click_node(&mut app, check_btn);
+    assert_eq!(app.text_content(app.one_by_class("plain-ref")), "mounted");
+
+    app.dispose().expect("dispose");
+    assert_eq!(app.registered_count(), 0);
+    assert!(app.arena().root_children().is_empty());
+}

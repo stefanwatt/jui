@@ -20,6 +20,7 @@ import dev.jui.dom.KeyEvent;
 import dev.jui.dom.Node;
 import dev.jui.dom.TextNode;
 import dev.jui.ffi.CommandBuffer;
+import dev.jui.signal.Binding;
 import dev.jui.signal.Derived;
 import dev.jui.signal.Effect;
 import dev.jui.signal.EffectPhase;
@@ -49,6 +50,7 @@ public final class RuntimeTest {
 
     public static void main(String[] args) {
         run("testStateAndEqualityCheck", RuntimeTest::testStateAndEqualityCheck);
+        run("testBindingFactoriesUpdateAndReadOnlyReset", RuntimeTest::testBindingFactoriesUpdateAndReadOnlyReset);
         run("testDerivedLazyMemoizedAndDiamondGlitchFree", RuntimeTest::testDerivedLazyMemoizedAndDiamondGlitchFree);
         run("testDerivedCycleDetection", RuntimeTest::testDerivedCycleDetection);
         run("testDerivedDisconnectsFromUpstreamWhenUnobserved", RuntimeTest::testDerivedDisconnectsFromUpstreamWhenUnobserved);
@@ -151,6 +153,64 @@ public final class RuntimeTest {
         eff.dispose();
         eff2.dispose();
         assertEquals(0, sink.flushCount(), "no DOM commands were emitted");
+    }
+
+    private static void testBindingFactoriesUpdateAndReadOnlyReset() {
+        resetRuntime();
+
+        // Binding.of(getter, setter)
+        State<Integer> backing = Signal.state(1);
+        Binding<Integer> bound = Binding.of(backing::get, backing::set);
+        assertEquals(1, bound.get(), "Binding.of initial get");
+        bound.set(10);
+        assertEquals(10, backing.get(), "Binding.of set forwards to setter");
+        assertEquals(15, bound.update(v -> v + 5), "Binding.of update return");
+        assertEquals(15, bound.get(), "Binding.of update get");
+
+        // Binding.ofState shares reactive state and notifies effects
+        State<String> name = Signal.state("a");
+        Binding<String> stateBinding = Binding.ofState(name);
+        List<String> seen = new ArrayList<>();
+        Effect eff = Signal.effect(() -> seen.add(stateBinding.get()));
+        assertEquals(List.of("a"), seen, "ofState effect initial");
+        stateBinding.set("b");
+        assertEquals(List.of("a", "b"), seen, "ofState effect tracks state");
+        assertEquals("b", name.get(), "ofState set forwards to State");
+        assertEquals("bc", stateBinding.update(v -> v + "c"), "ofState update return");
+        assertEquals("bc", name.get(), "ofState update writes state");
+        eff.dispose();
+
+        // Binding.local is backed by an internal State
+        Binding<Integer> local = Binding.local(3);
+        assertEquals(3, local.get(), "local initial");
+        assertEquals(4, local.update(v -> v + 1), "local update");
+        assertEquals(4, local.get(), "local after update");
+        local.set(9);
+        assertEquals(9, local.get(), "local set");
+
+        // Binding.fromReadOnly allows local override but resets when parent changes
+        State<String> parent = Signal.state("parent-1");
+        Binding<String> readOnly = Binding.fromReadOnly(parent::get, () -> "fallback");
+        assertEquals("parent-1", readOnly.get(), "fromReadOnly initial");
+        readOnly.set("local");
+        assertEquals("local", readOnly.get(), "local override sticks while parent unchanged");
+        parent.set("parent-2");
+        assertEquals("parent-2", readOnly.get(), "parent change resets local override");
+        readOnly.update(v -> v + "!" );
+        assertEquals("parent-2!", readOnly.get(), "local update after reset");
+        parent.set("parent-3");
+        assertEquals("parent-3", readOnly.get(), "subsequent parent change resets again");
+
+        // Parent changes drive effects reading fromReadOnly bindings
+        State<Integer> parentNum = Signal.state(1);
+        Binding<Integer> roNum = Binding.fromReadOnly(parentNum::get, () -> 0);
+        List<Integer> roSeen = new ArrayList<>();
+        Effect roEff = Signal.effect(() -> roSeen.add(roNum.get()));
+        roNum.set(99);
+        assertEquals(List.of(1, 99), roSeen, "local override notifies effect");
+        parentNum.set(2);
+        assertEquals(List.of(1, 99, 2), roSeen, "parent change resets and notifies effect");
+        roEff.dispose();
     }
 
     private static void testDerivedLazyMemoizedAndDiamondGlitchFree() {

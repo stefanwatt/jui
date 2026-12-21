@@ -176,6 +176,7 @@ pub struct ScriptIr {
     pub states: Vec<StateField>,
     pub deriveds: Vec<DerivedField>,
     pub props: Vec<PropField>,
+    pub bindables: Vec<BindableField>,
     pub effects: Vec<EffectStmt>,
     pub mount_stmts: Vec<MountStmt>,
     pub plain_fields: Vec<PlainMember>,
@@ -191,6 +192,7 @@ impl ScriptIr {
             state_fields: self.states.iter().map(|s| s.name.clone()).collect(),
             derived_fields: self.deriveds.iter().map(|d| d.name.clone()).collect(),
             prop_fields: self.props.iter().map(|p| p.name.clone()).collect(),
+            bindable_fields: self.bindables.iter().map(|b| b.name.clone()).collect(),
             each_vars: HashMap::new(),
             plain_renames: HashMap::new(),
             snippet_params: HashMap::new(),
@@ -220,6 +222,17 @@ pub struct DerivedField {
 
 #[derive(Debug, Clone)]
 pub struct PropField {
+    pub name: String,
+    pub java_type: String,
+    pub boxed_type: String,
+    pub default_expr: Option<String>,
+    pub line: usize,
+    /// True when this prop entry mirrors a `$bindable` field (for LSP prop validation/hover).
+    pub bindable: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BindableField {
     pub name: String,
     pub java_type: String,
     pub boxed_type: String,
@@ -277,6 +290,7 @@ pub struct RewriteEnv {
     pub state_fields: HashSet<String>,
     pub derived_fields: HashSet<String>,
     pub prop_fields: HashSet<String>,
+    pub bindable_fields: HashSet<String>,
     /// Active {#each} variables: jui_name -> generated Java Supplier variable name
     pub each_vars: HashMap<String, String>,
     /// Temporary plain-value renames (used for {#each} key lambdas where binding is plain T)

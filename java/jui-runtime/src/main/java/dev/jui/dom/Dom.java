@@ -95,6 +95,91 @@ public final class Dom {
     }
 
     /**
+     * Parses an integer from user input, returning {@code keep} for transient invalid edits
+     * (such as {@code ""} or {@code "-"} while typing) instead of throwing.
+     */
+    public static int parseIntOrKeep(String value, int keep) {
+        if (value == null) {
+            return keep;
+        }
+        try {
+            return Integer.parseInt(value.trim());
+        } catch (NumberFormatException ex) {
+            return keep;
+        }
+    }
+
+    /**
+     * Boxed overload of {@link #parseIntOrKeep(String, int)} that preserves {@code null} fallbacks.
+     */
+    public static Integer parseIntOrKeep(String value, Integer keep) {
+        if (value == null) {
+            return keep;
+        }
+        try {
+            return Integer.valueOf(value.trim());
+        } catch (NumberFormatException ex) {
+            return keep;
+        }
+    }
+
+    /**
+     * Parses a long from user input, returning {@code keep} for transient invalid edits.
+     */
+    public static long parseLongOrKeep(String value, long keep) {
+        if (value == null) {
+            return keep;
+        }
+        try {
+            return Long.parseLong(value.trim());
+        } catch (NumberFormatException ex) {
+            return keep;
+        }
+    }
+
+    /**
+     * Boxed overload of {@link #parseLongOrKeep(String, long)} that preserves {@code null} fallbacks.
+     */
+    public static Long parseLongOrKeep(String value, Long keep) {
+        if (value == null) {
+            return keep;
+        }
+        try {
+            return Long.valueOf(value.trim());
+        } catch (NumberFormatException ex) {
+            return keep;
+        }
+    }
+
+    /**
+     * Parses a double from user input, returning {@code keep} for transient invalid edits.
+     */
+    public static double parseDoubleOrKeep(String value, double keep) {
+        if (value == null) {
+            return keep;
+        }
+        try {
+            return Double.parseDouble(value.trim());
+        } catch (NumberFormatException ex) {
+            return keep;
+        }
+    }
+
+    /**
+     * Boxed overload of {@link #parseDoubleOrKeep(String, double)} that preserves {@code null} fallbacks.
+     */
+    public static Double parseDoubleOrKeep(String value, Double keep) {
+        if (value == null) {
+            return keep;
+        }
+        try {
+            return Double.valueOf(value.trim());
+        } catch (NumberFormatException ex) {
+            return keep;
+        }
+    }
+
+    /**
      * Registers a scoped CSS rule with the native style engine.
      */
     public static void registerCssRule(String selector, String declarations) {

@@ -127,6 +127,7 @@ pub fn build_shadow_java(component_name: &str, jui_source: &str) -> ShadowDoc {
 
     // Emit required JUI runtime imports if not already imported.
     let required_imports = [
+        ("dev.jui.dom.Element", "dev.jui.dom.*"),
         ("dev.jui.dom.InputEvent", "dev.jui.dom.*"),
         ("dev.jui.dom.KeyEvent", "dev.jui.dom.*"),
         ("dev.jui.component.Component", "dev.jui.component.*"),
@@ -141,6 +142,7 @@ pub fn build_shadow_java(component_name: &str, jui_source: &str) -> ShadowDoc {
         ("dev.jui.context.Context", "dev.jui.context.*"),
         ("dev.jui.context.ContextKey", "dev.jui.context.*"),
         ("dev.jui.signal.Signal", "dev.jui.signal.*"),
+        ("dev.jui.signal.Binding", "dev.jui.signal.*"),
         ("dev.jui.signal.ReactiveList", "dev.jui.signal.*"),
         ("dev.jui.signal.ReactiveMap", "dev.jui.signal.*"),
         ("dev.jui.signal.ReactiveSet", "dev.jui.signal.*"),
@@ -198,6 +200,8 @@ pub fn build_shadow_java(component_name: &str, jui_source: &str) -> ShadowDoc {
     builder.push_synthetic_line("    private static <T> T $derived(T value) { return value; }");
     builder.push_synthetic_line("    private static <T> T $prop() { return null; }");
     builder.push_synthetic_line("    private static <T> T $prop(T defaultValue) { return defaultValue; }");
+    builder.push_synthetic_line("    private static <T> T $bindable() { return null; }");
+    builder.push_synthetic_line("    private static <T> T $bindable(T defaultValue) { return defaultValue; }");
     builder.push_synthetic_line("    private static void $effect(Runnable fn) {}");
     builder.push_synthetic_line("    private static void $effect(java.util.function.Supplier<Runnable> fn) {}");
     builder.push_synthetic_line("    private static void $effect_pre(Runnable fn) {}");
@@ -1374,6 +1378,42 @@ fn emit_attribute_expr(
     let pad = "    ".repeat(indent);
     let val_node = node.child_by_field_name("value");
 
+    if let Some(bind_name) = attr_name.strip_prefix("bind:") {
+        let id = builder.next_id();
+        match val_node {
+            Some(v) if v.kind() == "expression" => {
+                if let Some(raw_expr) = find_child_by_kind(v, "raw_expression") {
+                    emit_bind_target(
+                        builder,
+                        jui_source,
+                        line_index,
+                        raw_expr.start_byte(),
+                        raw_expr.end_byte(),
+                        &pad,
+                        id,
+                    );
+                }
+            }
+            None if !bind_name.is_empty() => {
+                if let Some(nn) = name_node {
+                    let start = nn.start_byte() + "bind:".len();
+                    let end = nn.end_byte();
+                    emit_bind_target(
+                        builder,
+                        jui_source,
+                        line_index,
+                        start,
+                        end,
+                        &pad,
+                        id,
+                    );
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
     if let Some(cond_name) = attr_name.strip_prefix("class:") {
         match val_node {
             Some(v) if v.kind() == "expression" => {
@@ -1492,6 +1532,34 @@ fn emit_attribute_expr(
         raw_expr.end_byte(),
         &prefix,
         suffix,
+    );
+}
+
+fn emit_bind_target(
+    builder: &mut ShadowBuilder,
+    jui_source: &str,
+    line_index: &LineIndex,
+    start_byte: usize,
+    end_byte: usize,
+    pad: &str,
+    id: usize,
+) {
+    let prefix = format!("{pad}var __b{id} = (");
+    builder.push_mapped_expr(
+        jui_source,
+        line_index,
+        start_byte,
+        end_byte,
+        &prefix,
+        ");",
+    );
+    builder.push_mapped_expr(
+        jui_source,
+        line_index,
+        start_byte,
+        end_byte,
+        pad,
+        &format!(" = __b{id};"),
     );
 }
 
@@ -1941,6 +2009,58 @@ mod tests {
             .java_source
             .contains("java.util.function.Consumer<InputEvent> __h"));
         assert!(doc.java_source.contains("Runnable __h"));
+    }
+
+
+    #[test]
+    fn projects_bindable_stubs_and_bind_directives_as_typed_assignments() {
+        let src = r#"<script>
+    int qty = $bindable(0);
+    String draft = $state("");
+    String value = $state("v");
+    Element el = $state(null);
+</script>
+<div>
+    <MyInput bind:value={draft} />
+    <input bind:value={qty} />
+    <input bind:value />
+    <input type="checkbox" bind:checked={qty} />
+    <div bind:this={el}></div>
+</div>
+"#;
+        let doc = build_shadow_java("BindShadow", src);
+        assert!(doc
+            .java_source
+            .contains("import dev.jui.signal.Binding;"));
+        assert!(doc
+            .java_source
+            .contains("private static <T> T $bindable() { return null; }"));
+        assert!(doc
+            .java_source
+            .contains("private static <T> T $bindable(T defaultValue) { return defaultValue; }"));
+        // Every bind target is projected as a type-checked read and assignment.
+        assert!(doc.java_source.contains("var __b"), "missing bind read projection:\n{}", doc.java_source);
+        assert!(doc.java_source.contains("draft = __b"), "missing draft assignment projection:\n{}", doc.java_source);
+        assert!(doc.java_source.contains("qty = __b"), "missing qty assignment projection:\n{}", doc.java_source);
+        assert!(doc.java_source.contains("el = __b"), "missing el assignment projection:\n{}", doc.java_source);
+        assert!(doc.java_source.contains("value = __b"), "missing shorthand bind:value assignment projection:\n{}", doc.java_source);
+
+        // Target expression coordinates map back to the .jui file.
+        let bind_line = src
+            .lines()
+            .position(|l| l.contains("bind:value={draft}"))
+            .unwrap() as u32;
+        let bind_col = src
+            .lines()
+            .nth(bind_line as usize)
+            .unwrap()
+            .find("draft")
+            .unwrap() as u32;
+        let (sl, sc) = doc
+            .jui_to_shadow(bind_line, bind_col)
+            .expect("bind target should map into shadow Java");
+        assert_eq!(slice_at(&doc.java_source, sl, sc, 5), "draft");
+        assert_eq!(doc.shadow_to_jui(sl, sc), Some((bind_line, bind_col)));
     }
 
 }

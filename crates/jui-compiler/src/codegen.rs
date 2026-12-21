@@ -27,6 +27,7 @@ const RUNTIME_IMPORTS: &[&str] = &[
     "import dev.jui.dom.KeyEvent;",
     "import dev.jui.dom.Node;",
     "import dev.jui.dom.TextNode;",
+    "import dev.jui.signal.Binding;",
     "import dev.jui.signal.Derived;",
     "import dev.jui.signal.Owner;",
     "import dev.jui.signal.ReactiveList;",
@@ -165,6 +166,13 @@ impl<'a> CodeGenerator<'a> {
             self.line(&format!(
                 "private final Supplier<{}> {};",
                 prop.boxed_type, prop.name
+            ));
+        }
+        for bindable in &self.script.bindables {
+            self.src_comment(bindable.line);
+            self.line(&format!(
+                "private final Binding<{}> {};",
+                bindable.boxed_type, bindable.name
             ));
         }
         for state in &self.script.states {
@@ -346,6 +354,12 @@ impl<'a> CodeGenerator<'a> {
                 prop.boxed_type, prop.name
             ));
         }
+        for bindable in &self.script.bindables {
+            self.line(&format!(
+                "private Binding<{}> {};",
+                bindable.boxed_type, bindable.name
+            ));
+        }
         if !has_children_prop {
             self.line("private Slot children;");
         }
@@ -371,6 +385,51 @@ impl<'a> CodeGenerator<'a> {
                 ));
                 self.indent += 1;
                 self.line(&format!("this.{} = () -> value;", prop.name));
+                self.line("return this;");
+                self.indent -= 1;
+                self.line("}");
+            }
+        }
+
+        for bindable in &self.script.bindables {
+            self.blank();
+            self.line(&format!(
+                "public Props {}(Binding<{}> binding) {{",
+                bindable.name, bindable.boxed_type
+            ));
+            self.indent += 1;
+            self.line(&format!("this.{} = binding;", bindable.name));
+            self.line("return this;");
+            self.indent -= 1;
+            self.line("}");
+
+            self.blank();
+            self.line(&format!(
+                "public Props {}(Supplier<{}> supplier) {{",
+                bindable.name, bindable.boxed_type
+            ));
+            self.indent += 1;
+            self.line(&format!(
+                "this.{} = Binding.fromReadOnly(supplier, () -> null);",
+                bindable.name
+            ));
+            self.line("return this;");
+            self.indent -= 1;
+            self.line("}");
+
+            if !is_supplier_type(&bindable.boxed_type)
+                && !is_binding_type(&bindable.boxed_type)
+            {
+                self.blank();
+                self.line(&format!(
+                    "public Props {}({} value) {{",
+                    bindable.name, bindable.boxed_type
+                ));
+                self.indent += 1;
+                self.line(&format!(
+                    "this.{} = Binding.fromReadOnly(() -> value, () -> value);",
+                    bindable.name
+                ));
                 self.line("return this;");
                 self.indent -= 1;
                 self.line("}");
@@ -430,6 +489,26 @@ impl<'a> CodeGenerator<'a> {
                     prop.name, prop.name, prop.name
                 ));
             }
+        }
+
+        // 1b. Initialize bindable props
+        for bindable in &self.script.bindables {
+            self.src_comment(bindable.line);
+            let local_init = if let Some(default_expr) = &bindable.default_expr {
+                let rewritten = rewrite_expression(default_expr, env)?;
+                format!("Binding.<{}>local({rewritten})", bindable.boxed_type)
+            } else {
+                format!("Binding.<{}>local(null)", bindable.boxed_type)
+            };
+            self.line(&format!("if (__props.{} != null) {{", bindable.name));
+            self.indent += 1;
+            self.line(&format!("this.{} = __props.{};", bindable.name, bindable.name));
+            self.indent -= 1;
+            self.line("} else {");
+            self.indent += 1;
+            self.line(&format!("this.{} = {local_init};", bindable.name));
+            self.indent -= 1;
+            self.line("}");
         }
 
         // 2. Initialize states
@@ -738,9 +817,47 @@ impl<'a> CodeGenerator<'a> {
         let mut base_style: Option<&crate::ast::AttributeNode> = None;
         let mut style_directives: Vec<(&crate::ast::AttributeNode, String)> = Vec::new();
         let mut other_attrs: Vec<&crate::ast::AttributeNode> = Vec::new();
+        let mut bind_value: Option<(&crate::ast::AttributeNode, String)> = None;
+        let mut bind_checked: Option<(&crate::ast::AttributeNode, String)> = None;
+        let mut bind_this: Option<(&crate::ast::AttributeNode, String)> = None;
 
         for attr in &el.attributes {
             let lower_name = attr.name.to_ascii_lowercase();
+            if let Some(directive) = attr.name.strip_prefix("bind:") {
+                match directive {
+                    "value" => {
+                        let target = self.bind_directive_target(attr, "value")?;
+                        bind_value = Some((attr, target));
+                        continue;
+                    }
+                    "checked" => {
+                        let target = self.bind_directive_target(attr, "checked")?;
+                        bind_checked = Some((attr, target));
+                        continue;
+                    }
+                    "this" => {
+                        let target = match &attr.value {
+                            AttrValue::Expr(expr) => expr.trim().to_string(),
+                            AttrValue::Static(_) | AttrValue::BoolTrue => {
+                                return Err(CompileError::at(
+                                    attr.line,
+                                    1,
+                                    "`bind:this` expects a target expression `{...}`",
+                                ));
+                            }
+                        };
+                        bind_this = Some((attr, target));
+                        continue;
+                    }
+                    other => {
+                        return Err(CompileError::at(
+                            attr.line,
+                            1,
+                            format!("Unknown bind directive `bind:{other}`"),
+                        ));
+                    }
+                }
+            }
             if lower_name == "class" {
                 if base_class.is_none() {
                     base_class = Some(attr);
@@ -767,6 +884,19 @@ impl<'a> CodeGenerator<'a> {
             }
             other_attrs.push(attr);
         }
+
+        let bound_event_lower: Option<&str> = if bind_value.is_some() {
+            Some(if el.tag_name.eq_ignore_ascii_case("select") {
+                "onchange"
+            } else {
+                "oninput"
+            })
+        } else if bind_checked.is_some() {
+            Some("onchange")
+        } else {
+            None
+        };
+        let mut user_bound_event_attr: Option<&crate::ast::AttributeNode> = None;
 
         // ---- Class binding + `class:` directives + scope class ----
         if class_directives.is_empty() {
@@ -914,6 +1044,12 @@ impl<'a> CodeGenerator<'a> {
 
         for attr in other_attrs {
             let lower_name = attr.name.to_ascii_lowercase();
+            if bound_event_lower == Some(lower_name.as_str()) {
+                if user_bound_event_attr.is_none() {
+                    user_bound_event_attr = Some(attr);
+                }
+                continue;
+            }
 
             if lower_name == "onclick" {
                 self.emit_runnable_handler(&var, "onClick", "onclick", &attr.value, env)?;
@@ -984,6 +1120,83 @@ impl<'a> CodeGenerator<'a> {
             }
         }
 
+        if let Some((attr, target)) = bind_this {
+            self.validate_bind_target(&target, "bind:this", attr.line)?;
+            let assign = self.target_assign(&target, &var, env)?;
+            self.line(&format!("{assign};"));
+            let reset = self.target_assign(&target, "null", env)?;
+            self.line(&format!("Signal.onCleanup(() -> {{ {reset}; }});"));
+        }
+
+        if let Some((attr, target)) = bind_value {
+            let tag_lower = el.tag_name.to_ascii_lowercase();
+            if !matches!(tag_lower.as_str(), "input" | "textarea" | "select") {
+                return Err(CompileError::at(
+                    attr.line,
+                    1,
+                    format!(
+                        "`bind:value` is only supported on <input>, <textarea>, and <select>, not <{}>",
+                        el.tag_name
+                    ),
+                ));
+            }
+            self.validate_bind_target(&target, "bind:value", attr.line)?;
+            let getter = rewrite_expression(&target, env)?;
+            let temp = format!("__bind_val_{}", self.next_id());
+            self.line("Signal.renderEffect(() -> {");
+            self.indent += 1;
+            self.line(&format!("Object {temp} = {getter};"));
+            self.line(&format!(
+                "{var}.setAttr(\"value\", {temp} == null ? \"\" : String.valueOf({temp}));"
+            ));
+            self.indent -= 1;
+            self.line("});");
+
+            let param = self.fresh_param("jui_ev", env);
+            let value_expr = format!("{param}.value()");
+            let converted = self.bind_value_conversion(&target, &value_expr, &getter);
+            let setter = self.target_assign(&target, &converted, env)?;
+            let method = if tag_lower == "select" {
+                "onChange"
+            } else {
+                "onInput"
+            };
+            self.emit_bind_consumer(&var, method, &param, &setter, user_bound_event_attr, env)?;
+        }
+
+        if let Some((attr, target)) = bind_checked {
+            let tag_lower = el.tag_name.to_ascii_lowercase();
+            if !matches!(tag_lower.as_str(), "input" | "checkbox") {
+                return Err(CompileError::at(
+                    attr.line,
+                    1,
+                    format!(
+                        "`bind:checked` is only supported on <input type=\"checkbox\"> or <checkbox>, not <{}>",
+                        el.tag_name
+                    ),
+                ));
+            }
+            self.validate_bind_target(&target, "bind:checked", attr.line)?;
+            let getter = rewrite_expression(&target, env)?;
+            self.line(&format!(
+                "Signal.renderEffect(() -> {var}.setAttr(\"checked\", Boolean.TRUE.equals({getter}) ? \"true\" : \"false\"));"
+            ));
+            let param = self.fresh_param("jui_ev", env);
+            let setter = self.target_assign(
+                &target,
+                &format!("Boolean.parseBoolean({param}.value())"),
+                env,
+            )?;
+            self.emit_bind_consumer(
+                &var,
+                "onChange",
+                &param,
+                &setter,
+                user_bound_event_attr,
+                env,
+            )?;
+        }
+
         self.emit_attach(parent, &var, anchor);
 
         if !el.children.is_empty() {
@@ -991,6 +1204,235 @@ impl<'a> CodeGenerator<'a> {
             self.emit_markup_list(&el.children, &var, None, &mut child_env)?;
         }
         Ok(())
+    }
+
+    fn bind_directive_target(
+        &self,
+        attr: &crate::ast::AttributeNode,
+        shorthand: &str,
+    ) -> Result<String, CompileError> {
+        match &attr.value {
+            AttrValue::BoolTrue => Ok(shorthand.to_string()),
+            AttrValue::Expr(expr) => {
+                let trimmed = expr.trim();
+                if trimmed.is_empty() {
+                    Err(CompileError::at(
+                        attr.line,
+                        1,
+                        "Bind directive expects a non-empty target expression",
+                    ))
+                } else {
+                    Ok(trimmed.to_string())
+                }
+            }
+            AttrValue::Static(val) => Err(CompileError::at(
+                attr.line,
+                1,
+                format!(
+                    "`bind:{shorthand}` expects an expression `{{...}}` or shorthand identifier, not `\"{val}\"`"
+                ),
+            )),
+        }
+    }
+
+    fn direct_field_name<'b>(&self, target: &'b str) -> Option<&'b str> {
+        let trimmed = target.trim();
+        let name = trimmed.strip_prefix("this.").unwrap_or(trimmed);
+        if name.is_empty() || name.contains('.') {
+            return None;
+        }
+        let mut chars = name.chars();
+        let first = chars.next()?;
+        if !(first.is_alphabetic() || first == '_' || first == '$') {
+            return None;
+        }
+        if chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+            Some(name)
+        } else {
+            None
+        }
+    }
+
+    fn is_read_only_field(&self, name: &str) -> Option<&'static str> {
+        if self.script.deriveds.iter().any(|d| d.name == name) {
+            Some("$derived")
+        } else if self.script.props.iter().any(|p| p.name == name) {
+            Some("$prop")
+        } else {
+            None
+        }
+    }
+
+    fn validate_bind_target(
+        &self,
+        target: &str,
+        directive: &str,
+        line: usize,
+    ) -> Result<(), CompileError> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err(CompileError::at(
+                line,
+                1,
+                format!("`{directive}` expects a writable target expression"),
+            ));
+        }
+        if let Some(name) = self.direct_field_name(trimmed) {
+            if let Some(kind) = self.is_read_only_field(name) {
+                return Err(CompileError::at(
+                    line,
+                    1,
+                    format!(
+                        "`{directive}` target `{trimmed}` is read-only ({kind} field `{name}`); bind to a $state, $bindable, or assignable field instead"
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+        if !is_lvalue_expression(trimmed) {
+            return Err(CompileError::at(
+                line,
+                1,
+                format!(
+                    "`{directive}` target `{trimmed}` is not a writable field or assignable expression"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn bind_value_conversion(
+        &self,
+        target: &str,
+        value_expr: &str,
+        getter_expr: &str,
+    ) -> String {
+        let java_type = self
+            .direct_field_name(target)
+            .and_then(|name| {
+                self.script
+                    .states
+                    .iter()
+                    .find(|s| s.name == name)
+                    .map(|s| s.java_type.as_str())
+                    .or_else(|| {
+                        self.script
+                            .bindables
+                            .iter()
+                            .find(|b| b.name == name)
+                            .map(|b| b.java_type.as_str())
+                    })
+            })
+            .map(str::trim)
+            .unwrap_or("String");
+        match java_type {
+            "int" | "Integer" => {
+                format!("Dom.parseIntOrKeep({value_expr}, {getter_expr})")
+            }
+            "long" | "Long" => {
+                format!("Dom.parseLongOrKeep({value_expr}, {getter_expr})")
+            }
+            "double" | "Double" => {
+                format!("Dom.parseDoubleOrKeep({value_expr}, {getter_expr})")
+            }
+            "boolean" | "Boolean" => format!("Boolean.parseBoolean({value_expr})"),
+            _ => value_expr.to_string(),
+        }
+    }
+
+    fn fresh_param(&mut self, base: &str, env: &RewriteEnv) -> String {
+        let mut candidate = format!("__{base}");
+        while env.state_fields.contains(&candidate)
+            || env.derived_fields.contains(&candidate)
+            || env.prop_fields.contains(&candidate)
+            || env.bindable_fields.contains(&candidate)
+            || env.each_vars.contains_key(&candidate)
+            || env.plain_renames.contains_key(&candidate)
+        {
+            let id = self.next_id();
+            candidate = format!("__{base}_{id}");
+        }
+        candidate
+    }
+
+    fn consumer_handler_expr(
+        &self,
+        attr: &crate::ast::AttributeNode,
+        env: &RewriteEnv,
+    ) -> Result<String, CompileError> {
+        let AttrValue::Expr(expr) = &attr.value else {
+            return Err(CompileError::at(
+                attr.line,
+                1,
+                "Event handler expects a `{...}` Java expression",
+            ));
+        };
+        let trimmed = expr.trim();
+        if self.script.method_names.contains(trimmed) {
+            Ok(format!("this::{trimmed}"))
+        } else if self.script.prop_types.contains_key(trimmed) {
+            Ok(format!(
+                "__userEv -> {{ var __cb = this.{trimmed}.get(); if (__cb != null) __cb.accept(__userEv); }}"
+            ))
+        } else {
+            rewrite_expression(trimmed, env)
+        }
+    }
+
+    fn emit_bind_consumer(
+        &mut self,
+        el_var: &str,
+        method: &str,
+        param: &str,
+        setter: &str,
+        user_attr: Option<&crate::ast::AttributeNode>,
+        env: &RewriteEnv,
+    ) -> Result<(), CompileError> {
+        if let Some(user_attr) = user_attr {
+            let user_expr = self.consumer_handler_expr(user_attr, env)?;
+            self.line(&format!("{el_var}.{method}({param} -> {{"));
+            self.indent += 1;
+            self.line(&format!("{setter};"));
+            self.line(&format!(
+                "java.util.function.Consumer<InputEvent> __user = ({user_expr});"
+            ));
+            self.line(&format!("if (__user != null) {{ __user.accept({param}); }}"));
+            self.indent -= 1;
+            self.line("});");
+        } else {
+            self.line(&format!("{el_var}.{method}({param} -> {{"));
+            self.indent += 1;
+            self.line(&format!("{setter};"));
+            self.indent -= 1;
+            self.line("});");
+        }
+        Ok(())
+    }
+
+    fn target_assign(
+        &self,
+        target: &str,
+        value_expr: &str,
+        env: &RewriteEnv,
+    ) -> Result<String, CompileError> {
+        let trimmed = target.trim();
+        if let Some(name) = self.direct_field_name(trimmed) {
+            if self.script.states.iter().any(|s| s.name == name)
+                || self.script.bindables.iter().any(|b| b.name == name)
+            {
+                return Ok(format!("this.{name}.set({value_expr})"));
+            }
+            let lhs = if trimmed.starts_with("this.") {
+                format!("this.{name}")
+            } else {
+                name.to_string()
+            };
+            return Ok(format!("{lhs} = {value_expr}"));
+        }
+        let placeholder = "__jui_bind_value_placeholder__";
+        let rewritten =
+            rewrite_expression(&format!("{} = {placeholder}", trimmed), env)?;
+        Ok(rewritten.replace(placeholder, value_expr))
     }
 
     fn emit_runnable_handler(
@@ -1087,6 +1529,32 @@ impl<'a> CodeGenerator<'a> {
 
         for attr in &el.attributes {
             let name = &attr.name;
+            if let Some(prop_name) = name.strip_prefix("bind:") {
+                if prop_name.is_empty() {
+                    return Err(CompileError::at(
+                        attr.line,
+                        1,
+                        "Bind directive missing a prop name",
+                    ));
+                }
+                let target = match &attr.value {
+                    AttrValue::BoolTrue => prop_name.to_string(),
+                    AttrValue::Expr(expr) => expr.trim().to_string(),
+                    AttrValue::Static(val) => {
+                        return Err(CompileError::at(
+                            attr.line,
+                            1,
+                            format!(
+                                "`bind:{prop_name}` expects an expression `{{...}}` or shorthand identifier, not `\"{val}\"`"
+                            ),
+                        ));
+                    }
+                };
+                self.validate_bind_target(&target, &format!("bind:{prop_name}"), attr.line)?;
+                let binding_expr = self.component_binding_expr(&target, env)?;
+                self.line(&format!(".{prop_name}({binding_expr})"));
+                continue;
+            }
             match &attr.value {
                 AttrValue::BoolTrue => {
                     self.line(&format!(".{name}(true)"));
@@ -1209,6 +1677,28 @@ impl<'a> CodeGenerator<'a> {
         self.indent -= 1;
         self.line("})");
         Ok(())
+    }
+
+    fn component_binding_expr(
+        &mut self,
+        target: &str,
+        env: &RewriteEnv,
+    ) -> Result<String, CompileError> {
+        let trimmed = target.trim();
+        if let Some(name) = self.direct_field_name(trimmed) {
+            if self.script.states.iter().any(|s| s.name == name) {
+                return Ok(format!("Binding.ofState(this.{name})"));
+            }
+            if self.script.bindables.iter().any(|b| b.name == name) {
+                return Ok(format!("this.{name}"));
+            }
+        }
+        let getter = rewrite_expression(trimmed, env)?;
+        let param = self.fresh_param("v", env);
+        let setter = self.target_assign(trimmed, &param, env)?;
+        Ok(format!(
+            "Binding.of(() -> ({getter}), {param} -> {setter})"
+        ))
     }
 
     fn emit_if_block(
@@ -1470,6 +1960,43 @@ fn is_supplier_type(ty: &str) -> bool {
         || t.starts_with("Supplier<")
         || t == "java.util.function.Supplier"
         || t.starts_with("java.util.function.Supplier<")
+}
+
+fn is_lvalue_expression(target: &str) -> bool {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.ends_with('.') {
+        return false;
+    }
+    let Some(first) = trimmed.chars().next() else {
+        return false;
+    };
+    if !(first.is_alphabetic() || first == '_' || first == '$') {
+        return false;
+    }
+    let mut bracket_depth: i32 = 0;
+    for ch in trimmed.chars() {
+        match ch {
+            '.' | '_' | '$' => {}
+            '[' => bracket_depth += 1,
+            ']' => {
+                bracket_depth -= 1;
+                if bracket_depth < 0 {
+                    return false;
+                }
+            }
+            c if c.is_alphanumeric() || c.is_whitespace() => {}
+            _ => return false,
+        }
+    }
+    bracket_depth == 0
+}
+
+fn is_binding_type(ty: &str) -> bool {
+    let t = ty.trim();
+    t == "Binding"
+        || t.starts_with("Binding<")
+        || t == "dev.jui.signal.Binding"
+        || t.starts_with("dev.jui.signal.Binding<")
 }
 
 pub fn escape_java_string(s: &str) -> String {
