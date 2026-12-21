@@ -615,3 +615,200 @@ fn scopes_focus_pseudo_class_selectors() {
         "input.jui-abcdef:focus"
     );
 }
+
+#[test]
+fn compiles_bindable_rune_fields_props_overloads_and_rewrites() {
+    let src = r#"
+<script>
+    package demo;
+    String value = $bindable("hello");
+    int qty = $bindable(0);
+    String plainBindable = $bindable();
+
+    void updateAll() {
+        value = "next";
+        value += "-";
+        qty++;
+        String copy = value;
+    }
+</script>
+
+<div>{value}:{qty}:{copy}</div>
+"#;
+
+    let out = compile_component("BindableProps", src).expect("$bindable should compile");
+    let java = &out.java_source;
+
+    assert!(java.contains("import dev.jui.signal.Binding;"), "missing Binding import:\n{java}");
+    assert!(java.contains("private final Binding<String> value;"), "missing bindable field:\n{java}");
+    assert!(java.contains("private final Binding<Integer> qty;"), "missing bindable primitive field:\n{java}");
+    assert!(java.contains("private Binding<String> value;"), "missing Props binding field:\n{java}");
+
+    // Props builder overloads
+    assert!(java.contains("public Props value(Binding<String> binding)"), "missing Binding overload:\n{java}");
+    assert!(java.contains("public Props value(Supplier<String> supplier)"), "missing Supplier overload:\n{java}");
+    assert!(java.contains("public Props value(String value)"), "missing value overload:\n{java}");
+    assert!(java.contains("this.value = Binding.fromReadOnly(supplier, () -> null);"), "Supplier overload must wrap fromReadOnly:\n{java}");
+    assert!(java.contains("this.value = Binding.fromReadOnly(() -> value, () -> value);"), "value overload must wrap fromReadOnly:\n{java}");
+    assert!(java.contains("public Props qty(Integer value)"), "missing boxed primitive value overload:\n{java}");
+
+    // Constructor initializes omitted bindable from default (or null when no default)
+    assert!(java.contains("this.value = Binding.<String>local(\"hello\");"), "missing default local binding:\n{java}");
+    assert!(java.contains("this.qty = Binding.<Integer>local(0);"), "missing primitive default local binding:\n{java}");
+    assert!(java.contains("this.plainBindable = Binding.<String>local(null);"), "missing null local binding:\n{java}");
+    assert!(java.contains("if (__props.value != null)"), "missing bindable prop branch:\n{java}");
+
+    // $bindable fields are readable and writable like $state.
+    assert!(java.contains("this.value.set(\"next\");"), "missing bindable write:\n{java}");
+    assert!(java.contains("this.value.update(__v -> __v + (\"-\"));"), "missing bindable compound update:\n{java}");
+    assert!(java.contains("this.qty.update(__v -> __v + 1)"), "missing bindable ++ update:\n{java}");
+    assert!(java.contains("String copy = this.value.get();"), "missing bindable read:\n{java}");
+    assert!(java.contains("String.valueOf(this.value.get())"), "missing bindable interpolation read:\n{java}");
+}
+
+#[test]
+fn compiles_bind_value_checked_this_and_component_bind_directives() {
+    let src = r#"
+<script>
+    package demo;
+    String draft = $state("");
+    String value = $state("short");
+    int qty = $state(1);
+    long total = $state(2L);
+    double ratio = $state(1.5);
+    boolean done = $state(false);
+    boolean checked = $state(true);
+    Element el = $state(null);
+    Element plain;
+    String own = $bindable("own");
+    String plainTarget = "";
+
+    void onDraft(InputEvent e) {
+        draft = e.value();
+    }
+</script>
+
+<div>
+    <input bind:value={draft} oninput={onDraft} />
+    <input bind:value />
+    <textarea bind:value={qty}></textarea>
+    <select bind:value={total}></select>
+    <input bind:value={ratio} />
+    <input type="checkbox" bind:checked={done} />
+    <input type="checkbox" bind:checked />
+    <div class="bound-el" bind:this={el}></div>
+    <span class="plain-el" bind:this={plain}></span>
+    <MyInput bind:value={draft} />
+    <MyInput bind:value={own} />
+    <MyInput bind:value={plainTarget} />
+    <MyInput bind:value />
+</div>
+"#;
+
+    let out = compile_component("BindCodegen", src).expect("bind directives should compile");
+    let java = &out.java_source;
+
+    // bind:value syncs "value" via renderEffect and format null as ""
+    assert!(java.contains("Signal.renderEffect(() -> {"), "missing value sync effect:\n{java}");
+    assert!(java.contains("setAttr(\"value\","), "missing value setAttr:\n{java}");
+    assert!(java.contains("== null ? \"\" : String.valueOf("), "null should format as empty string:\n{java}");
+
+    // Primitive conversions from declared java_type
+    assert!(java.contains("Dom.parseIntOrKeep("), "missing int safe parse:\n{java}");
+    assert!(java.contains("Dom.parseLongOrKeep("), "missing long safe parse:\n{java}");
+    assert!(java.contains("Dom.parseDoubleOrKeep("), "missing double safe parse:\n{java}");
+    assert!(java.contains("this.qty.get()"), "int parse should keep current value:\n{java}");
+    assert!(java.contains("this.draft.set("), "missing String binding setter:\n{java}");
+    assert!(java.contains(".value()"), "missing event value read:\n{java}");
+
+    // Explicit oninput is composed after updating the binding
+    assert!(java.contains("java.util.function.Consumer<InputEvent> __user = (this::onDraft);"), "missing composed user handler:\n{java}");
+    assert!(java.contains("__user.accept("), "composed handler must be invoked:\n{java}");
+
+    // Shorthand `bind:value` targets field `value`
+    assert!(java.contains("this.value.set(__jui_ev.value())"), "missing shorthand bind:value setter:\n{java}");
+
+    // bind:checked syncs checked attr and parses boolean on CHANGE
+    assert!(java.contains("setAttr(\"checked\", Boolean.TRUE.equals(this.done.get()) ? \"true\" : \"false\")"), "missing checked sync:\n{java}");
+    assert!(java.contains("this.done.set(Boolean.parseBoolean(__jui_ev.value()))"), "missing checked boolean setter:\n{java}");
+    assert!(java.contains("this.checked.set(Boolean.parseBoolean(__jui_ev.value()))"), "missing shorthand bind:checked:\n{java}");
+
+    // input/textarea use onInput; select uses onChange
+    assert!(java.matches(".onInput(").count() >= 3, "expected onInput handlers:\n{java}");
+    assert!(java.matches(".onChange(").count() >= 3, "expected onChange handlers for select/checkbox:\n{java}");
+
+    // bind:this assigns created element and resets to null in onCleanup
+    assert!(java.contains("this.el.set(__el_"), "missing bind:this state assignment:\n{java}");
+    assert!(java.contains("Signal.onCleanup(() -> { this.el.set(null); });"), "missing bind:this state cleanup:\n{java}");
+    assert!(java.contains("plain = __el_"), "missing bind:this plain field assignment:\n{java}");
+    assert!(java.contains("Signal.onCleanup(() -> { plain = null; });"), "missing bind:this plain cleanup:\n{java}");
+
+    // Component bind: state -> Binding.ofState, bindable -> field, assignable -> Binding.of
+    assert!(java.contains(".value(Binding.ofState(this.draft))"), "missing state component binding:\n{java}");
+    assert!(java.contains(".value(this.own)"), "missing bindable component binding:\n{java}");
+    assert!(java.contains(".value(Binding.of(() -> (plainTarget), __v -> plainTarget = __v))"), "missing generic component binding:\n{java}");
+    assert!(java.contains(".value(Binding.ofState(this.value))"), "missing shorthand component binding:\n{java}");
+}
+
+#[test]
+fn rejects_non_writable_bind_targets_at_compile_time() {
+    let bad_expr = compile_component(
+        "BadBindExpr",
+        "<script>\nint count = $state(0);\n</script>\n<input bind:value={count + 1} />",
+    )
+    .expect_err("bind to non-lvalue expression must fail");
+    assert!(
+        bad_expr.message.contains("not a writable"),
+        "unexpected error: {bad_expr}"
+    );
+
+    let bad_derived = compile_component(
+        "BadBindDerived",
+        "<script>\nint count = $state(0);\nint doubled = $derived(count * 2);\n</script>\n<input bind:value={doubled} />",
+    )
+    .expect_err("bind to $derived must fail");
+    assert!(
+        bad_derived.message.contains("read-only") && bad_derived.message.contains("$derived"),
+        "unexpected error: {bad_derived}"
+    );
+
+    let bad_prop = compile_component(
+        "BadBindProp",
+        "<script>\nint count = $prop();\n</script>\n<input bind:value={count} />",
+    )
+    .expect_err("bind to $prop must fail");
+    assert!(
+        bad_prop.message.contains("read-only") && bad_prop.message.contains("$prop"),
+        "unexpected error: {bad_prop}"
+    );
+
+    let bad_tag = compile_component(
+        "BadBindTag",
+        "<script>\nString draft = $state(\"\");\n</script>\n<div bind:value={draft}></div>",
+    )
+    .expect_err("bind:value on div must fail");
+    assert!(
+        bad_tag.message.contains("only supported on <input>"),
+        "unexpected error: {bad_tag}"
+    );
+
+    let bad_checked = compile_component(
+        "BadBindChecked",
+        "<script>\nboolean done = $state(false);\n</script>\n<div bind:checked={done}></div>",
+    )
+    .expect_err("bind:checked on div must fail");
+    assert!(
+        bad_checked.message.contains("only supported on <input type=\\\"checkbox\\\">") || bad_checked.message.contains("bind:checked"),
+        "unexpected error: {bad_checked}"
+    );
+
+    let bad_this = compile_component(
+        "BadBindThis",
+        "<script>\nElement el = $state(null);\n</script>\n<div bind:this={el + 1}></div>",
+    )
+    .expect_err("bind:this to expression must fail");
+    assert!(
+        bad_this.message.contains("not a writable"),
+        "unexpected error: {bad_this}"
+    );
+}

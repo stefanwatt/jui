@@ -73,8 +73,12 @@ fn validate_component_props(
                         let mut passed: HashSet<&str> = HashSet::new();
 
                         for attr in attributes {
-                            passed.insert(attr.name.as_str());
-                            if !declared.contains(attr.name.as_str()) {
+                            let prop_name = attr
+                                .name
+                                .strip_prefix("bind:")
+                                .unwrap_or(attr.name.as_str());
+                            passed.insert(prop_name);
+                            if !declared.contains(prop_name) {
                                 let l0 = attr.line.saturating_sub(1) as u32;
                                 out.push(make_diagnostic(
                                     l0,
@@ -85,14 +89,17 @@ fn validate_component_props(
                                     "jui-lsp",
                                     &format!(
                                         "Unknown prop `{}` on component `<{}>`",
-                                        attr.name, tag_name
+                                        prop_name, tag_name
                                     ),
                                 ));
                             }
                         }
 
                         for prop in &sib.props {
-                            if prop.default_expr.is_none() && !passed.contains(prop.name.as_str()) {
+                            if prop.default_expr.is_none()
+                                && !prop.bindable
+                                && !passed.contains(prop.name.as_str())
+                            {
                                 let l0 = line.saturating_sub(1) as u32;
                                 out.push(make_diagnostic(
                                     l0,
@@ -746,4 +753,84 @@ onDestroy(() -> System.out.println("bye " + count));
 
         let _ = fs::remove_dir_all(&proj);
     }
+
+    #[test]
+    fn fast_and_javac_diagnostics_are_clean_for_bindable_and_bind_directives() {
+        let proj = env::temp_dir().join(format!("jui-lsp-bind-diag-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&proj);
+        fs::create_dir_all(proj.join(".git")).unwrap();
+
+        let child_path = proj.join("CounterInput.jui");
+        let child_src = r#"<script>
+package demo;
+int value = $bindable(0);
+</script>
+<p>{value}</p>
+"#;
+        fs::write(&child_path, child_src).unwrap();
+
+        let app_path = proj.join("App.jui");
+        let app_src = r#"<script>
+package demo;
+int count = $state(0);
+String draft = $state("");
+boolean checked = $state(false);
+Element el = $state(null);
+</script>
+<CounterInput bind:value={count} />
+<CounterInput />
+<input bind:value={draft} />
+<input type="checkbox" bind:checked={checked} />
+<div bind:this={el}></div>
+"#;
+        fs::write(&app_path, app_src).unwrap();
+
+        let doc = DocumentState::new(
+            path_to_uri(&app_path),
+            Some(app_path.clone()),
+            app_src.to_string(),
+            1,
+        );
+        let open_docs = HashMap::new();
+        let siblings = crate::analysis::load_sibling_components(&doc, &open_docs);
+        let fast = compute_fast_diagnostics(&doc, &siblings);
+        assert!(
+            fast.is_empty(),
+            "expected zero false fast diagnostics for $bindable/bind:*, got: {fast:?}"
+        );
+
+        let runtime_cp = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../java/jui-runtime/build/classes");
+        if runtime_cp.is_dir() {
+            let javac = compute_javac_diagnostics(&doc, &open_docs, 1);
+            assert!(
+                javac.is_empty(),
+                "expected zero javac diagnostics for $bindable/bind:*, got: {javac:?}"
+            );
+        }
+
+        // bind: prefix is stripped for prop validation: unknown bound props still warn
+        // against the underlying prop name.
+        let unknown_src = app_src.replace(
+            "<CounterInput />",
+            "<CounterInput bind:missing={count} />",
+        );
+        let unknown_doc = DocumentState::new(
+            path_to_uri(&app_path),
+            Some(app_path),
+            unknown_src,
+            2,
+        );
+        let unknown = compute_fast_diagnostics(&unknown_doc, &siblings);
+        assert!(
+            unknown.iter().any(|d| d["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Unknown prop `missing`")),
+            "expected unknown prop warning without bind: prefix, got: {unknown:?}"
+        );
+
+        let _ = fs::remove_dir_all(&proj);
+    }
+
 }

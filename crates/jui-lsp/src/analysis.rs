@@ -356,7 +356,7 @@ pub fn load_all_project_components(
         let (package_name, props) = if let Some(open) = open_docs.get(&uri) {
             (
                 open.script_ir.package_name.clone(),
-                open.script_ir.props.clone(),
+                props_with_bindables(&open.script_ir),
             )
         } else if let Ok(src) = fs::read_to_string(&entry_path) {
             parse_package_and_props(&src)
@@ -427,16 +427,31 @@ fn parse_java_import(raw: &str) -> Option<(&str, &str)> {
     Some((pkg, name))
 }
 
+fn props_with_bindables(ir: &ScriptIr) -> Vec<PropField> {
+    let mut props = ir.props.clone();
+    for b in &ir.bindables {
+        props.push(PropField {
+            name: b.name.clone(),
+            java_type: b.java_type.clone(),
+            boxed_type: b.boxed_type.clone(),
+            default_expr: b.default_expr.clone(),
+            line: b.line,
+            bindable: true,
+        });
+    }
+    props
+}
+
 fn parse_package_and_props(source: &str) -> (Option<String>, Vec<PropField>) {
     if let Ok(doc) = jui_compiler::parser::parse_jui(source) {
         if let Some(raw) = &doc.script {
             if let Ok(ir) = jui_compiler::script::parse_script(&raw.text, raw.start_line) {
-                return (ir.package_name, ir.props);
+                return (ir.package_name.clone(), props_with_bindables(&ir));
             }
         }
     } else if let Some((script_text, start_line)) = extract_tag_body_fallback(source, "script") {
         if let Ok(ir) = jui_compiler::script::parse_script(&script_text, start_line) {
-            return (ir.package_name, ir.props);
+            return (ir.package_name.clone(), props_with_bindables(&ir));
         }
     }
     (None, Vec::new())

@@ -59,3 +59,14 @@ Eliminate boilerplate like `value={draft} oninput={(e) -> draft = e.value()}` an
 ## Notes
 
 - Depends on #2 (effect phases + `onCleanup`) and #5 (native `<input>`, `<textarea>`, `<select>`, checkbox + `EVENT_CHANGE`).
+
+## Implementation Summary
+
+- **Runtime**: added `dev.jui.signal.Binding<T>` (`get`/`set`/`update`, `of`, `ofState`, `local`, `fromReadOnly` with local override reset on parent change) and `Dom.parseIntOrKeep` / `parseLongOrKeep` / `parseDoubleOrKeep` (primitive + boxed overloads).
+- **Compiler**: added `$bindable()` / `$bindable(default)` parsing (`BindableField`), `Binding<T>` fields, `Props` builder overloads (`Binding`, `Supplier` via `Binding.fromReadOnly`, boxed value), and readable/writable rewriter support. Added `bind:value`, `bind:checked`, and `bind:this` HTML directives with primitive conversion, null→`""` formatting, user-handler composition, compile-time writable-target validation, and component `bind:prop={expr}` / shorthand emission (`Binding.ofState`, bindable field, or `Binding.of`).
+- **LSP**: shadow stubs + `Binding` import, `bind:*` targets projected as typed reads/assignments, `bind:` prefix stripped during sibling prop validation, bindable fields exposed as optional sibling props, and `bind:value`/`bind:checked`/`bind:this` + `$bindable` completions/hover/symbols.
+- **Tests**: added runtime, compiler, LSP shadow/diagnostics/feature, and E2E coverage for all acceptance criteria (string/int/double/checkbox/select/textarea bindings, handler composition, bound + unbound `$bindable` component round-trip, `bind:this` mount/unmount reset).
+
+## Verification
+
+- `./scripts/verify.sh` → exit 0: Java runtime 34 passed / 0 failed; Rust workspace incl. E2E and LSP tests all passed with 0 failures (jui-compiler: 8, jui-cli e2e: 11, jui-cli lsp: 1, jui-lsp: 17).
