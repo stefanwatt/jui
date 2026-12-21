@@ -33,3 +33,11 @@ Build a fast, headless E2E test harness that runs as part of normal test executi
 
 - Stage 1 foundation ticket (unblocks confident iteration on #2–#12).
 - Keep the harness headless (no X11/Wayland display required) so it works reliably in CI and agent sandboxes.
+
+### Implementation summary
+
+- Added `java/jui-runtime/src/test/java/dev/jui/HeadlessDriver.java`: headless line-protocol driver (`BATCH <hex>`, `READY`/`OK <registeredCount>`, `CLICK`, `INPUT`, `KEYDOWN`, `DISPOSE`, `COUNT`, `QUIT`); redirects `System.out` to stderr so component prints cannot corrupt protocol; mounts via `Dom.mountTracked` after `Dom.resetForTesting`.
+- Added `crates/jui-cli/tests/support/mod.rs`: `E2eProject` builder with multi-file `.jui` + plain `.java` support, automatic temp-dir build of runtime + driver with `javac --release 25`, driver session, decode all batches through `decode_commands` into `DomArena`, plus DOM/CSS/event assertion helpers.
+- Added `crates/jui-cli/tests/e2e_tests.rs`: full `examples/counter` pipeline test (CSS rules, DOM tree/text/classes/attrs, click/input/toggle/remove/if-empty, zero leaked handlers after branch unmount + dispose) and focused inline fixtures (click/keydown/CSS and `{#if}` branch unmount).
+- Added `scripts/verify.sh` and documented it in `README.md`; missing `javac`/`java` produces explicit errors.
+- Verification: Java `RuntimeTest` 14 passed, 0 failed; full workspace `cargo test` passed including 3 E2E integration tests; `tree-sitter-jui` tests passed.
