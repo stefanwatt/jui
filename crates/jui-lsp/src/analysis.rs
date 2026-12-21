@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use jui_compiler::ast::{EachBlockNode, ElementNode, MarkupNode, ParsedDocument, PropField, ScriptIr};
+use jui_compiler::ast::{EachBlockNode, ElementNode, KeyBlockNode, MarkupNode, ParsedDocument, PropField, ScriptIr};
 use tree_sitter::{Node, Parser};
 
 use crate::protocol::path_to_uri;
@@ -451,6 +451,8 @@ fn classify_from_ts_node(leaf: Node<'_>, text: &str, byte_offset: usize) -> Opti
     let mut tag_name: Option<String> = None;
     let mut in_tag_name = false;
     let mut in_start_or_self_tag = false;
+    let mut shorthand_class_expr = false;
+    let mut in_each_else = false;
     let mut each_vars: Vec<EachVarInfo> = Vec::new();
 
     while let Some(node) = cur {
@@ -474,7 +476,15 @@ fn classify_from_ts_node(leaf: Node<'_>, text: &str, byte_offset: usize) -> Opti
             }
             "attribute" => {
                 if let Some(name_node) = node.child_by_field_name("name") {
-                    attr_name = Some(text[name_node.byte_range()].to_string());
+                    let name = text[name_node.byte_range()].to_string();
+                    if name.starts_with("class:")
+                        && node.child_by_field_name("value").is_none()
+                        && byte_offset >= name_node.start_byte() + "class:".len()
+                        && byte_offset <= name_node.end_byte()
+                    {
+                        shorthand_class_expr = true;
+                    }
+                    attr_name = Some(name);
                 }
             }
             "tag_name" => {
@@ -487,28 +497,39 @@ fn classify_from_ts_node(leaf: Node<'_>, text: &str, byte_offset: usize) -> Opti
                 }
             }
             "each_block" => {
-                if let Some(start) = find_child_of_kind(node, "each_start") {
-                    let iterable = start
-                        .child_by_field_name("iterable")
-                        .map(|n| text[n.byte_range()].trim().to_string())
-                        .unwrap_or_default();
-                    let line = start.start_position().row + 1;
-                    if let Some(binding) = start.child_by_field_name("binding") {
-                        each_vars.push(EachVarInfo {
-                            name: text[binding.byte_range()].to_string(),
-                            kind: "item",
-                            iterable: iterable.clone(),
-                            line,
-                        });
+                if !in_each_else {
+                    if let Some(start) = find_child_of_kind(node, "each_start") {
+                        let iterable = start
+                            .child_by_field_name("iterable")
+                            .map(|n| text[n.byte_range()].trim().to_string())
+                            .unwrap_or_default();
+                        let line = start.start_position().row + 1;
+                        if let Some(binding) = start.child_by_field_name("binding") {
+                            each_vars.push(EachVarInfo {
+                                name: text[binding.byte_range()].to_string(),
+                                kind: "item",
+                                iterable: iterable.clone(),
+                                line,
+                            });
+                        }
+                        if let Some(index) = start.child_by_field_name("index") {
+                            each_vars.push(EachVarInfo {
+                                name: text[index.byte_range()].to_string(),
+                                kind: "index",
+                                iterable,
+                                line,
+                            });
+                        }
                     }
-                    if let Some(index) = start.child_by_field_name("index") {
-                        each_vars.push(EachVarInfo {
-                            name: text[index.byte_range()].to_string(),
-                            kind: "index",
-                            iterable,
-                            line,
-                        });
-                    }
+                }
+            }
+            "else_clause" => {
+                if node
+                    .parent()
+                    .map(|p| p.kind() == "each_block")
+                    .unwrap_or(false)
+                {
+                    in_each_else = true;
                 }
             }
             _ => {}
@@ -527,7 +548,7 @@ fn classify_from_ts_node(leaf: Node<'_>, text: &str, byte_offset: usize) -> Opti
         }
     }
 
-    if in_expression {
+    if in_expression || shorthand_class_expr {
         return Some(CursorContext::InExpression { each_vars });
     }
     if in_tag_name {
@@ -656,12 +677,16 @@ fn collect_each_vars_in_nodes(nodes: &[MarkupNode], line_1based: usize, out: &mu
                     collect_each_vars_in_nodes(else_body, line_1based, out);
                 }
             }
+            MarkupNode::KeyBlock(KeyBlockNode { body, .. }) => {
+                collect_each_vars_in_nodes(body, line_1based, out);
+            }
             MarkupNode::EachBlock(EachBlockNode {
                 iterable,
                 binding,
                 index,
                 line,
                 body,
+                else_body,
                 ..
             }) => {
                 if line_1based >= *line {
@@ -680,6 +705,9 @@ fn collect_each_vars_in_nodes(nodes: &[MarkupNode], line_1based: usize, out: &mu
                         });
                     }
                     collect_each_vars_in_nodes(body, line_1based, out);
+                    if let Some(else_body) = else_body {
+                        collect_each_vars_in_nodes(else_body, line_1based, out);
+                    }
                 }
             }
             _ => {}
@@ -811,6 +839,79 @@ mod tests {
         let (jui_files, java_files) = collect_project_files(&proj);
         assert_eq!(jui_files, vec![app, row]);
         assert_eq!(java_files, vec![task]);
+    }
+
+    #[test]
+    fn cursor_contexts_for_directives_key_and_each_else() {
+        let src = r##"<script>
+    boolean active = $state(false);
+    boolean hovered = $state(false);
+    String color = $state("#fff");
+    java.util.List<String> items = $state(java.util.List.of());
+</script>
+<div class:active={active} class:hovered style:color={color}>
+    {#key active}
+        <span>{active}</span>
+    {/key}
+    {#each items as item, i (item)}
+        <span>{item}</span>
+    {:else}
+        <span>{color}</span>
+    {/each}
+</div>
+"##;
+        let doc = DocumentState::new("file:///tmp/Directives.jui".into(), None, src.into(), 1);
+
+        // `{#` / `{:` trigger block directive completions.
+        let key_idx = src.find("{#key active}").unwrap();
+        match doc.cursor_context(key_idx + 2) {
+            CursorContext::InBlockDirective => {}
+            other => panic!("expected InBlockDirective after `{{#`, got {other:?}"),
+        }
+        let else_idx = src.find("{:else}").unwrap();
+        match doc.cursor_context(else_idx + 2) {
+            CursorContext::InBlockDirective => {}
+            other => panic!("expected InBlockDirective after `{{:`, got {other:?}"),
+        }
+
+        // Explicit class:, shorthand class:, and style: directive expressions classify as expressions.
+        let class_expr_idx = src.find("class:active={active}").unwrap() + "class:active={".len();
+        match doc.cursor_context(class_expr_idx + 1) {
+            CursorContext::InExpression { .. } => {}
+            other => panic!("expected InExpression in class directive, got {other:?}"),
+        }
+        let class_short_idx = src.find("class:hovered").unwrap() + "class:".len();
+        match doc.cursor_context(class_short_idx + 2) {
+            CursorContext::InExpression { .. } => {}
+            other => panic!("expected InExpression in shorthand class directive, got {other:?}"),
+        }
+        let style_expr_idx = src.find("style:color={color}").unwrap() + "style:color={".len();
+        match doc.cursor_context(style_expr_idx + 1) {
+            CursorContext::InExpression { .. } => {}
+            other => panic!("expected InExpression in style directive, got {other:?}"),
+        }
+
+        // Key expression and each body expose expressions; each else body does not leak item scope.
+        let key_expr_idx = src.find("{#key active}").unwrap() + "{#key ".len();
+        match doc.cursor_context(key_expr_idx + 1) {
+            CursorContext::InExpression { each_vars } => assert!(each_vars.is_empty()),
+            other => panic!("expected InExpression in #key, got {other:?}"),
+        }
+        let each_body_idx = src.find("<span>{item}</span>").unwrap() + "<span>{".len();
+        match doc.cursor_context(each_body_idx + 1) {
+            CursorContext::InExpression { each_vars } => {
+                assert!(each_vars.iter().any(|v| v.name == "item" && v.kind == "item"));
+                assert!(each_vars.iter().any(|v| v.name == "i" && v.kind == "index"));
+            }
+            other => panic!("expected InExpression in each body, got {other:?}"),
+        }
+        let else_body_idx = src.find("<span>{color}</span>").unwrap() + "<span>{".len();
+        match doc.cursor_context(else_body_idx + 1) {
+            CursorContext::InExpression { each_vars } => {
+                assert!(each_vars.is_empty(), "else body must not expose item vars: {each_vars:?}");
+            }
+            other => panic!("expected InExpression in each else body, got {other:?}"),
+        }
     }
 
     #[test]

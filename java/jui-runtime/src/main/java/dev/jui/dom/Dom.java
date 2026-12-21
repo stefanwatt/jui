@@ -213,6 +213,64 @@ public final class Dom {
     }
 
     /**
+     * Reactive keyed block ({@code {#key expr} ... {/key}}).
+     * Disposes the previous branch {@link Owner} and DOM nodes and remounts {@code body} whenever the
+     * key changes ({@code !Objects.equals(prevKey, nextKey)}). Always mounts on the initial run.
+     */
+    public static void mountKey(
+            Element parent,
+            Node anchor,
+            Supplier<Object> keySupplier,
+            BiConsumer<Element, Node> body
+    ) {
+        Objects.requireNonNull(parent, "parent");
+        Objects.requireNonNull(keySupplier, "keySupplier");
+
+        Owner enclosingOwner = Signal.currentOwner();
+        Owner hostOwner = enclosingOwner != null ? enclosingOwner.createChild() : Signal.createChildOwner();
+
+        final MountRegion[] activeRegionRef = new MountRegion[1];
+        registerNestedRegionIfSameParent(parent, anchor, () -> {
+            MountRegion r = activeRegionRef[0];
+            return r == null ? Collections.emptyList() : List.of(r);
+        });
+
+        final Owner[] branchOwnerRef = new Owner[1];
+        final Object[] currentKeyRef = new Object[1];
+        final boolean[] initializedRef = new boolean[1];
+
+        hostOwner.runWith(() -> Signal.renderEffect(() -> {
+            Object nextKey = keySupplier.get();
+            if (initializedRef[0] && Objects.equals(currentKeyRef[0], nextKey)) {
+                return;
+            }
+            Signal.untracked(() -> {
+                if (branchOwnerRef[0] != null) {
+                    branchOwnerRef[0].dispose();
+                    branchOwnerRef[0] = null;
+                    activeRegionRef[0] = null;
+                }
+                initializedRef[0] = true;
+                currentKeyRef[0] = nextKey;
+                if (body != null) {
+                    Owner branchOwner = hostOwner.createChild();
+                    MountRegion region = new MountRegion(parent);
+                    branchOwner.onCleanup(region::removeAll);
+                    branchOwnerRef[0] = branchOwner;
+                    activeRegionRef[0] = region;
+                    mountRegionStack.push(region);
+                    try {
+                        branchOwner.runWith(() -> body.accept(parent, anchor));
+                    } finally {
+                        mountRegionStack.pop();
+                    }
+                }
+                return null;
+            });
+        }));
+    }
+
+    /**
      * Reactive keyed list reconciliation ({@code {#each items as item, i (key)} ... {/each}}).
      * Reuses existing keyed item {@link Owner}s and DOM nodes in place, updates their reactive {@code item}
      * and {@code index} suppliers, reorders via {@code INSERT_BEFORE}, mounts new keys, and disposes removed keys.
@@ -224,6 +282,29 @@ public final class Dom {
             Function<T, Object> keyFn,
             EachItemMounter<T> factory
     ) {
+        mountEach(parent, anchor, items, keyFn, factory, null);
+    }
+
+    /**
+     * Reactive keyed list reconciliation with an optional empty-list {@code {:else}} branch.
+     *
+     * <p>When the list is empty, all item entries are disposed and {@code elseBranch} is mounted
+     * inside its own {@link Owner} + {@link MountRegion}. When the list becomes non-empty, the
+     * {@code else} branch is disposed before mounting/reconciling items.
+     *
+     * <p>Duplicate keys returned by an explicit {@code keyFn} are never silently hidden: a clear
+     * warning is logged to {@code System.err} by default. Set the system property
+     * {@code jui.duplicateKeyMode=error} (or {@code -Djui.strictKeys=true}) to fail loudly with an
+     * {@link IllegalStateException} instead, or {@code jui.duplicateKeyMode=off} to silence warnings.
+     */
+    public static <T> void mountEach(
+            Element parent,
+            Node anchor,
+            Supplier<Iterable<T>> items,
+            Function<T, Object> keyFn,
+            EachItemMounter<T> factory,
+            BiConsumer<Element, Node> elseBranch
+    ) {
         Objects.requireNonNull(parent, "parent");
         Objects.requireNonNull(items, "items");
         Objects.requireNonNull(factory, "factory");
@@ -233,11 +314,16 @@ public final class Dom {
 
         final List<EachEntry<T>> currentEntries = new ArrayList<>();
         final Map<Object, EachEntry<T>> entriesByKey = new LinkedHashMap<>();
+        final Owner[] elseOwnerRef = new Owner[1];
+        final MountRegion[] elseRegionRef = new MountRegion[1];
 
         registerNestedRegionIfSameParent(parent, anchor, () -> {
-            List<MountRegion> regions = new ArrayList<>(currentEntries.size());
+            List<MountRegion> regions = new ArrayList<>(currentEntries.size() + (elseRegionRef[0] == null ? 0 : 1));
             for (EachEntry<T> entry : currentEntries) {
                 regions.add(entry.region);
+            }
+            if (elseRegionRef[0] != null) {
+                regions.add(elseRegionRef[0]);
             }
             return regions;
         });
@@ -253,6 +339,38 @@ public final class Dom {
 
             Signal.untracked(() -> {
                 int count = nextItems.size();
+
+                if (count == 0) {
+                    // Empty list: dispose all item entries and show the {:else} branch (if any).
+                    for (EachEntry<T> entry : currentEntries) {
+                        entry.owner.dispose();
+                    }
+                    currentEntries.clear();
+                    entriesByKey.clear();
+
+                    if (elseBranch != null && elseOwnerRef[0] == null) {
+                        Owner elseOwner = hostOwner.createChild();
+                        MountRegion region = new MountRegion(parent);
+                        elseOwner.onCleanup(region::removeAll);
+                        elseOwnerRef[0] = elseOwner;
+                        elseRegionRef[0] = region;
+                        mountRegionStack.push(region);
+                        try {
+                            elseOwner.runWith(() -> elseBranch.accept(parent, anchor));
+                        } finally {
+                            mountRegionStack.pop();
+                        }
+                    }
+                    return null;
+                }
+
+                // Non-empty list: dispose any active {:else} branch first.
+                if (elseOwnerRef[0] != null) {
+                    elseOwnerRef[0].dispose();
+                    elseOwnerRef[0] = null;
+                    elseRegionRef[0] = null;
+                }
+
                 List<Object> nextKeys = new ArrayList<>(count);
                 Map<Object, Integer> keyOccurrences = new HashMap<>();
                 Set<Object> nextKeySet = new HashSet<>(count * 2);
@@ -261,6 +379,9 @@ public final class Dom {
                     T item = nextItems.get(i);
                     Object rawKey = keyFn != null ? keyFn.apply(item) : item;
                     int occurrence = keyOccurrences.merge(rawKey, 1, Integer::sum) - 1;
+                    if (occurrence > 0 && keyFn != null) {
+                        reportDuplicateKey(rawKey, occurrence);
+                    }
                     Object effectiveKey = occurrence == 0 ? rawKey : new DuplicateKey(rawKey, occurrence);
                     nextKeys.add(effectiveKey);
                     nextKeySet.add(effectiveKey);
@@ -328,6 +449,22 @@ public final class Dom {
                 return null;
             });
         }));
+    }
+
+    private static void reportDuplicateKey(Object key, int occurrence) {
+        String mode = System.getProperty("jui.duplicateKeyMode", "").trim().toLowerCase(java.util.Locale.ROOT);
+        boolean strict = mode.equals("error") || mode.equals("strict") || mode.equals("throw") || mode.equals("fail")
+                || (mode.isEmpty() && (Boolean.getBoolean("jui.strictKeys")
+                || Boolean.getBoolean("jui.strictDuplicateKeys")
+                || Boolean.getBoolean("jui.devMode")));
+        String message = "[JUI] Duplicate {#each} key `" + key + "` (occurrence " + (occurrence + 1)
+                + "); keys returned by an explicit key expression must be unique";
+        if (strict) {
+            throw new IllegalStateException(message);
+        }
+        if (!mode.equals("off") && !mode.equals("ignore") && !mode.equals("silent")) {
+            System.err.println(message);
+        }
     }
 
     // ---- Package-private DOM mutation & emission helpers ----

@@ -679,6 +679,10 @@ fn walk_node(
             emit_if_block(builder, node, jui_source, line_index, indent);
         }
 
+        "key_block" => {
+            emit_key_block(builder, node, jui_source, line_index, indent);
+        }
+
         "attribute" => {
             emit_attribute_expr(builder, node, jui_source, line_index, indent);
         }
@@ -806,9 +810,59 @@ fn emit_each_block(
         );
     }
 
+    let mut else_clause: Option<Node<'_>> = None;
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        if matches!(child.kind(), "each_start" | "each_end") {
+        match child.kind() {
+            "each_start" | "each_end" => continue,
+            "else_clause" => {
+                else_clause = Some(child);
+            }
+            _ => walk_node(builder, child, jui_source, line_index, indent + 1),
+        }
+    }
+
+    builder.push_synthetic_line(&format!("{pad}}}"));
+
+    if let Some(else_node) = else_clause {
+        builder.push_synthetic_line(&format!("{pad}if (true) {{"));
+        let mut ec = else_node.walk();
+        for grand in else_node.children(&mut ec) {
+            walk_node(builder, grand, jui_source, line_index, indent + 1);
+        }
+        builder.push_synthetic_line(&format!("{pad}}}"));
+    }
+}
+
+fn emit_key_block(
+    builder: &mut ShadowBuilder,
+    node: Node<'_>,
+    jui_source: &str,
+    line_index: &LineIndex,
+    indent: usize,
+) {
+    let pad = "    ".repeat(indent);
+    let key_start = find_child_by_kind(node, "key_start");
+    let expr_node = key_start.and_then(|s| s.child_by_field_name("expression"));
+    let id = builder.next_id();
+
+    if let Some(expr) = expr_node {
+        let prefix = format!("{pad}{{ Object __k{id} = (");
+        builder.push_mapped_expr(
+            jui_source,
+            line_index,
+            expr.start_byte(),
+            expr.end_byte(),
+            &prefix,
+            ");",
+        );
+    } else {
+        builder.push_synthetic_line(&format!("{pad}{{ Object __k{id} = (null);"));
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if matches!(child.kind(), "key_start" | "key_end") {
             continue;
         }
         walk_node(builder, child, jui_source, line_index, indent + 1);
@@ -896,7 +950,88 @@ fn emit_attribute_expr(
     line_index: &LineIndex,
     indent: usize,
 ) {
-    let Some(val_node) = node.child_by_field_name("value") else {
+    let name_node = node.child_by_field_name("name");
+    let attr_name = name_node
+        .and_then(|n| n.utf8_text(jui_source.as_bytes()).ok())
+        .unwrap_or("");
+    let pad = "    ".repeat(indent);
+    let val_node = node.child_by_field_name("value");
+
+    if let Some(cond_name) = attr_name.strip_prefix("class:") {
+        match val_node {
+            Some(v) if v.kind() == "expression" => {
+                if let Some(raw_expr) = find_child_by_kind(v, "raw_expression") {
+                    let id = builder.next_id();
+                    let prefix = format!("{pad}boolean __c{id} = (");
+                    builder.push_mapped_expr(
+                        jui_source,
+                        line_index,
+                        raw_expr.start_byte(),
+                        raw_expr.end_byte(),
+                        &prefix,
+                        ");",
+                    );
+                }
+            }
+            None if !cond_name.is_empty() => {
+                if let Some(nn) = name_node {
+                    let id = builder.next_id();
+                    let start = nn.start_byte() + "class:".len();
+                    let end = nn.end_byte();
+                    let prefix = format!("{pad}boolean __c{id} = (");
+                    builder.push_mapped_expr(
+                        jui_source,
+                        line_index,
+                        start,
+                        end,
+                        &prefix,
+                        ");",
+                    );
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if let Some(prop_name) = attr_name.strip_prefix("style:") {
+        match val_node {
+            Some(v) if v.kind() == "expression" => {
+                if let Some(raw_expr) = find_child_by_kind(v, "raw_expression") {
+                    let id = builder.next_id();
+                    let prefix = format!("{pad}Object __s{id} = (");
+                    builder.push_mapped_expr(
+                        jui_source,
+                        line_index,
+                        raw_expr.start_byte(),
+                        raw_expr.end_byte(),
+                        &prefix,
+                        ");",
+                    );
+                }
+            }
+            None if !prop_name.is_empty() => {
+                if let Some(nn) = name_node {
+                    let id = builder.next_id();
+                    let start = nn.start_byte() + "style:".len();
+                    let end = nn.end_byte();
+                    let prefix = format!("{pad}Object __s{id} = (");
+                    builder.push_mapped_expr(
+                        jui_source,
+                        line_index,
+                        start,
+                        end,
+                        &prefix,
+                        ");",
+                    );
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    let Some(val_node) = val_node else {
         return;
     };
     if val_node.kind() != "expression" {
@@ -906,14 +1041,9 @@ fn emit_attribute_expr(
         return;
     };
 
-    let attr_name = node
-        .child_by_field_name("name")
-        .and_then(|n| n.utf8_text(jui_source.as_bytes()).ok())
-        .unwrap_or("");
     let expr_text = raw_expr.utf8_text(jui_source.as_bytes()).unwrap_or("");
 
     let id = builder.next_id();
-    let pad = "    ".repeat(indent);
 
     let (prefix, suffix) = match attr_name {
         "oninput" => (
@@ -1190,6 +1320,88 @@ mod tests {
         assert_eq!(slice_at(&doc.java_source, sl_destroy, sc_destroy, 10), "onDestroy(");
         let destroy_line = doc.java_source.lines().nth(sl_destroy as usize).unwrap();
         assert!(destroy_line.starts_with("{ ") && destroy_line.contains("onDestroy("), "destroy line: {destroy_line}");
+    }
+
+    #[test]
+    fn projects_class_style_directives_key_and_each_else() {
+        let src = r##"<script>
+    package demo;
+    boolean active = $state(false);
+    boolean hovered = $state(false);
+    String color = $state("#fff");
+    java.util.List<String> items = $state(java.util.List.of());
+</script>
+<div class:active={active} class:hovered style:color={color} style:opacity>
+    {#key active}
+        <span>{active}</span>
+    {/key}
+    {#each items as item}
+        <span>{item}</span>
+    {:else}
+        <em>{color}</em>
+    {/each}
+</div>
+"##;
+        let doc = build_shadow_java("Directives", src);
+        let java = &doc.java_source;
+
+        assert!(java.contains("boolean __c"), "missing class directive projection:\n{java}");
+        assert!(java.contains("= (active);"), "missing class:active expr:\n{java}");
+        assert!(java.contains("Object __s"), "missing style directive projection:\n{java}");
+        assert!(java.contains("= (color);"), "missing style:color expr:\n{java}");
+        assert!(java.contains("= (opacity);"), "missing style shorthand projection:\n{java}");
+        assert!(java.contains("Object __k"), "missing key block projection:\n{java}");
+        assert!(java.contains("if (true) {"), "missing each else block projection:\n{java}");
+
+        // Shorthand `class:hovered` maps the identifier suffix into the shadow Java expression.
+        let hovered_line = src
+            .lines()
+            .position(|l| l.contains("class:hovered"))
+            .unwrap() as u32;
+        let hovered_col = src
+            .lines()
+            .nth(hovered_line as usize)
+            .unwrap()
+            .find("hovered")
+            .unwrap() as u32;
+        let (sl, sc) = doc
+            .jui_to_shadow(hovered_line, hovered_col)
+            .expect("shorthand class:hovered should map");
+        assert_eq!(slice_at(&doc.java_source, sl, sc, 7), "hovered");
+        assert_eq!(doc.shadow_to_jui(sl, sc), Some((hovered_line, hovered_col)));
+
+        // `{#key active}` expression maps 1:1.
+        let key_line = src
+            .lines()
+            .position(|l| l.contains("{#key active}"))
+            .unwrap() as u32;
+        let key_col = src
+            .lines()
+            .nth(key_line as usize)
+            .unwrap()
+            .find("{#key active}")
+            .unwrap() as u32
+            + "{#key ".len() as u32;
+        let (ksl, ksc) = doc.jui_to_shadow(key_line, key_col).expect("key expr should map");
+        assert_eq!(slice_at(&doc.java_source, ksl, ksc, 6), "active");
+        assert_eq!(doc.shadow_to_jui(ksl, ksc), Some((key_line, key_col)));
+
+        // `{#each} ... {:else}` body interpolation maps 1:1 inside `__jui_template__`.
+        let else_line = src
+            .lines()
+            .position(|l| l.contains("<em>{color}</em>"))
+            .unwrap() as u32;
+        let else_col = src
+            .lines()
+            .nth(else_line as usize)
+            .unwrap()
+            .find("color")
+            .unwrap() as u32;
+        let (esl, esc) = doc
+            .jui_to_shadow(else_line, else_col)
+            .expect("each else expression should map");
+        assert_eq!(slice_at(&doc.java_source, esl, esc, 5), "color");
+        assert_eq!(doc.shadow_to_jui(esl, esc), Some((else_line, else_col)));
     }
 
     #[test]

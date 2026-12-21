@@ -32,6 +32,7 @@ module.exports = grammar({
       $.element,
       $.if_block,
       $.each_block,
+      $.key_block,
       $.interpolation,
       $.comment,
       $.text,
@@ -184,6 +185,7 @@ module.exports = grammar({
     each_block: $ => seq(
       $.each_start,
       repeat($._node),
+      optional($.else_clause),
       $.each_end,
     ),
 
@@ -199,6 +201,23 @@ module.exports = grammar({
 
     each_end: $ => seq(
       '{/each',
+      '}',
+    ),
+
+    key_block: $ => seq(
+      $.key_start,
+      repeat($._node),
+      $.key_end,
+    ),
+
+    key_start: $ => seq(
+      '{#key',
+      field('expression', $.raw_expression),
+      '}',
+    ),
+
+    key_end: $ => seq(
+      '{/key',
       '}',
     ),
 

@@ -18,6 +18,8 @@
   "{:else"
   "if"
   "{/if"
+  "{#key"
+  "{/key"
 ] @keyword.conditional
 
 [
