@@ -1,16 +1,21 @@
 use std::collections::HashSet;
 
 use crate::ast::{
-    AttrValue, CompileError, EachBlockNode, ElementNode, IfBlockNode, KeyBlockNode, MarkupNode,
-    RewriteEnv, ScriptIr, StyleIr,
+    AttrValue, CompileError, ConstTagNode, EachBlockNode, ElementNode, IfBlockNode, KeyBlockNode,
+    MarkupNode, RenderTagNode, RewriteEnv, ScriptIr, SnippetBlockNode, StyleIr,
 };
-use crate::script::{is_lambda_or_method_ref, rewrite_expression, rewrite_method};
+use crate::script::{box_java_type, is_lambda_or_method_ref, rewrite_expression, rewrite_method};
 
 const RUNTIME_IMPORTS: &[&str] = &[
     "import dev.jui.component.Component;",
     "import dev.jui.component.Lifecycle;",
     "import dev.jui.component.MountHandle;",
     "import dev.jui.component.Slot;",
+    "import dev.jui.component.Snippet0;",
+    "import dev.jui.component.Snippet1;",
+    "import dev.jui.component.Snippet2;",
+    "import dev.jui.component.Snippet3;",
+    "import dev.jui.component.Snippet4;",
     "import static dev.jui.component.Lifecycle.onDestroy;",
     "import static dev.jui.component.Lifecycle.onMount;",
     "import dev.jui.context.Context;",
@@ -73,6 +78,17 @@ impl<'a> CodeGenerator<'a> {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    fn alloc_name(&mut self, base: &str) -> String {
+        if self.used_lambda_params.insert(base.to_string()) {
+            base.to_string()
+        } else {
+            let id = self.next_id();
+            let unique = format!("{base}_{id}");
+            self.used_lambda_params.insert(unique.clone());
+            unique
+        }
     }
 
     fn alloc_each_param(&mut self, name: &str) -> String {
@@ -208,7 +224,20 @@ impl<'a> CodeGenerator<'a> {
             self.emit_indented_block(&format!("{rewritten};"));
         }
 
-        self.emit_markup_list(markup, "__parent", Some("__anchor"), &mut env)?;
+        // Hoist top-level snippet declarations so they are visible anywhere in the template
+        // scope (including component props like `<List row={row} />` declared before the snippet).
+        for node in markup {
+            if let MarkupNode::SnippetBlock(snippet) = node {
+                let var = self.emit_snippet_declaration(snippet, "__parent", Some("__anchor"), &env)?;
+                env.snippet_vars.insert(snippet.name.clone(), var);
+            }
+        }
+        for node in markup {
+            if matches!(node, MarkupNode::SnippetBlock(_)) {
+                continue;
+            }
+            self.emit_markup_node(node, "__parent", Some("__anchor"), &mut env)?;
+        }
 
         self.indent -= 1;
         self.line("});");
@@ -472,7 +501,165 @@ impl<'a> CodeGenerator<'a> {
             MarkupNode::KeyBlock(key_node) => {
                 self.emit_key_block(key_node, parent, anchor, env)?;
             }
+            MarkupNode::SnippetBlock(snippet) => {
+                let var = self.emit_snippet_declaration(snippet, parent, anchor, env)?;
+                env.snippet_vars.insert(snippet.name.clone(), var);
+            }
+            MarkupNode::RenderTag(render) => {
+                self.emit_render_tag(render, parent, anchor, env)?;
+            }
+            MarkupNode::ConstTag(const_tag) => {
+                self.emit_const_tag(const_tag, env)?;
+            }
         }
+        Ok(())
+    }
+
+    fn emit_snippet_declaration(
+        &mut self,
+        snippet: &SnippetBlockNode,
+        _parent: &str,
+        _anchor: Option<&str>,
+        env: &RewriteEnv,
+    ) -> Result<String, CompileError> {
+        if snippet.params.len() > 4 {
+            return Err(CompileError::at(
+                snippet.line,
+                1,
+                format!(
+                    "Snippet `{}` has {} parameters; JUI supports up to 4 snippet parameters",
+                    snippet.name,
+                    snippet.params.len()
+                ),
+            ));
+        }
+        self.src_comment(snippet.line);
+        let id = self.next_id();
+        let var = self.alloc_name(&format!("__snippet_{}", snippet.name));
+        let p_var = self.alloc_name(&format!("__sp_{id}"));
+        let a_var = self.alloc_name(&format!("__sa_{id}"));
+        let mut supplier_vars = Vec::with_capacity(snippet.params.len());
+        for param in &snippet.params {
+            supplier_vars.push(self.alloc_name(&format!("__snip_{}", param.name)));
+        }
+
+        let snippet_type = if snippet.params.is_empty() {
+            "Snippet0".to_string()
+        } else {
+            let boxed_args: Vec<String> = snippet
+                .params
+                .iter()
+                .map(|p| box_java_type(&p.type_name))
+                .collect();
+            format!("Snippet{}<{}>", snippet.params.len(), boxed_args.join(", "))
+        };
+
+        let mut lambda_params = format!("{p_var}, {a_var}");
+        for sup in &supplier_vars {
+            lambda_params.push_str(", ");
+            lambda_params.push_str(sup);
+        }
+
+        self.line(&format!(
+            "{snippet_type} {var} = ({lambda_params}) -> {{"
+        ));
+        self.indent += 1;
+        let mut body_env = env.clone();
+        for (param, sup) in snippet.params.iter().zip(supplier_vars.iter()) {
+            body_env.snippet_params.insert(param.name.clone(), sup.clone());
+        }
+        let body_res = self.emit_markup_list(&snippet.body, &p_var, Some(&a_var), &mut body_env);
+        body_res?;
+        self.indent -= 1;
+        self.line("};");
+        Ok(var)
+    }
+
+    fn emit_render_tag(
+        &mut self,
+        render: &RenderTagNode,
+        parent: &str,
+        anchor: Option<&str>,
+        env: &RewriteEnv,
+    ) -> Result<(), CompileError> {
+        if render.args.len() > 4 {
+            return Err(CompileError::at(
+                render.line,
+                1,
+                format!(
+                    "{{@render}} call has {} arguments; JUI supports up to 4 snippet arguments",
+                    render.args.len()
+                ),
+            ));
+        }
+        self.src_comment(render.line);
+        let id = self.next_id();
+        let anchor_var = format!("__anchor_{id}");
+        self.line(&format!("AnchorNode {anchor_var} = Dom.createAnchor();"));
+        self.emit_attach(parent, &anchor_var, anchor);
+
+        let callee_expr = rewrite_expression(&render.callee, env)?;
+        let mut rewritten_args = Vec::with_capacity(render.args.len());
+        for arg in &render.args {
+            rewritten_args.push(rewrite_expression(arg, env)?);
+        }
+
+        let snip_var = format!("__snip_obj_{id}");
+        let p_var = self.alloc_name(&format!("__rp_{id}"));
+        let a_var = self.alloc_name(&format!("__ra_{id}"));
+        let mount_call = if rewritten_args.is_empty() {
+            format!("((Slot) {snip_var}).mount({p_var}, {a_var})")
+        } else {
+            let thunks: Vec<String> = rewritten_args
+                .iter()
+                .map(|arg| format!("() -> ({arg})"))
+                .collect();
+            let type_args = vec!["Object"; rewritten_args.len()].join(", ");
+            let cast = format!("(Snippet{}<{type_args}>)", rewritten_args.len());
+            format!(
+                "({cast} {snip_var}).mount({p_var}, {a_var}, {})",
+                thunks.join(", ")
+            )
+        };
+
+        self.line("Dom.mountRender(");
+        self.indent += 1;
+        self.line(&format!("{parent},"));
+        self.line(&format!("{anchor_var},"));
+        self.line(&format!("() -> ({callee_expr}),"));
+        self.line(&format!("{},", if render.optional { "true" } else { "false" }));
+        self.line(&format!(
+            "({snip_var}, {p_var}, {a_var}) -> {mount_call}"
+        ));
+        self.indent -= 1;
+        self.line(");");
+        Ok(())
+    }
+
+    fn emit_const_tag(
+        &mut self,
+        const_tag: &ConstTagNode,
+        env: &mut RewriteEnv,
+    ) -> Result<(), CompileError> {
+        self.src_comment(const_tag.line);
+        let expr = rewrite_expression(&const_tag.expr, env)?;
+        let var = self.alloc_name(&format!("__const_{}", const_tag.name));
+        let type_name = const_tag.type_name.trim();
+        if type_name == "var" {
+            self.line(&format!("var {var} = Signal.derived(() -> ({expr}));"));
+        } else if type_name.is_empty() {
+            return Err(CompileError::at(
+                const_tag.line,
+                1,
+                "{@const} tag missing type or `var`",
+            ));
+        } else {
+            let boxed = box_java_type(type_name);
+            self.line(&format!(
+                "Derived<{boxed}> {var} = Signal.derived(() -> ({expr}));"
+            ));
+        }
+        env.const_vars.insert(const_tag.name.clone(), var);
         Ok(())
     }
 
@@ -863,19 +1050,82 @@ impl<'a> CodeGenerator<'a> {
             }
         }
 
-        if !el.children.is_empty() {
+        let mut snippet_children = Vec::new();
+        let mut regular_children = Vec::new();
+        for child in &el.children {
+            if let MarkupNode::SnippetBlock(snippet) = child {
+                snippet_children.push(snippet);
+            } else {
+                regular_children.push(child);
+            }
+        }
+
+        for snippet in snippet_children {
+            self.emit_component_snippet_prop(snippet, env)?;
+        }
+
+        if !regular_children.is_empty() {
             let id = self.next_id();
             let sp = format!("__slot_p_{id}");
             let sa = format!("__slot_a_{id}");
             self.line(&format!(".children(({sp}, {sa}) -> {{"));
             self.indent += 1;
-            self.emit_markup_list(&el.children, &sp, Some(&sa), env)?;
+            let mut child_env = env.clone();
+            for child in regular_children {
+                self.emit_markup_node(child, &sp, Some(&sa), &mut child_env)?;
+            }
             self.indent -= 1;
             self.line("})");
         }
 
         self.indent -= 1;
         self.line(&format!(").mount({parent}, {anchor_arg});"));
+        Ok(())
+    }
+
+    fn emit_component_snippet_prop(
+        &mut self,
+        snippet: &SnippetBlockNode,
+        env: &RewriteEnv,
+    ) -> Result<(), CompileError> {
+        if snippet.params.len() > 4 {
+            return Err(CompileError::at(
+                snippet.line,
+                1,
+                format!(
+                    "Snippet `{}` has {} parameters; JUI supports up to 4 snippet parameters",
+                    snippet.name,
+                    snippet.params.len()
+                ),
+            ));
+        }
+        let id = self.next_id();
+        let p_var = self.alloc_name(&format!("__sp_{id}"));
+        let a_var = self.alloc_name(&format!("__sa_{id}"));
+        let mut supplier_vars = Vec::with_capacity(snippet.params.len());
+        for param in &snippet.params {
+            supplier_vars.push(self.alloc_name(&format!("__snip_{}", param.name)));
+        }
+        let mut lambda_params = format!("{p_var}, {a_var}");
+        for sup in &supplier_vars {
+            lambda_params.push_str(", ");
+            lambda_params.push_str(sup);
+        }
+
+        self.src_comment(snippet.line);
+        self.line(&format!(
+            ".{}(({lambda_params}) -> {{",
+            snippet.name
+        ));
+        self.indent += 1;
+        let mut body_env = env.clone();
+        for (param, sup) in snippet.params.iter().zip(supplier_vars.iter()) {
+            body_env.snippet_params.insert(param.name.clone(), sup.clone());
+        }
+        let body_res = self.emit_markup_list(&snippet.body, &p_var, Some(&a_var), &mut body_env);
+        body_res?;
+        self.indent -= 1;
+        self.line("})");
         Ok(())
     }
 
@@ -928,7 +1178,8 @@ impl<'a> CodeGenerator<'a> {
         // then branch
         self.line(&format!("({p_var}, {a_var}) -> {{"));
         self.indent += 1;
-        self.emit_markup_list(then_body, &p_var, Some(&a_var), env)?;
+        let mut then_env = env.clone();
+        self.emit_markup_list(then_body, &p_var, Some(&a_var), &mut then_env)?;
         self.indent -= 1;
 
         if let Some((first_elif, rest_elifs)) = else_ifs.split_first() {
@@ -955,7 +1206,8 @@ impl<'a> CodeGenerator<'a> {
             let ea_var = format!("__ea_{id}");
             self.line(&format!("({ep_var}, {ea_var}) -> {{"));
             self.indent += 1;
-            self.emit_markup_list(eb, &ep_var, Some(&ea_var), env)?;
+            let mut else_env = env.clone();
+            self.emit_markup_list(eb, &ep_var, Some(&ea_var), &mut else_env)?;
             self.indent -= 1;
             self.line("}");
         } else {
@@ -1024,35 +1276,17 @@ impl<'a> CodeGenerator<'a> {
         ));
         self.indent += 1;
 
-        let prev_binding = env
+        let mut body_env = env.clone();
+        body_env
             .each_vars
             .insert(each_node.binding.clone(), item_param.clone());
-        let prev_index = each_node
-            .index
-            .as_ref()
-            .map(|idx_name| (idx_name.clone(), env.each_vars.insert(idx_name.clone(), idx_param.clone())));
-
-        let body_res = self.emit_markup_list(&each_node.body, &p_var, Some(&a_var), env);
-
-        // Restore outer each scope
-        match prev_binding {
-            Some(prev) => {
-                env.each_vars.insert(each_node.binding.clone(), prev);
-            }
-            None => {
-                env.each_vars.remove(&each_node.binding);
-            }
+        if let Some(idx_name) = &each_node.index {
+            body_env
+                .each_vars
+                .insert(idx_name.clone(), idx_param.clone());
         }
-        if let Some((idx_name, prev)) = prev_index {
-            match prev {
-                Some(p) => {
-                    env.each_vars.insert(idx_name, p);
-                }
-                None => {
-                    env.each_vars.remove(&idx_name);
-                }
-            }
-        }
+
+        let body_res = self.emit_markup_list(&each_node.body, &p_var, Some(&a_var), &mut body_env);
         body_res?;
 
         self.indent -= 1;
@@ -1062,7 +1296,8 @@ impl<'a> CodeGenerator<'a> {
             let ea_var = format!("__ea_{id}");
             self.line(&format!("({ep_var}, {ea_var}) -> {{"));
             self.indent += 1;
-            self.emit_markup_list(else_body, &ep_var, Some(&ea_var), env)?;
+            let mut else_env = env.clone();
+            self.emit_markup_list(else_body, &ep_var, Some(&ea_var), &mut else_env)?;
             self.indent -= 1;
             self.line("}");
         } else {
@@ -1097,7 +1332,8 @@ impl<'a> CodeGenerator<'a> {
         self.line(&format!("() -> ({key_expr}),"));
         self.line(&format!("({p_var}, {a_var}) -> {{"));
         self.indent += 1;
-        self.emit_markup_list(&key_node.body, &p_var, Some(&a_var), env)?;
+        let mut body_env = env.clone();
+        self.emit_markup_list(&key_node.body, &p_var, Some(&a_var), &mut body_env)?;
         self.indent -= 1;
         self.line("}");
         self.indent -= 1;

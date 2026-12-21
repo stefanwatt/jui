@@ -1,8 +1,9 @@
 use tree_sitter::{Node, Parser};
 
 use crate::ast::{
-    AttrValue, AttributeNode, CompileError, EachBlockNode, ElementNode, ElseIfBranch, IfBlockNode,
-    KeyBlockNode, MarkupNode, ParsedDocument, RawBlock,
+    AttrValue, AttributeNode, CompileError, ConstTagNode, EachBlockNode, ElementNode,
+    ElseIfBranch, IfBlockNode, KeyBlockNode, MarkupNode, ParsedDocument, RawBlock, RenderTagNode,
+    SnippetBlockNode, SnippetParam,
 };
 
 pub fn parse_jui(source: &str) -> Result<ParsedDocument, CompileError> {
@@ -137,6 +138,9 @@ fn lower_markup_node(node: Node<'_>, source: &str) -> Result<Option<MarkupNode>,
         "if_block" => Ok(Some(MarkupNode::IfBlock(lower_if_block(node, source)?))),
         "each_block" => Ok(Some(MarkupNode::EachBlock(lower_each_block(node, source)?))),
         "key_block" => Ok(Some(MarkupNode::KeyBlock(lower_key_block(node, source)?))),
+        "snippet_block" => Ok(Some(MarkupNode::SnippetBlock(lower_snippet_block(node, source)?))),
+        "render_tag" => Ok(Some(MarkupNode::RenderTag(lower_render_tag(node, source)?))),
+        "const_tag" => Ok(Some(MarkupNode::ConstTag(lower_const_tag(node, source)?))),
         "script_element" | "style_element" => {
             let pos = node.start_position();
             Err(CompileError::at(
@@ -409,6 +413,136 @@ fn lower_key_block(node: Node<'_>, source: &str) -> Result<KeyBlockNode, Compile
         expression,
         line,
         body,
+    })
+}
+
+fn lower_snippet_block(node: Node<'_>, source: &str) -> Result<SnippetBlockNode, CompileError> {
+    let line = node.start_position().row + 1;
+    let mut name = String::new();
+    let mut params = Vec::new();
+    let mut body = Vec::new();
+    let mut saw_start = false;
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "snippet_start" => {
+                saw_start = true;
+                name = child
+                    .child_by_field_name("name")
+                    .map(|n| node_text(n, source).trim().to_string())
+                    .ok_or_else(|| CompileError::at(line, 1, "{#snippet} missing snippet name"))?;
+                let mut pc = child.walk();
+                for part in child.children(&mut pc) {
+                    if part.kind() != "snippet_param" {
+                        continue;
+                    }
+                    let param_line = part.start_position().row + 1;
+                    let type_name = part
+                        .child_by_field_name("type")
+                        .map(|n| node_text(n, source).trim().to_string())
+                        .ok_or_else(|| {
+                            CompileError::at(param_line, 1, "{#snippet} parameter missing type")
+                        })?;
+                    let param_name = part
+                        .child_by_field_name("name")
+                        .map(|n| node_text(n, source).trim().to_string())
+                        .ok_or_else(|| {
+                            CompileError::at(param_line, 1, "{#snippet} parameter missing name")
+                        })?;
+                    params.push(SnippetParam {
+                        type_name,
+                        name: param_name,
+                        line: param_line,
+                    });
+                }
+            }
+            "snippet_end" => {}
+            _ => {
+                if let Some(m) = lower_markup_node(child, source)? {
+                    body.push(m);
+                }
+            }
+        }
+    }
+
+    if !saw_start || name.is_empty() {
+        return Err(CompileError::at(
+            line,
+            1,
+            "{#snippet} block missing snippet name",
+        ));
+    }
+
+    Ok(SnippetBlockNode {
+        name,
+        params,
+        line,
+        body,
+    })
+}
+
+fn lower_render_tag(node: Node<'_>, source: &str) -> Result<RenderTagNode, CompileError> {
+    let line = node.start_position().row + 1;
+    let callee_node = node.child_by_field_name("callee").ok_or_else(|| {
+        CompileError::at(line, 1, "{@render} tag missing snippet expression")
+    })?;
+    let callee = node_text(callee_node, source).trim().to_string();
+    if callee.is_empty() {
+        return Err(CompileError::at(
+            line,
+            1,
+            "{@render} tag missing snippet expression",
+        ));
+    }
+
+    let mut optional = false;
+    let mut args = Vec::new();
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "optional_chain" => optional = true,
+            "raw_expression" if child.id() != callee_node.id() => {
+                args.push(node_text(child, source).trim().to_string());
+            }
+            _ => {}
+        }
+    }
+
+    Ok(RenderTagNode {
+        callee,
+        optional,
+        args,
+        line,
+    })
+}
+
+fn lower_const_tag(node: Node<'_>, source: &str) -> Result<ConstTagNode, CompileError> {
+    let line = node.start_position().row + 1;
+    let type_name = node
+        .child_by_field_name("type")
+        .map(|n| node_text(n, source).trim().to_string())
+        .ok_or_else(|| CompileError::at(line, 1, "{@const} tag missing type or `var`"))?;
+    let name = node
+        .child_by_field_name("name")
+        .map(|n| node_text(n, source).trim().to_string())
+        .ok_or_else(|| CompileError::at(line, 1, "{@const} tag missing variable name"))?;
+    let expr = node
+        .child_by_field_name("expr")
+        .map(|n| node_text(n, source).trim().to_string())
+        .ok_or_else(|| CompileError::at(line, 1, "{@const} tag missing expression"))?;
+    if type_name.is_empty() || name.is_empty() || expr.is_empty() {
+        return Err(CompileError::at(
+            line,
+            1,
+            "{@const} tag requires `<type|var> <name> = <expr>`",
+        ));
+    }
+    Ok(ConstTagNode {
+        type_name,
+        name,
+        expr,
+        line,
     })
 }
 

@@ -72,6 +72,12 @@ fn validate_component_props(
                             sib.props.iter().map(|p| p.name.as_str()).collect();
                         let mut passed: HashSet<&str> = HashSet::new();
 
+                        for child in children {
+                            if let MarkupNode::SnippetBlock(snippet) = child {
+                                passed.insert(snippet.name.as_str());
+                            }
+                        }
+
                         for attr in attributes {
                             passed.insert(attr.name.as_str());
                             if !declared.contains(attr.name.as_str()) {
@@ -129,6 +135,9 @@ fn validate_component_props(
             }
             MarkupNode::KeyBlock(key_block) => {
                 validate_component_props(&key_block.body, siblings, out);
+            }
+            MarkupNode::SnippetBlock(snippet) => {
+                validate_component_props(&snippet.body, siblings, out);
             }
             _ => {}
         }
@@ -585,6 +594,74 @@ String color = $state(null);
                 .unwrap_or("")
                 .contains("Missing required prop `label`")),
             "expected missing prop diagnostic inside each else, got: {bad_diags:?}"
+        );
+
+        let _ = fs::remove_dir_all(&proj);
+    }
+
+    #[test]
+    fn fast_diagnostics_accept_implicit_child_snippet_props() {
+        let proj = env::temp_dir().join(format!("jui-lsp-snippet-diag-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&proj);
+        fs::create_dir_all(proj.join(".git")).unwrap();
+
+        let child_path = proj.join("Card.jui");
+        let child_src = r#"<script>
+package demo;
+Snippet0 header = $prop();
+</script>
+<div>{@render header()}</div>
+"#;
+        fs::write(&child_path, child_src).unwrap();
+
+        let app_path = proj.join("App.jui");
+        let app_ok = r#"<script>
+package demo;
+</script>
+<Card>
+    {#snippet header()}
+        <h2>Header</h2>
+    {/snippet}
+    <p>Body</p>
+</Card>
+"#;
+        fs::write(&app_path, app_ok).unwrap();
+
+        let doc = DocumentState::new(
+            path_to_uri(&app_path),
+            Some(app_path.clone()),
+            app_ok.to_string(),
+            1,
+        );
+        let open_docs = HashMap::new();
+        let siblings = crate::analysis::load_sibling_components(&doc, &open_docs);
+        let diags = compute_fast_diagnostics(&doc, &siblings);
+        assert!(
+            diags.is_empty(),
+            "implicit child snippet should satisfy required prop, got: {diags:?}"
+        );
+
+        // Without the implicit snippet, the required prop is still reported as missing.
+        let app_bad = r#"<script>
+package demo;
+</script>
+<Card>
+    <p>Body only</p>
+</Card>
+"#;
+        fs::write(&app_path, app_bad).unwrap();
+        let bad_doc = DocumentState::new(
+            path_to_uri(&app_path),
+            Some(app_path),
+            app_bad.to_string(),
+            2,
+        );
+        let bad_diags = compute_fast_diagnostics(&bad_doc, &siblings);
+        assert!(
+            bad_diags
+                .iter()
+                .any(|d| d["message"].as_str().unwrap_or("").contains("Missing required prop `header`")),
+            "expected missing header prop diagnostic, got: {bad_diags:?}"
         );
 
         let _ = fs::remove_dir_all(&proj);

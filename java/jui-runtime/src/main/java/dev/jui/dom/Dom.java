@@ -1,5 +1,6 @@
 package dev.jui.dom;
 
+import dev.jui.component.Slot;
 import dev.jui.ffi.CommandBuffer;
 import dev.jui.ffi.CommandSink;
 import dev.jui.ffi.NativeHost;
@@ -31,6 +32,15 @@ public final class Dom {
     @FunctionalInterface
     public interface EachItemMounter<T> {
         void mount(Element parent, Node anchor, Supplier<T> item, Supplier<Integer> index);
+    }
+
+    /**
+     * Mounts a resolved snippet object (e.g. {@code Snippet0}..{@code Snippet4} or {@code Slot})
+     * inside a reactive render region.
+     */
+    @FunctionalInterface
+    public interface SnippetBinder {
+        void mount(Object snippet, Element parent, Node anchor);
     }
 
     private static final CommandBuffer commandBuffer = new CommandBuffer();
@@ -206,6 +216,100 @@ public final class Dom {
                     } finally {
                         mountRegionStack.pop();
                     }
+                }
+                return null;
+            });
+        }));
+    }
+
+    /**
+     * Reactive snippet render tag ({@code {@render snippet(...)}}).
+     *
+     * <p>Tracks the snippet reference reactively and disposes/remounts the snippet's DOM subtree
+     * and {@link Owner} whenever the snippet identity changes or toggles between {@code null} and
+     * non-null. Argument updates are handled by the reactive argument suppliers passed by the
+     * snippet binder, so argument changes update the rendered DOM in place without remounting.
+     * A {@code null} snippet renders nothing (equivalent to {@code ?.(...)}).
+     */
+    public static void mountRender(Element parent, Node anchor, Supplier<Slot> resolved) {
+        mountRender(parent, anchor, resolved, true);
+    }
+
+    /**
+     * Reactive snippet render tag with explicit null handling.
+     * When {@code optional} is {@code false}, a {@code null} snippet throws a clear
+     * {@link NullPointerException}; when {@code true}, it renders nothing.
+     */
+    public static void mountRender(Element parent, Node anchor, Supplier<Slot> resolved, boolean optional) {
+        mountRender(
+                parent,
+                anchor,
+                resolved,
+                optional,
+                (snippet, p, a) -> ((Slot) snippet).mount(p, a));
+    }
+
+    /**
+     * Reactive typed snippet render tag ({@code {@render snippet(args...)}} and
+     * {@code {@render snippet?.(args...)}}).
+     */
+    public static void mountRender(
+            Element parent,
+            Node anchor,
+            Supplier<?> resolved,
+            boolean optional,
+            SnippetBinder binder
+    ) {
+        Objects.requireNonNull(parent, "parent");
+        Objects.requireNonNull(resolved, "resolved");
+        Objects.requireNonNull(binder, "binder");
+
+        Owner enclosingOwner = Signal.currentOwner();
+        Owner hostOwner = enclosingOwner != null ? enclosingOwner.createChild() : Signal.createChildOwner();
+
+        final MountRegion[] activeRegionRef = new MountRegion[1];
+        registerNestedRegionIfSameParent(parent, anchor, () -> {
+            MountRegion r = activeRegionRef[0];
+            return r == null ? Collections.emptyList() : List.of(r);
+        });
+
+        final Owner[] snippetOwnerRef = new Owner[1];
+        final Object[] currentSnippetRef = new Object[1];
+        final boolean[] initializedRef = new boolean[1];
+
+        hostOwner.runWith(() -> Signal.renderEffect(() -> {
+            Object next = resolved.get();
+            if (initializedRef[0] && currentSnippetRef[0] == next) {
+                return;
+            }
+            if (next == null && (initializedRef[0] || !optional)) {
+                if (!optional) {
+                    throw new NullPointerException(
+                            "Cannot render a null snippet (`{@render ...}`); use `?.(...)` for an optional snippet");
+                }
+            }
+            Signal.untracked(() -> {
+                if (snippetOwnerRef[0] != null) {
+                    snippetOwnerRef[0].dispose();
+                    snippetOwnerRef[0] = null;
+                    activeRegionRef[0] = null;
+                }
+                initializedRef[0] = true;
+                currentSnippetRef[0] = next;
+                if (next == null) {
+                    return null;
+                }
+                Owner snippetOwner = hostOwner.createChild();
+                MountRegion region = new MountRegion(parent);
+                snippetOwner.onCleanup(region::removeAll);
+                snippetOwnerRef[0] = snippetOwner;
+                activeRegionRef[0] = region;
+                mountRegionStack.push(region);
+                try {
+                    final Object snippet = next;
+                    snippetOwner.runWith(() -> binder.mount(snippet, parent, anchor));
+                } finally {
+                    mountRegionStack.pop();
                 }
                 return null;
             });

@@ -651,3 +651,220 @@ fn inline_fixture_if_branch_unmount_releases_handlers() {
     assert!(app.arena().root_children().is_empty());
 }
 
+
+const SNIPPET_TASK_JAVA: &str = r#"
+package demo;
+public record Task(int id, String title, boolean done) {}
+"#;
+
+const SNIPPET_LIST_VIEW_JUI: &str = r#"
+<script>
+    package demo;
+    import java.util.List;
+    Snippet2<Task, Integer> row = $prop();
+    Snippet0 header = $prop(null);
+    List<Task> items = $prop();
+</script>
+
+<div class="listview">
+    {@render header?.()}
+    {#each items as item, i (item.id())}
+        {@const var indexText = "row-" + i}
+        {@render row(item, i)}
+    {/each}
+</div>
+"#;
+
+const SNIPPET_CARD_JUI: &str = r#"
+<script>
+    package demo;
+    Snippet0 header = $prop(null);
+</script>
+
+<div class="card">
+    {@render header?.()}
+    <div class="card-content"><slot /></div>
+</div>
+"#;
+
+const SNIPPET_APP_JUI: &str = r#"
+<script>
+    package demo;
+    import java.util.ArrayList;
+    import java.util.List;
+
+    List<Task> tasks = $state(List.of(
+        new Task(1, "alpha", false),
+        new Task(2, "beta", false)
+    ));
+    List<Task> emptyTasks = $state(List.of());
+    int revision = $state(0);
+
+    void renameFirst() {
+        revision++;
+        var next = new ArrayList<>(tasks);
+        next.set(0, new Task(1, "alpha-" + revision, false));
+        tasks = next;
+    }
+
+    void prependTask() {
+        var next = new ArrayList<Task>();
+        next.add(new Task(99, "new", false));
+        next.addAll(tasks);
+        tasks = next;
+    }
+</script>
+
+{#snippet row(Task task, int idx)}
+    {@const var label = task.title().toUpperCase()}
+    <div class="row">
+        <span class="label">{label}</span>
+        <span class="idx">{idx}</span>
+    </div>
+{/snippet}
+
+<div class="controls">
+    <button class="rename" onclick={renameFirst}>Rename first</button>
+    <button class="prepend" onclick={prependTask}>Prepend</button>
+</div>
+
+<ListView items={tasks} row={row}>
+    {#snippet header()}
+        <h2 class="list-header">Tasks</h2>
+    {/snippet}
+</ListView>
+
+<ListView items={emptyTasks} row={row} />
+
+<Card>
+    {#snippet header()}
+        <h3 class="card-header">Card Header</h3>
+    {/snippet}
+    <p class="card-body">Body</p>
+</Card>
+
+<section class="each-labels">
+    {#each tasks as task, i (task.id())}
+        {@const var eachLabel = task.title().toUpperCase()}
+        <span class="each-label">{eachLabel}</span>
+    {/each}
+</section>
+"#;
+
+#[test]
+fn inline_fixture_typed_snippets_render_and_const_blocks() {
+    let mut app = E2eProject::inline("App", SNIPPET_APP_JUI)
+        .with_inline_component("ListView", SNIPPET_LIST_VIEW_JUI)
+        .with_inline_component("Card", SNIPPET_CARD_JUI)
+        .with_java("demo/Task.java", SNIPPET_TASK_JAVA)
+        .entry("App")
+        .mount()
+        .expect("typed snippet/render/const E2E should compile and mount");
+
+    // Optional header via `{@render header?.()}` renders once; second ListView has null header.
+    assert_eq!(app.find_by_class("list-header").len(), 1);
+    assert_eq!(
+        app.text_content(app.one_by_class("list-header")),
+        "Tasks"
+    );
+
+    // Implicit component snippets: Card receives both `.header(...)` and `.children(...)`.
+    assert_eq!(
+        app.text_content(app.one_by_class("card-header")),
+        "Card Header"
+    );
+    assert_eq!(app.text_content(app.one_by_class("card-body")), "Body");
+
+    // Snippet2<Task, Integer> renders both task and index, plus `{@const}` label inside snippet.
+    let rows_initial = app.find_by_class("row");
+    assert_eq!(rows_initial.len(), 2);
+    let texts_initial: Vec<String> = rows_initial
+        .iter()
+        .map(|&id| app.text_content(id))
+        .collect();
+    assert_eq!(texts_initial, vec!["ALPHA0", "BETA1"]);
+
+    let each_labels_initial: Vec<String> = app
+        .find_by_class("each-label")
+        .iter()
+        .map(|&id| app.text_content(id))
+        .collect();
+    assert_eq!(each_labels_initial, vec!["ALPHA", "BETA"]);
+
+    // Reactive update to `item` inside `{#each}` updates snippet DOM in place without remounting.
+    let rename_btn = app.one_by_class("rename");
+    let out_rename = click_node(&mut app, rename_btn);
+    let rows_after_rename = app.find_by_class("row");
+    assert_eq!(
+        rows_after_rename, rows_initial,
+        "same snippet row DOM nodes reused on item update (no remount)"
+    );
+    assert_eq!(app.text_content(rows_after_rename[0]), "ALPHA-10");
+    assert_eq!(app.text_content(rows_after_rename[1]), "BETA1");
+    assert!(
+        !out_rename
+            .commands
+            .iter()
+            .any(|c| matches!(c, DomCommand::RemoveNode { .. } | DomCommand::CreateElement { .. })),
+        "in-place reactive update emits no create/remove DOM commands: {:?}",
+        out_rename.commands
+    );
+
+    let each_labels_after: Vec<String> = app
+        .find_by_class("each-label")
+        .iter()
+        .map(|&id| app.text_content(id))
+        .collect();
+    assert_eq!(each_labels_after, vec!["ALPHA-1", "BETA"]);
+
+    // Reactive update to `i` (index) reuses keyed entries and updates snippet args in place.
+    let old_row_ids = app.find_by_class("row");
+    let prepend_btn = app.one_by_class("prepend");
+    let out_prepend = click_node(&mut app, prepend_btn);
+    let rows_after_prepend = app.find_by_class("row");
+    assert_eq!(rows_after_prepend.len(), 3);
+    assert!(
+        old_row_ids
+            .iter()
+            .all(|id| rows_after_prepend.contains(id)),
+        "existing keyed snippet rows reused on prepend: old={old_row_ids:?} new={rows_after_prepend:?}"
+    );
+    assert_eq!(
+        app.text_content(rows_after_prepend[0]),
+        "NEW0"
+    );
+    // Find old alpha row (key 1) and check its index arg updated 0 -> 1.
+    let alpha_row = rows_after_prepend
+        .iter()
+        .copied()
+        .find(|&id| {
+            app.text_content(app.one_descendant_by_class(id, "label")) == "ALPHA-1"
+        })
+        .expect("alpha row still present");
+    assert_eq!(
+        app.text_content(app.one_descendant_by_class(alpha_row, "idx")),
+        "1",
+        "snippet index argument updated reactively in place"
+    );
+    let beta_row = rows_after_prepend
+        .iter()
+        .copied()
+        .find(|&id| app.text_content(id) == "BETA2")
+        .expect("beta row updated index 1 -> 2 in place");
+    assert!(old_row_ids.contains(&beta_row));
+    assert!(
+        old_row_ids.contains(&alpha_row),
+        "existing snippet row DOM node reused on index update"
+    );
+    assert!(
+        out_prepend
+            .commands
+            .iter()
+            .any(|c| matches!(c, DomCommand::InsertBefore { .. } | DomCommand::CreateElement { .. })),
+        "prepend creates/moves new row"
+    );
+
+    let dispose_out = app.dispose().expect("dispose");
+    assert_eq!(dispose_out.registered_count, 0);
+    assert!(app.arena().root_children().is_empty());
+}

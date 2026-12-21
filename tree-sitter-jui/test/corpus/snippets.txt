@@ -1,0 +1,146 @@
+==================
+Typed snippet blocks
+==================
+
+{#snippet row(Task item, int i)}
+    <p>{i}: {item.title()}</p>
+{/snippet}
+
+{#snippet header()}
+    <h2>List</h2>
+{/snippet}
+
+{#snippet empty(java.util.List<Task> tasks,)}
+{/snippet}
+
+---
+
+(document
+  (snippet_block
+    (snippet_start
+      (identifier)
+      (snippet_param
+        (type
+          (identifier))
+        (identifier))
+      (snippet_param
+        (type
+          (identifier))
+        (identifier)))
+    (element
+      (start_tag
+        (tag_name))
+      (interpolation
+        (raw_expression))
+      (text)
+      (interpolation
+        (raw_expression))
+      (end_tag
+        (tag_name)))
+    (snippet_end))
+  (snippet_block
+    (snippet_start
+      (identifier))
+    (element
+      (start_tag
+        (tag_name))
+      (text)
+      (end_tag
+        (tag_name)))
+    (snippet_end))
+  (snippet_block
+    (snippet_start
+      (identifier)
+      (snippet_param
+        (type
+          (identifier)
+          (identifier)
+          (identifier)
+          (type_arguments
+            (type
+              (identifier))))
+        (identifier)))
+    (snippet_end)))
+
+==================
+Render tags with arguments and optional chain
+==================
+
+<div>
+    {@render header?.()}
+    {@render row(item, i)}
+    {@render nested.child(a, compute(b, c))}
+    {@render zero()}
+</div>
+
+---
+
+(document
+  (element
+    (start_tag
+      (tag_name))
+    (render_tag
+      (raw_expression)
+      (optional_chain))
+    (render_tag
+      (raw_expression)
+      (raw_expression)
+      (raw_expression))
+    (render_tag
+      (raw_expression)
+      (raw_expression)
+      (raw_expression))
+    (render_tag
+      (raw_expression))
+    (end_tag
+      (tag_name))))
+
+==================
+Const tags with var and explicit types
+==================
+
+<div>
+    {@const var total = count * 2}
+    {@const int label = count + 1;}
+    {@const java.util.List<Task> tasks = load();}
+    <span>{total} {label}</span>
+</div>
+
+---
+
+(document
+  (element
+    (start_tag
+      (tag_name))
+    (const_tag
+      (type
+        (identifier))
+      (identifier)
+      (raw_expression))
+    (const_tag
+      (type
+        (identifier))
+      (identifier)
+      (raw_expression))
+    (const_tag
+      (type
+        (identifier)
+        (identifier)
+        (identifier)
+        (type_arguments
+          (type
+            (identifier))))
+      (identifier)
+      (raw_expression))
+    (element
+      (start_tag
+        (tag_name))
+      (interpolation
+        (raw_expression))
+      (text)
+      (interpolation
+        (raw_expression))
+      (end_tag
+        (tag_name)))
+    (end_tag
+      (tag_name))))

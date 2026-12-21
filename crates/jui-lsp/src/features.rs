@@ -205,6 +205,24 @@ pub fn completions(
                 "Else-if branch for {#if}",
                 KIND_KEYWORD,
             ));
+            items.push(snippet_item(
+                "#snippet",
+                "#snippet ${1:name}(${2:Type param})}\n\t$3\n{/snippet}",
+                "Typed reusable template snippet block",
+                KIND_SNIPPET,
+            ));
+            items.push(snippet_item(
+                "@render",
+                "@render ${1:name}(${2:arg})}",
+                "Render a snippet at this position",
+                KIND_SNIPPET,
+            ));
+            items.push(snippet_item(
+                "@const",
+                "@const ${1:var} ${2:name} = ${3:expr}}",
+                "Block-scoped reactive derived value",
+                KIND_SNIPPET,
+            ));
         }
         CursorContext::InExpression { each_vars } => {
             if is_member_dot {
@@ -320,6 +338,24 @@ pub fn completions(
                 "{#key}",
                 "{#key ${1:value}}\n\t$2\n{/key}",
                 "Reactive key block (remounts when key changes)",
+                KIND_SNIPPET,
+            ));
+            items.push(snippet_item(
+                "{#snippet}",
+                "{#snippet ${1:name}(${2:Type param})}\n\t$3\n{/snippet}",
+                "Typed reusable template snippet block",
+                KIND_SNIPPET,
+            ));
+            items.push(snippet_item(
+                "{@render}",
+                "{@render ${1:name}(${2:arg})}",
+                "Render a snippet at this position",
+                KIND_SNIPPET,
+            ));
+            items.push(snippet_item(
+                "{@const}",
+                "{@const ${1:var} ${2:name} = ${3:expr}}",
+                "Block-scoped reactive derived value",
                 KIND_SNIPPET,
             ));
         }
@@ -908,6 +944,29 @@ mod tests {
         let (line, ch) = pos_at(class_src, class_src.find("class:").unwrap() + "class:".len());
         let class_labels = labels(&completions(&class_doc, &[], None, None, line, ch));
         assert!(class_labels.iter().any(|l| l == "active"), "{class_labels:?}");
+    }
+
+    #[test]
+    fn completions_include_snippet_render_and_const_blocks() {
+        let block_src = "<div>\n  {#\n</div>";
+        let block_doc = doc_for("SnippetBlockDirective", block_src);
+        let (line, ch) = pos_at(block_src, block_src.find("{#").unwrap() + 2);
+        let block_labels = labels(&completions(&block_doc, &[], None, None, line, ch));
+        assert!(block_labels.iter().any(|l| l == "#snippet"), "{block_labels:?}");
+        assert!(block_labels.iter().any(|l| l == "@render"), "{block_labels:?}");
+        assert!(block_labels.iter().any(|l| l == "@const"), "{block_labels:?}");
+
+        let at_src = "<div>\n  {@\n</div>";
+        let at_doc = doc_for("AtBlockDirective", at_src);
+        let (line, ch) = pos_at(at_src, at_src.find("{@").unwrap() + 2);
+        let at_labels = labels(&completions(&at_doc, &[], None, None, line, ch));
+        assert!(at_labels.iter().any(|l| l == "@render"), "{at_labels:?}");
+        assert!(at_labels.iter().any(|l| l == "@const"), "{at_labels:?}");
+
+        let markup_items = completions_at("<div></div>", 0, 5);
+        assert!(has_label(&markup_items, "{#snippet}"));
+        assert!(has_label(&markup_items, "{@render}"));
+        assert!(has_label(&markup_items, "{@const}"));
     }
 
     #[test]

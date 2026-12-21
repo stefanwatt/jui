@@ -74,6 +74,9 @@ pub enum MarkupNode {
     IfBlock(IfBlockNode),
     EachBlock(EachBlockNode),
     KeyBlock(KeyBlockNode),
+    SnippetBlock(SnippetBlockNode),
+    RenderTag(RenderTagNode),
+    ConstTag(ConstTagNode),
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +135,38 @@ pub struct KeyBlockNode {
     pub body: Vec<MarkupNode>,
 }
 
+#[derive(Debug, Clone)]
+pub struct SnippetParam {
+    pub type_name: String,
+    pub name: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct SnippetBlockNode {
+    pub name: String,
+    pub params: Vec<SnippetParam>,
+    pub line: usize,
+    pub body: Vec<MarkupNode>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RenderTagNode {
+    pub callee: String,
+    pub optional: bool,
+    pub args: Vec<String>,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConstTagNode {
+    /// `var` or an explicit Java type.
+    pub type_name: String,
+    pub name: String,
+    pub expr: String,
+    pub line: usize,
+}
+
 // ---- Script IR ----
 
 #[derive(Debug, Clone, Default)]
@@ -158,6 +193,9 @@ impl ScriptIr {
             prop_fields: self.props.iter().map(|p| p.name.clone()).collect(),
             each_vars: HashMap::new(),
             plain_renames: HashMap::new(),
+            snippet_params: HashMap::new(),
+            const_vars: HashMap::new(),
+            snippet_vars: HashMap::new(),
         }
     }
 }
@@ -243,6 +281,12 @@ pub struct RewriteEnv {
     pub each_vars: HashMap<String, String>,
     /// Temporary plain-value renames (used for {#each} key lambdas where binding is plain T)
     pub plain_renames: HashMap<String, String>,
+    /// Active snippet parameters: jui_name -> generated Java Supplier variable name (`__snip_x`)
+    pub snippet_params: HashMap<String, String>,
+    /// Active {@const} declarations: jui_name -> generated Java signal variable name (`__const_x`)
+    pub const_vars: HashMap<String, String>,
+    /// Declared snippets in template scope: snippet name -> generated Java snippet variable name
+    pub snippet_vars: HashMap<String, String>,
 }
 
 // ---- Style IR ----

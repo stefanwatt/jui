@@ -133,6 +133,11 @@ pub fn build_shadow_java(component_name: &str, jui_source: &str) -> ShadowDoc {
         ("dev.jui.component.Lifecycle", "dev.jui.component.*"),
         ("dev.jui.component.MountHandle", "dev.jui.component.*"),
         ("dev.jui.component.Slot", "dev.jui.component.*"),
+        ("dev.jui.component.Snippet0", "dev.jui.component.*"),
+        ("dev.jui.component.Snippet1", "dev.jui.component.*"),
+        ("dev.jui.component.Snippet2", "dev.jui.component.*"),
+        ("dev.jui.component.Snippet3", "dev.jui.component.*"),
+        ("dev.jui.component.Snippet4", "dev.jui.component.*"),
         ("dev.jui.context.Context", "dev.jui.context.*"),
         ("dev.jui.context.ContextKey", "dev.jui.context.*"),
         ("dev.jui.signal.ReactiveList", "dev.jui.signal.*"),
@@ -199,6 +204,11 @@ pub fn build_shadow_java(component_name: &str, jui_source: &str) -> ShadowDoc {
         java_source: builder.out,
         spans: builder.spans,
     }
+}
+
+enum ShadowPart {
+    Text(String),
+    Mapped { start: usize, end: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -289,6 +299,41 @@ impl ShadowBuilder {
             shadow_col,
             len,
         });
+        self.current_line += 1;
+    }
+
+    /// Emits a single shadow line composed of synthetic text and 1:1 mapped JUI slices.
+    fn push_piecewise_line(
+        &mut self,
+        jui_source: &str,
+        line_index: &LineIndex,
+        parts: &[ShadowPart],
+    ) {
+        let shadow_line = self.current_line;
+        let mut col: u32 = 0;
+        for part in parts {
+            match part {
+                ShadowPart::Text(text) => {
+                    self.out.push_str(text);
+                    col += utf16_len(text);
+                }
+                ShadowPart::Mapped { start, end } => {
+                    let slice = &jui_source[*start..*end];
+                    let (jui_line, jui_col) = line_index.byte_to_pos(jui_source, *start);
+                    let len = utf16_len(slice);
+                    self.spans.push(SpanMap {
+                        jui_line,
+                        jui_col,
+                        shadow_line,
+                        shadow_col: col,
+                        len,
+                    });
+                    self.out.push_str(slice);
+                    col += len;
+                }
+            }
+        }
+        self.out.push('\n');
         self.current_line += 1;
     }
 
@@ -683,6 +728,18 @@ fn walk_node(
             emit_key_block(builder, node, jui_source, line_index, indent);
         }
 
+        "snippet_block" => {
+            emit_snippet_block(builder, node, jui_source, line_index, indent);
+        }
+
+        "render_tag" => {
+            emit_render_tag(builder, node, jui_source, line_index, indent);
+        }
+
+        "const_tag" => {
+            emit_const_tag(builder, node, jui_source, line_index, indent);
+        }
+
         "attribute" => {
             emit_attribute_expr(builder, node, jui_source, line_index, indent);
         }
@@ -941,6 +998,304 @@ fn emit_if_block(
     }
 
     builder.push_synthetic_line(&format!("{pad}}}"));
+}
+
+fn shadow_box_type(ty: &str) -> String {
+    match ty.trim() {
+        "int" => "Integer".to_string(),
+        "boolean" => "Boolean".to_string(),
+        "double" => "Double".to_string(),
+        "float" => "Float".to_string(),
+        "long" => "Long".to_string(),
+        "char" => "Character".to_string(),
+        "byte" => "Byte".to_string(),
+        "short" => "Short".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn default_value_for_type(ty: &str) -> &'static str {
+    match ty.trim() {
+        "boolean" => "false",
+        "char" => "'a'",
+        "byte" | "short" | "int" | "long" | "float" | "double" => "0",
+        _ => "null",
+    }
+}
+
+fn node_text<'a>(node: Node<'_>, jui_source: &'a str) -> &'a str {
+    &jui_source[node.byte_range()]
+}
+
+fn is_component_element_parent(node: Node<'_>, jui_source: &str) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    if parent.kind() != "element" {
+        return false;
+    }
+    let Some(start_tag) = find_child_by_kind(parent, "start_tag") else {
+        return false;
+    };
+    start_tag
+        .child_by_field_name("name")
+        .map(|n| {
+            node_text(n, jui_source)
+                .trim()
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_uppercase())
+        })
+        .unwrap_or(false)
+}
+
+fn emit_snippet_block(
+    builder: &mut ShadowBuilder,
+    node: Node<'_>,
+    jui_source: &str,
+    line_index: &LineIndex,
+    indent: usize,
+) {
+    let outer_pad = "    ".repeat(indent);
+    let wrap_scope = is_component_element_parent(node, jui_source);
+    let scope_indent = if wrap_scope { indent + 1 } else { indent };
+    if wrap_scope {
+        builder.push_synthetic_line(&format!("{outer_pad}{{"));
+    }
+    let pad = "    ".repeat(scope_indent);
+    let inner_pad = "    ".repeat(scope_indent + 1);
+    let snippet_start = find_child_by_kind(node, "snippet_start");
+    let Some(start_node) = snippet_start else {
+        return;
+    };
+    let name_node = start_node.child_by_field_name("name");
+    let snippet_name = name_node
+        .map(|n| node_text(n, jui_source).trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("__snippet");
+
+    let mut params: Vec<(Node<'_>, Node<'_>, String)> = Vec::new();
+    let mut c = start_node.walk();
+    for child in start_node.children(&mut c) {
+        if child.kind() != "snippet_param" {
+            continue;
+        }
+        let Some(type_node) = child.child_by_field_name("type") else {
+            continue;
+        };
+        let Some(param_name_node) = child.child_by_field_name("name") else {
+            continue;
+        };
+        let type_text = node_text(type_node, jui_source).trim().to_string();
+        params.push((type_node, param_name_node, type_text));
+    }
+
+    let snippet_type = if params.is_empty() {
+        "Snippet0".to_string()
+    } else {
+        let args: Vec<String> = params
+            .iter()
+            .map(|(_, _, ty)| shadow_box_type(ty))
+            .collect();
+        format!("Snippet{}<{}>", params.len(), args.join(", "))
+    };
+
+    let decl_prefix = format!("{pad}{snippet_type} ");
+    let decl_suffix = " = null;".to_string();
+    let mut parts = vec![ShadowPart::Text(decl_prefix)];
+    if let Some(nn) = name_node {
+        parts.push(ShadowPart::Mapped {
+            start: nn.start_byte(),
+            end: nn.end_byte(),
+        });
+    } else {
+        parts.push(ShadowPart::Text(snippet_name.to_string()));
+    }
+    parts.push(ShadowPart::Text(decl_suffix));
+    builder.push_piecewise_line(jui_source, line_index, &parts);
+
+    builder.push_synthetic_line(&format!("{pad}{{"));
+
+    for (type_node, param_name_node, type_text) in &params {
+        let init = default_value_for_type(type_text);
+        let type_slice = node_text(*type_node, jui_source);
+        let name_slice = node_text(*param_name_node, jui_source);
+        if type_slice.contains('\n') || name_slice.contains('\n') {
+            builder.push_synthetic_line(&format!(
+                "{inner_pad}{type_text} {} = {init};",
+                name_slice.trim()
+            ));
+        } else {
+            let parts = vec![
+                ShadowPart::Text(inner_pad.clone()),
+                ShadowPart::Mapped {
+                    start: type_node.start_byte(),
+                    end: type_node.end_byte(),
+                },
+                ShadowPart::Text(" ".to_string()),
+                ShadowPart::Mapped {
+                    start: param_name_node.start_byte(),
+                    end: param_name_node.end_byte(),
+                },
+                ShadowPart::Text(format!(" = {init};")),
+            ];
+            builder.push_piecewise_line(jui_source, line_index, &parts);
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if matches!(child.kind(), "snippet_start" | "snippet_end") {
+            continue;
+        }
+        walk_node(builder, child, jui_source, line_index, scope_indent + 1);
+    }
+
+    builder.push_synthetic_line(&format!("{pad}}}"));
+    if wrap_scope {
+        builder.push_synthetic_line(&format!("{outer_pad}}}"));
+    }
+}
+
+fn emit_render_tag(
+    builder: &mut ShadowBuilder,
+    node: Node<'_>,
+    jui_source: &str,
+    line_index: &LineIndex,
+    indent: usize,
+) {
+    let pad = "    ".repeat(indent);
+    let inner_pad = "    ".repeat(indent + 1);
+    let Some(callee_node) = node.child_by_field_name("callee") else {
+        return;
+    };
+    let callee_text = node_text(callee_node, jui_source).trim();
+    let mut optional = false;
+    let mut arg_nodes: Vec<Node<'_>> = Vec::new();
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "optional_chain" => optional = true,
+            "raw_expression" if child.id() != callee_node.id() => arg_nodes.push(child),
+            _ => {}
+        }
+    }
+
+    if optional {
+        let callee_slice = node_text(callee_node, jui_source);
+        if callee_slice.contains('\n') {
+            builder.push_mapped_expr(
+                jui_source,
+                line_index,
+                callee_node.start_byte(),
+                callee_node.end_byte(),
+                &format!("{pad}if ("),
+                " != null) {",
+            );
+        } else {
+            let parts = vec![
+                ShadowPart::Text(format!("{pad}if (")),
+                ShadowPart::Mapped {
+                    start: callee_node.start_byte(),
+                    end: callee_node.end_byte(),
+                },
+                ShadowPart::Text(" != null) {".to_string()),
+            ];
+            builder.push_piecewise_line(jui_source, line_index, &parts);
+        }
+    }
+
+    let call_pad = if optional { inner_pad } else { pad.clone() };
+    let call_suffix = if arg_nodes.is_empty() {
+        ".mount(null, null);".to_string()
+    } else {
+        ".mount(null, null,".to_string()
+    };
+    if optional {
+        builder.push_synthetic_line(&format!("{call_pad}{callee_text}{call_suffix}"));
+    } else {
+        builder.push_mapped_expr(
+            jui_source,
+            line_index,
+            callee_node.start_byte(),
+            callee_node.end_byte(),
+            &call_pad,
+            &call_suffix,
+        );
+    }
+    if !arg_nodes.is_empty() {
+        let arg_pad = format!("{call_pad}    ");
+        let last_idx = arg_nodes.len() - 1;
+        for (idx, arg) in arg_nodes.iter().enumerate() {
+            let suffix = if idx == last_idx { "));" } else { ")," };
+            builder.push_mapped_expr(
+                jui_source,
+                line_index,
+                arg.start_byte(),
+                arg.end_byte(),
+                &format!("{arg_pad}() -> ("),
+                suffix,
+            );
+        }
+    }
+
+    if optional {
+        builder.push_synthetic_line(&format!("{pad}}}"));
+    }
+}
+
+fn emit_const_tag(
+    builder: &mut ShadowBuilder,
+    node: Node<'_>,
+    jui_source: &str,
+    line_index: &LineIndex,
+    indent: usize,
+) {
+    let pad = "    ".repeat(indent);
+    let type_node = node.child_by_field_name("type");
+    let name_node = node.child_by_field_name("name");
+    let expr_node = node.child_by_field_name("expr");
+    let (Some(type_node), Some(name_node), Some(expr_node)) = (type_node, name_node, expr_node)
+    else {
+        return;
+    };
+    let type_text = node_text(type_node, jui_source).trim();
+    let name_text = node_text(name_node, jui_source).trim();
+    let expr_slice = node_text(expr_node, jui_source);
+    if !expr_slice.contains('\n')
+        && !node_text(type_node, jui_source).contains('\n')
+        && !node_text(name_node, jui_source).contains('\n')
+    {
+        let parts = vec![
+            ShadowPart::Text(format!("{pad}final ")),
+            ShadowPart::Mapped {
+                start: type_node.start_byte(),
+                end: type_node.end_byte(),
+            },
+            ShadowPart::Text(" ".to_string()),
+            ShadowPart::Mapped {
+                start: name_node.start_byte(),
+                end: name_node.end_byte(),
+            },
+            ShadowPart::Text(" = (".to_string()),
+            ShadowPart::Mapped {
+                start: expr_node.start_byte(),
+                end: expr_node.end_byte(),
+            },
+            ShadowPart::Text(");".to_string()),
+        ];
+        builder.push_piecewise_line(jui_source, line_index, &parts);
+    } else {
+        let prefix = format!("{pad}final {type_text} {name_text} = (");
+        builder.push_mapped_expr(
+            jui_source,
+            line_index,
+            expr_node.start_byte(),
+            expr_node.end_byte(),
+            &prefix,
+            ");",
+        );
+    }
 }
 
 fn emit_attribute_expr(
@@ -1424,6 +1779,74 @@ mod tests {
         assert_eq!(shadow_line, "        draft.");
     }
     #[test]
+    fn projects_snippets_render_tags_and_const_with_spans() {
+        let src = r#"<script>
+    package demo;
+    import java.util.List;
+    List<Task> items = $state(List.of());
+    Snippet2<Task, Integer> row = $prop();
+    Snippet0 header = $prop(null);
+</script>
+{#snippet row(Task item, int i)}
+    {@const var label = item.title().toUpperCase()}
+    <span class="label">{label}</span>
+    <span class="idx">{i}</span>
+{/snippet}
+<div>
+    {@render header?.()}
+    {#each items as item, i (item.id())}
+        {@render row(item, i)}
+    {/each}
+</div>
+<Card>
+    {#snippet header()}
+        <h2>Header</h2>
+    {/snippet}
+    <p>Body</p>
+</Card>
+"#;
+        let doc = build_shadow_java("SnippetShadow", src);
+        let java = &doc.java_source;
+
+        assert!(java.contains("import dev.jui.component.Snippet0;"), "{java}");
+        assert!(java.contains("import dev.jui.component.Snippet2;"), "{java}");
+        assert!(java.contains("Snippet2<Task, Integer> row = null;"), "{java}");
+        assert!(java.contains("Task item = null;"), "{java}");
+        assert!(java.contains("int i = 0;"), "{java}");
+        assert!(java.contains("final var label = (item.title().toUpperCase());"), "{java}");
+        assert!(java.contains("if (header != null) {"), "{java}");
+        assert!(java.contains("header.mount(null, null);"), "{java}");
+        assert!(java.contains("row.mount(null, null,"), "{java}");
+        assert!(java.contains("() -> (item)"), "{java}");
+        assert!(java.contains("() -> (i));"), "{java}");
+
+        // Parameter type and name spans map 1:1 into shadow param declarations.
+        let param_line = src.lines().position(|l| l.contains("{#snippet row(Task item, int i)}")).unwrap() as u32;
+        let type_col = src.lines().nth(param_line as usize).unwrap().find("Task").unwrap() as u32;
+        let (sl, sc) = doc.jui_to_shadow(param_line, type_col).expect("param type maps");
+        assert_eq!(slice_at(&doc.java_source, sl, sc, 4), "Task");
+        let name_col = src.lines().nth(param_line as usize).unwrap().find("item").unwrap() as u32;
+        let (sl2, sc2) = doc.jui_to_shadow(param_line, name_col).expect("param name maps");
+        assert_eq!(slice_at(&doc.java_source, sl2, sc2, 4), "item");
+
+        // Body and const expression mapping (`item.title()` inside snippet body).
+        let body_line = src.lines().position(|l| l.contains("item.title().toUpperCase()")).unwrap() as u32;
+        let body_col = src.lines().nth(body_line as usize).unwrap().find("item.title()").unwrap() as u32;
+        let (bsl, bsc) = doc.jui_to_shadow(body_line, body_col).expect("snippet body expr maps");
+        assert_eq!(slice_at(&doc.java_source, bsl, bsc, "item.title()".len()), "item.title()");
+
+        // Render tag callee & args map into valid Java call.
+        let render_line = src.lines().position(|l| l.contains("{@render row(item, i)}")).unwrap() as u32;
+        let line_text = src.lines().nth(render_line as usize).unwrap();
+        let callee_col = line_text.find("row(").unwrap() as u32;
+        let (rsl, rsc) = doc.jui_to_shadow(render_line, callee_col).expect("render callee maps");
+        assert_eq!(slice_at(&doc.java_source, rsl, rsc, 3), "row");
+        let arg_col = line_text.find("item,").unwrap() as u32;
+        let (asl, asc) = doc.jui_to_shadow(render_line, arg_col).expect("render arg maps");
+        assert_eq!(slice_at(&doc.java_source, asl, asc, 4), "item");
+    }
+
+    #[test]
     fn maps_focus_blur_and_keyup_event_handler_attrs() {
         let src = r#"<script>
     int x = 0;
@@ -1437,5 +1860,6 @@ mod tests {
         assert!(doc.java_source.contains("Runnable __h"));
         assert!(doc.java_source.contains("java.util.function.Consumer<KeyEvent> __h"));
     }
+
 
 }

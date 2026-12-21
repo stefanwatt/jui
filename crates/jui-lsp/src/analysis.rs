@@ -172,7 +172,10 @@ impl DocumentState {
         if let Some(last_open_brace) = before.rfind('{') {
             let after_brace = &before[last_open_brace..];
             if !after_brace.contains('}') {
-                if after_brace.starts_with("{#") || after_brace.starts_with("{:") {
+                if after_brace.starts_with("{#")
+                    || after_brace.starts_with("{:")
+                    || after_brace.starts_with("{@")
+                {
                     // Only directive completion right after `{#` / `{:` before first space
                     if !after_brace.contains(char::is_whitespace) {
                         return CursorContext::InBlockDirective;
@@ -541,7 +544,9 @@ fn classify_from_ts_node(leaf: Node<'_>, text: &str, byte_offset: usize) -> Opti
     if let Some(last_brace) = before.rfind('{') {
         let after = &before[last_brace..];
         if !after.contains('}')
-            && (after.starts_with("{#") || after.starts_with("{:"))
+            && (after.starts_with("{#")
+                || after.starts_with("{:")
+                || after.starts_with("{@"))
             && !after.contains(char::is_whitespace)
         {
             return Some(CursorContext::InBlockDirective);

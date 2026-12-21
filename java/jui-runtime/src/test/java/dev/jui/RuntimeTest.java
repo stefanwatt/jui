@@ -4,6 +4,11 @@ import dev.jui.component.Component;
 import dev.jui.component.Lifecycle;
 import dev.jui.component.MountHandle;
 import dev.jui.component.Slot;
+import dev.jui.component.Snippet0;
+import dev.jui.component.Snippet1;
+import dev.jui.component.Snippet2;
+import dev.jui.component.Snippet3;
+import dev.jui.component.Snippet4;
 import dev.jui.context.Context;
 import dev.jui.context.ContextKey;
 import dev.jui.dom.Dom;
@@ -72,6 +77,7 @@ public final class RuntimeTest {
         run("testMountEachElseBranchToggling", RuntimeTest::testMountEachElseBranchToggling);
         run("testMountEachDuplicateExplicitKeysStrictMode", RuntimeTest::testMountEachDuplicateExplicitKeysStrictMode);
         run("testMountKeyRemountsAndDisposesBranch", RuntimeTest::testMountKeyRemountsAndDisposesBranch);
+        run("testSnippetInterfacesAndMountRenderReactivity", RuntimeTest::testSnippetInterfacesAndMountRenderReactivity);
         run("testSlice1CounterAndTodoRowEndToEnd", RuntimeTest::testSlice1CounterAndTodoRowEndToEnd);
         run("testDevSessionHotReloadAndErrorOverlay", RuntimeTest::testDevSessionHotReloadAndErrorOverlay);
         run("testDevSessionReloadClearsCssRulesAcross20Generations", RuntimeTest::testDevSessionReloadClearsCssRulesAcross20Generations);
@@ -2214,6 +2220,119 @@ public final class RuntimeTest {
         assertEquals(3, EventRegistry.registeredCount(), "only persistent app handlers remain");
 
         root.dispose();
+    }
+
+    private static void testSnippetInterfacesAndMountRenderReactivity() {
+        RecordingSink sink = resetRuntime();
+
+        // Snippet0 extends Slot (children(Slot) compatible).
+        Slot asSlot = (Slot) (Snippet0) (parent, anchor) -> {};
+        assertTrue(asSlot != null, "Snippet0 is assignable to Slot");
+        Supplier<String> s1 = () -> "x";
+        Snippet1<String> snippet1 = (p, a, x) -> {};
+        Snippet2<String, Integer> snippet2 = (p, a, x, y) -> {};
+        Snippet3<String, Integer, Boolean> snippet3 = (p, a, x, y, z) -> {};
+        Snippet4<String, Integer, Boolean, Double> snippet4 = (p, a, w, x, y, z) -> {};
+        assertTrue(snippet1 != null && snippet2 != null && snippet3 != null && snippet4 != null, "snippet arities");
+        assertTrue(s1.get().equals("x"), "supplier smoke");
+
+        State<String> name = Signal.state("A");
+        State<Integer> count = Signal.state(0);
+        AtomicInteger mounts = new AtomicInteger();
+        Snippet2<String, Integer> row = (parent, anchor, n, c) -> {
+            mounts.incrementAndGet();
+            Element span = Dom.createElement("span");
+            parent.insertBefore(span, anchor);
+            Signal.renderEffect(() -> span.setAttr("data-v", n.get() + ":" + c.get()));
+        };
+
+        State<Snippet2<String, Integer>> currentRow = Signal.state(row);
+        Element host = Dom.createElement("div");
+        Dom.root().appendChild(host);
+        Dom.flush();
+
+        sink.clear();
+        Dom.mountRender(
+                host,
+                null,
+                currentRow::get,
+                false,
+                (snip, p, a) -> ((Snippet2<String, Integer>) snip)
+                        .mount(p, a, name::get, count::get));
+        Dom.flush();
+        assertEquals(1, mounts.get(), "initial snippet mounts once");
+        assertEquals(1, sink.commandsOfOpcode(CommandBuffer.OP_CREATE_ELEMENT).size(), "one span created");
+        assertEquals("A:0", sink.commandsOfOpcode(CommandBuffer.OP_SET_ATTR).get(0).s2(), "initial snippet attr");
+
+        // Argument updates are reactive in-place: no remount, no DOM create/insert/remove.
+        sink.clear();
+        Signal.batch(() -> {
+            name.set("B");
+            count.set(7);
+        });
+        Dom.flush();
+        assertEquals(1, mounts.get(), "argument updates must NOT remount snippet");
+        assertEquals(0, sink.commandsOfOpcode(CommandBuffer.OP_CREATE_ELEMENT).size(), "no new element on arg update");
+        assertEquals(0, sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE).size(), "no removal on arg update");
+        List<DecodedCmd> attrCmds = sink.commandsOfOpcode(CommandBuffer.OP_SET_ATTR);
+        assertEquals(1, attrCmds.size(), "only in-place attr update");
+        assertEquals("B:7", attrCmds.get(0).s2(), "updated snippet argument values");
+
+        // Swapping the snippet reference disposes and remounts cleanly.
+        sink.clear();
+        AtomicInteger remounts = new AtomicInteger();
+        Snippet2<String, Integer> row2 = (parent, anchor, n, c) -> {
+            remounts.incrementAndGet();
+            Element em = Dom.createElement("em");
+            parent.insertBefore(em, anchor);
+            TextNode emText = Dom.createText("");
+            em.appendChild(emText);
+            Signal.renderEffect(() -> emText.setText(n.get() + "#" + c.get()));
+        };
+        currentRow.set(row2);
+        Dom.flush();
+        assertEquals(1, remounts.get(), "new snippet identity mounts");
+        assertEquals(1, sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE).size(), "old snippet DOM removed");
+        assertEquals(1, sink.commandsOfOpcode(CommandBuffer.OP_CREATE_ELEMENT).size(), "new snippet DOM created");
+        assertEquals("B#7", lastSetText(sink), "new snippet rendered with current args");
+
+        // Optional snippet toggling null <-> non-null renders nothing / remounts.
+        State<Snippet0> optionalHeader = Signal.state(null);
+        Element host2 = Dom.createElement("div");
+        Dom.root().appendChild(host2);
+        Dom.flush();
+        sink.clear();
+        Dom.mountRender(host2, null, optionalHeader::get, true, (snip, p, a) -> ((Slot) snip).mount(p, a));
+        Dom.flush();
+        assertEquals(0, sink.commandsOfOpcode(CommandBuffer.OP_CREATE_ELEMENT).size(), "null optional renders nothing");
+
+        sink.clear();
+        Snippet0 header = (parent, anchor) -> {
+            Element h2 = Dom.createElement("h2");
+            parent.insertBefore(h2, anchor);
+            TextNode headerText = Dom.createText("Header");
+            h2.appendChild(headerText);
+        };
+        optionalHeader.set(header);
+        Dom.flush();
+        assertEquals(1, sink.commandsOfOpcode(CommandBuffer.OP_CREATE_ELEMENT).size(), "optional header mounts");
+        assertEquals(
+                "Header",
+                sink.commandsOfOpcode(CommandBuffer.OP_CREATE_TEXT).get(0).s1(),
+                "header text rendered");
+
+        sink.clear();
+        optionalHeader.set(null);
+        Dom.flush();
+        assertEquals(1, sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE).size(), "null toggle removes header DOM");
+
+        // Required snippet that is null throws a clear NPE rather than failing silently.
+        State<Snippet0> missing = Signal.state(null);
+        NullPointerException npe = assertThrows(
+                NullPointerException.class,
+                () -> Dom.mountRender(host2, null, missing::get, false, (snip, p, a) -> ((Slot) snip).mount(p, a)),
+                "non-optional null snippet should throw NPE");
+        assertTrue(npe.getMessage() != null && npe.getMessage().contains("null snippet"), "clear NPE message: " + npe.getMessage());
     }
 
     // =========================================================================
