@@ -73,6 +73,7 @@ pub enum MarkupNode {
     },
     IfBlock(IfBlockNode),
     EachBlock(EachBlockNode),
+    AwaitBlock(AwaitBlockNode),
     KeyBlock(KeyBlockNode),
     SnippetBlock(SnippetBlockNode),
     RenderTag(RenderTagNode),
@@ -126,6 +127,18 @@ pub struct EachBlockNode {
     pub line: usize,
     pub body: Vec<MarkupNode>,
     pub else_body: Option<Vec<MarkupNode>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AwaitBlockNode {
+    pub future: String,
+    pub line: usize,
+    /// `None` when the pending branch is omitted (`{#await f then v}` / `{#await f catch e}`).
+    pub pending_body: Option<Vec<MarkupNode>>,
+    pub then_binding: Option<String>,
+    pub then_body: Option<Vec<MarkupNode>>,
+    pub catch_binding: Option<String>,
+    pub catch_body: Option<Vec<MarkupNode>>,
 }
 
 #[derive(Debug, Clone)]
@@ -336,6 +349,7 @@ impl RewriteEnv {
             || self.snippet_vars.contains_key(name)
             || self.snippet_params.contains_key(name)
             || self.const_vars.contains_key(name)
+            || self.plain_renames.contains_key(name)
     }
 
     pub fn template_supplier_var(&self, name: &str) -> Option<&str> {

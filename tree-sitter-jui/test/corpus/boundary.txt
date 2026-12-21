@@ -1,0 +1,57 @@
+==================
+Error boundary element
+==================
+
+<jui:boundary onerror={(err, reset) -> log(err)}>
+    <RiskyView />
+    {#snippet failed(Throwable err, Runnable reset)}
+        <p>Error: {err.getMessage()}</p>
+        <button onclick={reset}>Retry</button>
+    {/snippet}
+</jui:boundary>
+
+---
+
+(document
+  (element
+    (start_tag
+      (tag_name)
+      (attribute
+        (attribute_name)
+        (expression
+          (raw_expression))))
+    (element
+      (self_closing_tag
+        (tag_name)))
+    (snippet_block
+      (snippet_start
+        (identifier)
+        (snippet_param
+          (type
+            (identifier))
+          (identifier))
+        (snippet_param
+          (type
+            (identifier))
+          (identifier)))
+      (element
+        (start_tag
+          (tag_name))
+        (text)
+        (interpolation
+          (raw_expression))
+        (end_tag
+          (tag_name)))
+      (element
+        (start_tag
+          (tag_name)
+          (attribute
+            (attribute_name)
+            (expression
+              (raw_expression))))
+        (text)
+        (end_tag
+          (tag_name)))
+      (snippet_end))
+    (end_tag
+      (tag_name))))

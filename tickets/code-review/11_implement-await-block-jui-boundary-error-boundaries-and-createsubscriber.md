@@ -55,3 +55,14 @@ Real desktop applications fetch data asynchronously, subscribe to external Java 
 
 - Depends on #2 (UI thread confinement & effect phases), #8 (`{#snippet}` for `failed`), and #9 (per-component `Owner`).
 - Deliberately defers Svelte 5's experimental `derivedAsync` / `Batch` suspension forks.
+
+## Notes
+
+Implemented all three scope items:
+
+- **`{#await}`**: added `await_block` grammar (`{#await future}`, shorthand `then`/`catch`, `{:then}`/`{:catch}` clauses) with scanner keyword disambiguation, compiler lowering/codegen (`Dom.mountAwait`), runtime `Dom.mountAwait` built on `BranchManager` with synchronous already-completed `CompletableFuture` resolution, monotonic token stale-settlement guard, `CompletionException` unwrapping, and `App.dispatch` UI-thread routing plus a testable `App.setDispatcher` hook and headless driver dispatch draining.
+- **`<jui:boundary>`**: added compiler lowering/codegen (`Dom.mountBoundary`), runtime `ErrorHandler`/`Owner` boundary error routing for sync mount and reactive-effect failures, subtree DOM/effect/listener disposal, `failed` snippet mount with fallback-error propagation to parent boundaries, and `reset` recovery. Added LSP shadow projection for `onerror`/`failed`, diagnostics exemption, and tag/attribute completions.
+- **Subscriptions & Resource**: added ref-counted `Signal.createSubscriber(Function<Runnable, Runnable>)` with deferred end-of-flush teardown, `dev.jui.signal.Resource<T>` with reactive `loading()`/`data()`/`error()`/`reload()` and stale-request cancellation/unwrapping, plus compiler and LSP shadow imports.
+- **LSP inference**: await shadow projection uses `__jui_unwrapFuture` so `{:then value}` infers exact future type (verified via jdtls `value.` dot completion) and `{:catch err}` types as `Throwable`.
+
+Tests verified: `(cd tree-sitter-jui && tree-sitter test && cargo test)` passes (19/19 grammar corpus tests, 4/4 Rust binding tests); `./scripts/verify.sh` passes with 0 failures (42/42 Java RuntimeTest, 21 compiler tests, 34 LSP tests, 16 E2E tests, 2 LSP integration tests, all crate tests).

@@ -62,6 +62,12 @@ fn validate_component_props(
                 children,
                 line,
             }) => {
+                if tag_name == "jui:boundary" {
+                    // Built-in error boundary element: `onerror` is a framework attribute and the
+                    // `failed` snippet is a framework contract, not a sibling component prop.
+                    validate_component_props(children, siblings, out);
+                    continue;
+                }
                 if tag_name
                     .chars()
                     .next()
@@ -159,6 +165,17 @@ fn validate_component_props(
             }
             MarkupNode::KeyBlock(key_block) => {
                 validate_component_props(&key_block.body, siblings, out);
+            }
+            MarkupNode::AwaitBlock(await_block) => {
+                if let Some(body) = &await_block.pending_body {
+                    validate_component_props(body, siblings, out);
+                }
+                if let Some(body) = &await_block.then_body {
+                    validate_component_props(body, siblings, out);
+                }
+                if let Some(body) = &await_block.catch_body {
+                    validate_component_props(body, siblings, out);
+                }
             }
             MarkupNode::SnippetBlock(snippet) => {
                 validate_component_props(&snippet.body, siblings, out);
@@ -923,6 +940,45 @@ Element el = $state(null);
                 .contains("Unknown prop `missing`")),
             "expected unknown prop warning without bind: prefix, got: {unknown:?}"
         );
+
+        let _ = fs::remove_dir_all(&proj);
+    }
+
+    #[test]
+    fn fast_diagnostics_do_not_flag_jui_boundary_as_unknown_component() {
+        let proj = env::temp_dir().join(format!("jui-lsp-boundary-diag-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&proj);
+        fs::create_dir_all(proj.join(".git")).unwrap();
+
+        let child_path = proj.join("RiskyView.jui");
+        let child_src = "<script>\npackage demo;\n</script>\n<div>risky</div>\n";
+        fs::write(&child_path, child_src).unwrap();
+
+        let app_path = proj.join("App.jui");
+        let app_src = r#"<script>
+package demo;
+int errors = $state(0);
+</script>
+<jui:boundary onerror={(err, reset) -> errors++}>
+    <RiskyView />
+    {#snippet failed(Throwable err, Runnable reset)}
+        <p>{err.getMessage()}</p>
+        <button onclick={reset}>Retry</button>
+    {/snippet}
+</jui:boundary>
+"#;
+        fs::write(&app_path, app_src).unwrap();
+
+        let doc = DocumentState::new(
+            path_to_uri(&app_path),
+            Some(app_path.clone()),
+            app_src.to_string(),
+            1,
+        );
+        let open_docs = HashMap::new();
+        let siblings = crate::analysis::load_sibling_components(&doc, &open_docs);
+        let diags = compute_fast_diagnostics(&doc, &siblings);
+        assert!(diags.is_empty(), "expected zero diagnostics for <jui:boundary>, got: {diags:?}");
 
         let _ = fs::remove_dir_all(&proj);
     }

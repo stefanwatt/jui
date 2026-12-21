@@ -209,6 +209,24 @@ pub fn completions(
                 KIND_SNIPPET,
             ));
             items.push(snippet_item(
+                "#await",
+                "#await ${1:future}}\n\t$2\n{:then ${3:value}}\n\t$4\n{:catch ${5:err}}\n\t$6\n{/await}",
+                "Reactive async await block over CompletionStage/CompletableFuture",
+                KIND_SNIPPET,
+            ));
+            items.push(snippet_item(
+                ":then",
+                ":then ${1:value}}",
+                "Then branch for {#await}",
+                KIND_KEYWORD,
+            ));
+            items.push(snippet_item(
+                ":catch",
+                ":catch ${1:err}}",
+                "Catch branch for {#await}",
+                KIND_KEYWORD,
+            ));
+            items.push(snippet_item(
                 ":else",
                 ":else}",
                 "Else branch for {#if} or {#each}",
@@ -253,6 +271,12 @@ pub fn completions(
             }
         }
         CursorContext::InTagName => {
+            items.push(snippet_item(
+                "jui:boundary",
+                "jui:boundary onerror={(${1:err}, ${2:reset}) -> {$3}}>\n\t$4\n{/jui:boundary}",
+                "Error boundary element (catch subtree mount/effect errors and render fallback snippet)",
+                KIND_SNIPPET,
+            ));
             for (tag, desc) in HTML_ELEMENTS {
                 items.push(plain_item(tag, desc, KIND_KEYWORD));
             }
@@ -281,6 +305,14 @@ pub fn completions(
                 .unwrap_or(0);
             let before = &doc.text[line_start..clamped];
             let current_token = before.rsplit(char::is_whitespace).next().unwrap_or("");
+            if tag_name == "jui:boundary" {
+                items.push(snippet_item(
+                    "onerror",
+                    "onerror={(${1:err}, ${2:reset}) -> {$3}}",
+                    "Error boundary callback receiving the caught error and reset handle",
+                    KIND_PROPERTY,
+                ));
+            }
             if current_token.starts_with("style:") {
                 for (prop, desc) in CSS_PROPERTIES {
                     items.push(plain_item(prop, desc, KIND_PROPERTY));
@@ -362,6 +394,24 @@ pub fn completions(
                 "{#key ${1:value}}\n\t$2\n{/key}",
                 "Reactive key block (remounts when key changes)",
                 KIND_SNIPPET,
+            ));
+            items.push(snippet_item(
+                "{#await}",
+                "{#await ${1:future}}\n\t$2\n{:then ${3:value}}\n\t$4\n{:catch ${5:err}}\n\t$6\n{/await}",
+                "Reactive async await block",
+                KIND_SNIPPET,
+            ));
+            items.push(snippet_item(
+                "{:then}",
+                "{:then ${1:value}}",
+                "Then branch for {#await}",
+                KIND_KEYWORD,
+            ));
+            items.push(snippet_item(
+                "{:catch}",
+                "{:catch ${1:err}}",
+                "Catch branch for {#await}",
+                KIND_KEYWORD,
             ));
             items.push(snippet_item(
                 "{#snippet}",
@@ -1127,6 +1177,41 @@ mod tests {
         let bindable_hover = hover(&script_doc, &[], None, None, line, ch);
         let md = bindable_hover["contents"]["value"].as_str().unwrap_or("");
         assert!(md.contains("$bindable") && md.contains("Binding"), "{md}");
+    }
+
+    #[test]
+    fn completions_include_await_directives_and_jui_boundary_tag() {
+        let block_src = "<div>\n  {#\n</div>";
+        let block_doc = doc_for("AwaitBlockDirective", block_src);
+        let (line, ch) = pos_at(block_src, block_src.find("{#").unwrap() + 2);
+        let block_labels = labels(&completions(&block_doc, &[], None, None, line, ch));
+        assert!(block_labels.iter().any(|l| l == "#await"), "{block_labels:?}");
+        assert!(block_labels.iter().any(|l| l == ":then"), "{block_labels:?}");
+        assert!(block_labels.iter().any(|l| l == ":catch"), "{block_labels:?}");
+
+        let colon_src = "<div>\n  {:then\n</div>";
+        let colon_doc = doc_for("ThenDirective", colon_src);
+        let (line, ch) = pos_at(colon_src, colon_src.find("{:then").unwrap() + "{:then".len());
+        let colon_labels = labels(&completions(&colon_doc, &[], None, None, line, ch));
+        assert!(colon_labels.iter().any(|l| l == ":then"), "{colon_labels:?}");
+        assert!(colon_labels.iter().any(|l| l == ":catch"), "{colon_labels:?}");
+
+        let markup_items = completions_at("<div></div>", 0, 5);
+        assert!(has_label(&markup_items, "{#await}"));
+        assert!(has_label(&markup_items, "{:then}"));
+        assert!(has_label(&markup_items, "{:catch}"));
+
+        let tag_src = "<jui";
+        let tag_doc = doc_for("BoundaryTag", tag_src);
+        let (line, ch) = pos_at(tag_src, tag_src.len());
+        let tag_labels = labels(&completions(&tag_doc, &[], None, None, line, ch));
+        assert!(tag_labels.iter().any(|l| l == "jui:boundary"), "{tag_labels:?}");
+
+        let attr_src = "<jui:boundary \n</jui:boundary>";
+        let attr_doc = doc_for("BoundaryAttr", attr_src);
+        let (line, ch) = pos_at(attr_src, attr_src.find("boundary ").unwrap() + "boundary ".len());
+        let attr_labels = labels(&completions(&attr_doc, &[], None, None, line, ch));
+        assert!(attr_labels.iter().any(|l| l == "onerror"), "{attr_labels:?}");
     }
 
 }

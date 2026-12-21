@@ -1570,3 +1570,357 @@ fn inline_fixture_bind_this_populates_on_mount_and_nulls_on_unmount() {
     assert_eq!(app.registered_count(), 0);
     assert!(app.arena().root_children().is_empty());
 }
+
+const AWAIT_FIXTURE: &str = r#"
+<script>
+    package demo;
+    import java.util.concurrent.CompletableFuture;
+
+    CompletableFuture<String> current = $state(CompletableFuture.completedFuture("initial"));
+    CompletableFuture<String> first;
+    CompletableFuture<String> second;
+
+    void startPending() {
+        first = new CompletableFuture<>();
+        current = first;
+    }
+
+    void switchFuture() {
+        second = new CompletableFuture<>();
+        current = second;
+    }
+
+    void completeFirst() {
+        first.complete("stale");
+    }
+
+    void completeSecond() {
+        second.complete("fresh");
+    }
+
+    void failFuture() {
+        current = CompletableFuture.failedFuture(new IllegalStateException("boom"));
+    }
+</script>
+<div>
+    <button class="start" onclick={startPending}>Start</button>
+    <button class="switch" onclick={switchFuture}>Switch</button>
+    <button class="complete-first" onclick={completeFirst}>Complete first</button>
+    <button class="complete-second" onclick={completeSecond}>Complete second</button>
+    <button class="fail" onclick={failFuture}>Fail</button>
+    {#await current}
+        <p class="pending">Loading...</p>
+    {:then value}
+        <p class="result">{value}</p>
+    {:catch err}
+        <p class="error">Error: {err.getMessage()}</p>
+    {/await}
+</div>
+"#;
+
+#[test]
+fn inline_fixture_await_completed_pending_stale_and_catch() {
+    let mut app = mount_inline("AwaitApp", AWAIT_FIXTURE).expect("mount await fixture");
+
+    // Already-completed future renders {:then} on initial mount without ever mounting {:pending}.
+    assert_eq!(app.text_content(app.one_by_class("result")), "initial");
+    assert!(app.find_by_class("pending").is_empty());
+    assert!(
+        !app.mount_commands().iter().any(|cmd| matches!(
+            cmd,
+            DomCommand::SetClass { class, .. } if class == "pending"
+        )),
+        "pending branch must never mount for already-completed future"
+    );
+    assert_eq!(app.registered_count(), 5, "only the 5 persistent buttons registered");
+
+    // Pending future mounts {:pending}, then transitions to {:then}.
+    let start = app.one_by_class("start");
+    let out_start = click_node(&mut app, start);
+    assert!(!out_start.commands.is_empty(), "pending branch mounted");
+    assert_eq!(app.text_content(app.one_by_class("pending")), "Loading...");
+    assert!(app.find_by_class("result").is_empty());
+
+    // Switch to a newer future before the old one settles.
+    let switch = app.one_by_class("switch");
+    click_node(&mut app, switch);
+    assert_eq!(app.find_by_class("pending").len(), 1);
+
+    // Stale completion from superseded future is ignored.
+    let complete_first = app.one_by_class("complete-first");
+    let out_stale = click_node(&mut app, complete_first);
+    assert!(
+        !out_stale.commands.iter().any(|cmd| matches!(
+            cmd,
+            DomCommand::SetText { text, .. } if text == "stale"
+        )),
+        "stale completion must not render: {:?}",
+        out_stale.commands
+    );
+    assert_eq!(app.find_by_class("pending").len(), 1, "still pending after stale");
+    assert!(app.find_by_class("result").is_empty());
+
+    // Fresh future completion transitions to {:then}.
+    let complete_second = app.one_by_class("complete-second");
+    click_node(&mut app, complete_second);
+    assert!(app.find_by_class("pending").is_empty());
+    assert_eq!(app.text_content(app.one_by_class("result")), "fresh");
+
+    // Synchronously failed future renders {:catch} with unwrapped cause.
+    let fail = app.one_by_class("fail");
+    click_node(&mut app, fail);
+    assert!(app.find_by_class("result").is_empty());
+    assert_eq!(
+        app.text_content(app.one_by_class("error")),
+        "Error: boom"
+    );
+
+    let dispose = app.dispose().expect("dispose");
+    assert_eq!(dispose.registered_count, 0);
+    assert!(app.arena().root_children().is_empty());
+}
+
+const BOUNDARY_RISKY_VIEW: &str = r#"
+<script>
+    package demo;
+
+    boolean failMount = $prop(false);
+    boolean explode = $prop(false);
+
+    Runnable riskyHandler() {
+        if (Boolean.TRUE.equals(failMount)) {
+            throw new IllegalStateException("mount boom");
+        }
+        return () -> {};
+    }
+
+    $effect(() -> {
+        if (Boolean.TRUE.equals(explode)) {
+            throw new IllegalStateException("effect boom");
+        }
+    });
+</script>
+<div class="risky">
+    <button class="leak" onclick={() -> {}}>Leak</button>
+    <button class="risky-action" onclick={riskyHandler()}>Risky</button>
+    <p class="risky-text">risky ok</p>
+</div>
+"#;
+
+const BOUNDARY_APP: &str = r#"
+<script>
+    package demo;
+
+    String lastError = $state("none");
+    boolean failMount = $state(true);
+    boolean explode = $state(false);
+
+    void onBoundaryError(Throwable err, Runnable reset) {
+        lastError = err.getMessage();
+    }
+
+    void recoverMount() {
+        failMount = false;
+    }
+
+    void triggerEffect() {
+        explode = true;
+    }
+
+    void calm() {
+        explode = false;
+    }
+</script>
+<div class="boundary-host">
+    <p class="last-error">{lastError}</p>
+    <button class="recover-mount" onclick={recoverMount}>Recover mount</button>
+    <button class="trigger" onclick={triggerEffect}>Trigger</button>
+    <button class="calm" onclick={calm}>Calm</button>
+    <jui:boundary onerror={(err, reset) -> onBoundaryError(err, reset)}>
+        <RiskyView failMount={failMount} explode={explode} />
+        {#snippet failed(Throwable err, Runnable reset)}
+            <div class="boundary-failed">
+                <p class="boundary-error">{err.getMessage()}</p>
+                <button class="reset" onclick={reset}>Retry</button>
+            </div>
+        {/snippet}
+    </jui:boundary>
+</div>
+"#;
+
+#[test]
+fn inline_fixture_boundary_catches_mount_and_effect_errors_disposes_and_resets() {
+    let mut app = E2eProject::inline("App", BOUNDARY_APP)
+        .with_inline_component("RiskyView", BOUNDARY_RISKY_VIEW)
+        .entry("App")
+        .mount()
+        .expect("mount boundary fixture");
+
+    // Constructor/mount exception caught: leaked node/listener removed, failed snippet rendered.
+    assert!(app.find_by_class("risky").is_empty(), "failed primary subtree removed");
+    assert!(app.find_by_class("leak").is_empty(), "leaked partial node removed");
+    assert_eq!(app.text_content(app.one_by_class("last-error")), "mount boom");
+    assert_eq!(app.text_content(app.one_by_class("boundary-error")), "mount boom");
+    assert_eq!(
+        app.registered_count(),
+        4,
+        "parent 3 buttons + failed reset; leaked primary listener disposed"
+    );
+
+    // Recover from mount error by clearing prop and clicking reset.
+    let recover_mount = app.one_by_class("recover-mount");
+    click_node(&mut app, recover_mount);
+    let reset = app.one_by_class("reset");
+    click_node(&mut app, reset);
+    assert!(app.find_by_class("boundary-failed").is_empty(), "failed branch disposed");
+    assert_eq!(app.find_by_class("risky").len(), 1, "primary remounted");
+    assert_eq!(app.find_by_class("leak").len(), 1, "risky leak button present");
+    assert_eq!(
+        app.registered_count(),
+        5,
+        "parent 3 + risky leak + risky action listeners"
+    );
+
+    // Later reactive-effect exception is caught, disposes primary subtree/listeners.
+    let trigger = app.one_by_class("trigger");
+    let out_effect = click_node(&mut app, trigger);
+    assert!(
+        out_effect
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, DomCommand::RemoveNode { .. })),
+        "failed primary nodes removed from DOM"
+    );
+    assert!(app.find_by_class("risky").is_empty(), "primary removed after effect error");
+    assert!(app.find_by_class("leak").is_empty(), "leaked listener node removed");
+    assert_eq!(app.text_content(app.one_by_class("last-error")), "effect boom");
+    assert_eq!(app.text_content(app.one_by_class("boundary-error")), "effect boom");
+    assert_eq!(
+        app.registered_count(),
+        4,
+        "risky listeners disposed; failed reset registered"
+    );
+
+    // Calm effect, reset, then dispose everything.
+    let calm = app.one_by_class("calm");
+    click_node(&mut app, calm);
+    let reset = app.one_by_class("reset");
+    click_node(&mut app, reset);
+    assert_eq!(app.find_by_class("risky").len(), 1, "recovered after effect error");
+    let dispose = app.dispose().expect("dispose");
+    assert_eq!(dispose.registered_count, 0);
+    assert!(app.arena().root_children().is_empty());
+}
+
+const SUBSCRIBER_PROBE_JAVA: &str = r#"
+package demo;
+
+import java.util.concurrent.atomic.AtomicInteger;
+
+public final class Probe {
+    public static final AtomicInteger starts = new AtomicInteger();
+    public static final AtomicInteger stops = new AtomicInteger();
+    public static final AtomicInteger renders = new AtomicInteger();
+    public static volatile Runnable update;
+
+    private Probe() {}
+
+    public static void fireUpdate() {
+        Runnable u = update;
+        if (u != null) {
+            u.run();
+        }
+    }
+
+    public static int nextRender() {
+        return renders.incrementAndGet();
+    }
+
+    public static String status() {
+        return starts.get() + "/" + stops.get();
+    }
+}
+"#;
+
+const SUBSCRIBER_APP: &str = r#"
+<script>
+    package demo;
+    import dev.jui.signal.Signal;
+
+    boolean show = $state(true);
+    String status = $state("init");
+
+    Runnable subscribe = Signal.createSubscriber(update -> {
+        Probe.starts.incrementAndGet();
+        Probe.update = update;
+        return () -> Probe.stops.incrementAndGet();
+    });
+
+    void toggle() {
+        show = !show;
+    }
+
+    void fireUpdate() {
+        Probe.fireUpdate();
+    }
+
+    void refreshStatus() {
+        status = Probe.status();
+    }
+
+    String track() {
+        subscribe.run();
+        return "render-" + Probe.nextRender();
+    }
+</script>
+<div>
+    <button class="toggle" onclick={toggle}>Toggle</button>
+    <button class="fire" onclick={fireUpdate}>Fire update</button>
+    <button class="status-btn" onclick={refreshStatus}>Status</button>
+    <span class="status">{status}</span>
+    {#if show}
+        <p class="tracked">{track()}</p>
+    {/if}
+</div>
+"#;
+
+#[test]
+fn inline_fixture_create_subscriber_lifecycle_inside_if() {
+    let mut app = E2eProject::inline("App", SUBSCRIBER_APP)
+        .with_java("demo/Probe.java", SUBSCRIBER_PROBE_JAVA)
+        .entry("App")
+        .mount()
+        .expect("mount createSubscriber fixture");
+
+    assert_eq!(app.text_content(app.one_by_class("tracked")), "render-1");
+    let status_btn = app.one_by_class("status-btn");
+    click_node(&mut app, status_btn);
+    assert_eq!(app.text_content(app.one_by_class("status")), "1/0");
+
+    // External update triggers tracked effect re-run without restarting subscription.
+    let fire = app.one_by_class("fire");
+    click_node(&mut app, fire);
+    assert_eq!(app.text_content(app.one_by_class("tracked")), "render-2");
+    click_node(&mut app, status_btn);
+    assert_eq!(app.text_content(app.one_by_class("status")), "1/0");
+
+    // Owning {#if} unmount disposes effect and stops subscription automatically.
+    let toggle = app.one_by_class("toggle");
+    click_node(&mut app, toggle);
+    assert!(app.find_by_class("tracked").is_empty());
+    click_node(&mut app, status_btn);
+    assert_eq!(app.text_content(app.one_by_class("status")), "1/1");
+
+    // Remounting {#if} restarts subscription on first tracked read.
+    click_node(&mut app, toggle);
+    assert_eq!(app.text_content(app.one_by_class("tracked")), "render-3");
+    click_node(&mut app, status_btn);
+    assert_eq!(app.text_content(app.one_by_class("status")), "2/1");
+    click_node(&mut app, fire);
+    assert_eq!(app.text_content(app.one_by_class("tracked")), "render-4");
+
+    let dispose = app.dispose().expect("dispose");
+    assert_eq!(dispose.registered_count, 0);
+    assert!(app.arena().root_children().is_empty());
+}
+

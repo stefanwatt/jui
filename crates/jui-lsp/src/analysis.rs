@@ -5,7 +5,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use jui_compiler::ast::{EachBlockNode, ElementNode, KeyBlockNode, MarkupNode, ParsedDocument, PropField, ScriptIr};
+use jui_compiler::ast::{
+    AwaitBlockNode, EachBlockNode, ElementNode, KeyBlockNode, MarkupNode, ParsedDocument,
+    PropField, ScriptIr,
+};
 use tree_sitter::{Node, Parser};
 
 use crate::protocol::path_to_uri;
@@ -709,6 +712,22 @@ fn collect_each_vars_in_nodes(nodes: &[MarkupNode], line_1based: usize, out: &mu
             }
             MarkupNode::KeyBlock(KeyBlockNode { body, .. }) => {
                 collect_each_vars_in_nodes(body, line_1based, out);
+            }
+            MarkupNode::AwaitBlock(AwaitBlockNode {
+                pending_body,
+                then_body,
+                catch_body,
+                ..
+            }) => {
+                if let Some(body) = pending_body {
+                    collect_each_vars_in_nodes(body, line_1based, out);
+                }
+                if let Some(body) = then_body {
+                    collect_each_vars_in_nodes(body, line_1based, out);
+                }
+                if let Some(body) = catch_body {
+                    collect_each_vars_in_nodes(body, line_1based, out);
+                }
             }
             MarkupNode::SnippetBlock(snippet) => {
                 collect_each_vars_in_nodes(&snippet.body, line_1based, out);

@@ -19,6 +19,7 @@ public final class Owner implements Runnable, MountHandle {
     private final Set<Owner> children = new LinkedHashSet<>();
     private final List<Runnable> cleanups = new ArrayList<>();
     private Map<ContextKey<?>, Object> context;
+    private ErrorHandler errorHandler;
     private boolean disposed;
 
     Owner(Owner parent) {
@@ -40,16 +41,79 @@ public final class Owner implements Runnable, MountHandle {
     }
 
     /**
-     * Runs {@code fn} with this owner set as the active reactive owner.
+     * Runs {@code fn} with this owner set as the active reactive owner. Unhandled exceptions are
+     * routed to the nearest ancestor error boundary owner.
      */
     public void runWith(Runnable fn) {
         Objects.requireNonNull(fn, "fn");
         Owner prev = ReactiveRuntime.swapOwner(this);
+        Throwable failure = null;
         try {
             fn.run();
+        } catch (Throwable t) {
+            failure = t;
         } finally {
             ReactiveRuntime.swapOwner(prev);
         }
+        if (failure != null && !reportError(failure)) {
+            rethrowUnchecked(failure);
+        }
+    }
+
+    /**
+     * Returns this owner's parent scope, or {@code null} for a root owner.
+     */
+    public Owner parent() {
+        return parent;
+    }
+
+    /**
+     * Attaches (or clears, when {@code null}) an error boundary handler to this owner.
+     */
+    public void setErrorHandler(ErrorHandler handler) {
+        this.errorHandler = handler;
+    }
+
+    /**
+     * Returns the error boundary handler attached to this owner, or {@code null}.
+     */
+    public ErrorHandler errorHandler() {
+        return errorHandler;
+    }
+
+    /**
+     * Walks this owner and its ancestors to find the nearest error boundary handler. Returns
+     * {@code true} when a handler accepted the error, {@code false} when no boundary exists.
+     */
+    public boolean reportError(Throwable error) {
+        Objects.requireNonNull(error, "error");
+        for (Owner current = this; current != null; current = current.parent) {
+            ErrorHandler handler = current.errorHandler;
+            if (handler != null) {
+                handler.handle(error, null);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Reports an error starting at this owner's parent, bypassing this owner's own boundary handler.
+     * Used when a boundary's fallback subtree fails so errors propagate outward instead of looping.
+     */
+    public boolean reportErrorToParent(Throwable error) {
+        Owner p = this.parent;
+        return p != null && p.reportError(error);
+    }
+
+    private static void rethrowUnchecked(Throwable t) {
+        if (t instanceof RuntimeException runtime) {
+            throw runtime;
+        }
+        if (t instanceof Error error) {
+            throw error;
+        }
+        throw new RuntimeException(t);
     }
 
     /**
@@ -118,6 +182,7 @@ public final class Owner implements Runnable, MountHandle {
         }
         disposeChildrenAndCleanups();
         context = null;
+        errorHandler = null;
     }
 
     /**

@@ -270,3 +270,135 @@ fn end_to_end_jui_lsp_hover_definition_completion_symbols_and_javac_diagnostics(
 
     client.shutdown();
 }
+
+fn jdtls_available() -> bool {
+    if let Some(p) = std::env::var_os("JUI_JDTLS") {
+        if PathBuf::from(p).is_file() {
+            return true;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        if PathBuf::from(home)
+            .join(".local/share/nvim/mason/bin/jdtls")
+            .is_file()
+        {
+            return true;
+        }
+    }
+    Command::new("sh")
+        .arg("-c")
+        .arg("command -v jdtls >/dev/null 2>&1")
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[test]
+fn lsp_infers_await_then_value_type_for_dot_completions() {
+    if !jdtls_available() {
+        eprintln!("skipping jdtls await inference test: jdtls not available");
+        return;
+    }
+    let root = repo_root();
+    let runtime_classes = root.join("java/jui-runtime/build/classes");
+    if !runtime_classes.is_dir() {
+        eprintln!("skipping jdtls await inference test: runtime classes not built");
+        return;
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let proj = std::env::temp_dir().join(format!(
+        "jui-lsp-await-infer-{}-{nanos}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&proj);
+    fs::create_dir_all(proj.join(".git")).unwrap();
+    fs::write(
+        proj.join("Task.java"),
+        "package demo;\npublic record Task(String title) {}\n",
+    )
+    .unwrap();
+    let app_path = proj.join("App.jui");
+    let app_src = r#"<script>
+    package demo;
+    import java.util.concurrent.CompletableFuture;
+
+    CompletableFuture<Task> future = $state(CompletableFuture.completedFuture(new Task("x")));
+</script>
+{#await future}
+    <p>pending</p>
+{:then value}
+    <span>{value.}</span>
+{:catch err}
+    <span>{err.getMessage()}</span>
+{/await}
+"#;
+    fs::write(&app_path, app_src).unwrap();
+    let app_uri = format!("file://{}", app_path.canonicalize().unwrap().display());
+
+    let mut client = LspClient::spawn();
+    let init = client.request("initialize", json!({ "capabilities": {} }));
+    assert_eq!(init["result"]["serverInfo"]["name"], "jui-lsp");
+    client.notify("initialized", json!({}));
+    client.notify(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": app_uri,
+                "languageId": "jui",
+                "version": 1,
+                "text": app_src,
+            }
+        }),
+    );
+    let _fast = client.read_next_diagnostics(&app_uri);
+
+    let line = app_src
+        .lines()
+        .position(|l| l.contains("value.}"))
+        .unwrap() as u32;
+    let col = app_src
+        .lines()
+        .nth(line as usize)
+        .unwrap()
+        .find("value.")
+        .unwrap() as u32
+        + "value.".len() as u32;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    let mut found = false;
+    let mut last_labels: Vec<String> = Vec::new();
+    while std::time::Instant::now() < deadline {
+        let resp = client.request(
+            "textDocument/completion",
+            json!({
+                "textDocument": { "uri": app_uri },
+                "position": { "line": line, "character": col }
+            }),
+        );
+        let labels: Vec<String> = resp["result"]["items"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|i| i["label"].as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if labels.iter().any(|l| l.contains("title")) {
+            found = true;
+            break;
+        }
+        last_labels = labels;
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+    assert!(
+        found,
+        "expected Task.title completion on `value.`; last labels: {last_labels:?}"
+    );
+    client.shutdown();
+    let _ = fs::remove_dir_all(&proj);
+}

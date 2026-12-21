@@ -29,6 +29,7 @@ import dev.jui.signal.Owner;
 import dev.jui.signal.ReactiveList;
 import dev.jui.signal.ReactiveMap;
 import dev.jui.signal.ReactiveSet;
+import dev.jui.signal.Resource;
 import dev.jui.signal.Signal;
 import dev.jui.signal.State;
 import java.nio.charset.StandardCharsets;
@@ -43,7 +44,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 /**
@@ -88,6 +91,11 @@ public final class RuntimeTest {
         run("testBranchManagerRangeMoveAndDispose", RuntimeTest::testBranchManagerRangeMoveAndDispose);
         run("testMountKeyRemountsAndDisposesBranch", RuntimeTest::testMountKeyRemountsAndDisposesBranch);
         run("testSnippetInterfacesAndMountRenderReactivity", RuntimeTest::testSnippetInterfacesAndMountRenderReactivity);
+        run("testMountAwaitCompletedPendingStaleCatchAndUnwrap", RuntimeTest::testMountAwaitCompletedPendingStaleCatchAndUnwrap);
+        run("testMountBoundarySyncAndEffectErrorsDisposeAndReset", RuntimeTest::testMountBoundarySyncAndEffectErrorsDisposeAndReset);
+        run("testMountBoundaryFailedSnippetErrorsPropagateToParent", RuntimeTest::testMountBoundaryFailedSnippetErrorsPropagateToParent);
+        run("testSignalCreateSubscriberRefcountUpdateAndDeferredStop", RuntimeTest::testSignalCreateSubscriberRefcountUpdateAndDeferredStop);
+        run("testResourceTelemetryReloadStaleCancellationAndErrorUnwrap", RuntimeTest::testResourceTelemetryReloadStaleCancellationAndErrorUnwrap);
         run("testSlice1CounterAndTodoRowEndToEnd", RuntimeTest::testSlice1CounterAndTodoRowEndToEnd);
         run("testDevSessionHotReloadAndErrorOverlay", RuntimeTest::testDevSessionHotReloadAndErrorOverlay);
         run("testDevSessionReloadClearsCssRulesAcross20Generations", RuntimeTest::testDevSessionReloadClearsCssRulesAcross20Generations);
@@ -2924,12 +2932,347 @@ public final class RuntimeTest {
     }
 
     // =========================================================================
+    // 6. {#await}, Error Boundaries, createSubscriber & Resource Tests
+    // =========================================================================
+
+    private static void testMountAwaitCompletedPendingStaleCatchAndUnwrap() {
+        resetRuntime();
+        App.setDispatcher(task -> {
+            Signal.batch(task);
+            Dom.flush();
+        });
+        try {
+            Element host = Dom.createElement("div");
+            Dom.root().appendChild(host);
+            AnchorNode anchor = Dom.createAnchor();
+            host.appendChild(anchor);
+
+            State<CompletableFuture<String>> future =
+                    Signal.state(CompletableFuture.completedFuture("ok"));
+            AtomicInteger pendingMounts = new AtomicInteger();
+            List<String> log = new ArrayList<>();
+
+            Owner root = Signal.createRoot(r -> Dom.mountAwait(
+                    host,
+                    anchor,
+                    future::get,
+                    (p, a) -> {
+                        pendingMounts.incrementAndGet();
+                        log.add("pending");
+                    },
+                    (p, a, val) -> log.add("then:" + val),
+                    (p, a, err) -> log.add("catch:" + err.getClass().getSimpleName() + ":" + err.getMessage())
+            ));
+            Dom.flush();
+
+            assertEquals(0, pendingMounts.get(), "already-completed future never mounts pending");
+            assertEquals(List.of("then:ok"), log, "completed future mounts then synchronously");
+
+            CompletableFuture<String> pending = new CompletableFuture<>();
+            future.set(pending);
+            assertEquals(1, pendingMounts.get(), "pending future mounts pending branch");
+            assertEquals("pending", log.get(log.size() - 1), "pending is active");
+
+            pending.complete("later");
+            assertEquals("then:later", log.get(log.size() - 1), "pending transitions to then");
+
+            // Switch future before stale completion: stale completion must be ignored.
+            CompletableFuture<String> stale = new CompletableFuture<>();
+            future.set(stale);
+            CompletableFuture<String> fresh = new CompletableFuture<>();
+            future.set(fresh);
+            int pendingBeforeStale = pendingMounts.get();
+            stale.complete("stale");
+            assertTrue(!log.contains("then:stale"), "stale settlement ignored: " + log);
+            assertEquals("pending", log.get(log.size() - 1), "pending remains mounted after stale settlement");
+
+            fresh.complete("fresh");
+            assertEquals("then:fresh", log.get(log.size() - 1), "fresh settlement mounts then");
+            assertEquals(pendingBeforeStale, pendingMounts.get(), "fresh completion does not remount pending");
+
+            // Synchronously completed exceptional future: no pending, unwrapped cause.
+            future.set(CompletableFuture.failedFuture(new IllegalStateException("sync boom")));
+            assertEquals(
+                    "catch:IllegalStateException:sync boom",
+                    log.get(log.size() - 1),
+                    "completed exceptional future unwraps CompletionException"
+            );
+            assertEquals(pendingBeforeStale, pendingMounts.get(), "failed completed future never mounts pending");
+
+            // Pending future completing exceptionally: unwrap CompletionException to real cause.
+            CompletableFuture<String> asyncFail = new CompletableFuture<>();
+            future.set(asyncFail);
+            asyncFail.completeExceptionally(new IllegalArgumentException("async boom"));
+            assertEquals(
+                    "catch:IllegalArgumentException:async boom",
+                    log.get(log.size() - 1),
+                    "async failure surfaces real cause"
+            );
+
+            root.dispose();
+            Dom.flush();
+        } finally {
+            App.clearDispatcher();
+        }
+    }
+
+    private static void testMountBoundarySyncAndEffectErrorsDisposeAndReset() {
+        RecordingSink sink = resetRuntime();
+
+        Element host = Dom.createElement("div");
+        Dom.root().appendChild(host);
+        AnchorNode anchor = Dom.createAnchor();
+        host.appendChild(anchor);
+
+        State<Boolean> failMount = Signal.state(true);
+        State<Boolean> explode = Signal.state(false);
+        List<Throwable> reported = new ArrayList<>();
+        List<String> failedMessages = new ArrayList<>();
+        AtomicReference<Runnable> resetRef = new AtomicReference<>();
+        AtomicInteger primaryMounts = new AtomicInteger();
+
+        Snippet2<Throwable, Runnable> failedSnippet = (p, a, supErr, supReset) -> {
+            failedMessages.add(supErr.get().getMessage());
+            Element box = Dom.createElement("div");
+            Element button = Dom.createElement("button");
+            button.onClick(() -> {
+                Runnable reset = supReset.get();
+                if (reset != null) {
+                    reset.run();
+                }
+            });
+            box.appendChild(button);
+            p.insertBefore(box, a);
+        };
+
+        Owner root = Signal.createRoot(r -> Dom.mountBoundary(
+                host,
+                anchor,
+                (p, a) -> {
+                    primaryMounts.incrementAndGet();
+                    // Leak a partial DOM node + listener before a possible mount failure.
+                    Element leaked = Dom.createElement("div");
+                    leaked.onClick(() -> {});
+                    p.insertBefore(leaked, a);
+                    if (Boolean.TRUE.equals(failMount.get())) {
+                        throw new IllegalStateException("mount boom");
+                    }
+                    Element ok = Dom.createElement("p");
+                    ok.appendChild(Dom.createText("ok"));
+                    p.insertBefore(ok, a);
+                    Signal.effect(() -> {
+                        if (Boolean.TRUE.equals(explode.get())) {
+                            throw new IllegalArgumentException("effect boom");
+                        }
+                    });
+                },
+                (err, reset) -> {
+                    reported.add(err);
+                    resetRef.set(reset);
+                },
+                failedSnippet
+        ));
+        Dom.flush();
+
+        assertEquals(1, primaryMounts.get(), "primary attempted once before failure");
+        assertEquals(1, reported.size(), "sync mount error reported");
+        assertTrue(reported.get(0) instanceof IllegalStateException, "original mount error type");
+        assertEquals("mount boom", reported.get(0).getMessage(), "original mount error message");
+        assertEquals(List.of("mount boom"), failedMessages, "failed snippet mounted");
+        assertEquals(1, EventRegistry.registeredCount(),
+                "leaked primary listener disposed; only failed reset button remains");
+
+        // Recover: clear failing condition then click reset (resetRef runnable from onerror).
+        failMount.set(false);
+        resetRef.get().run();
+        Dom.flush();
+        assertEquals(2, primaryMounts.get(), "reset remounts primary");
+        assertEquals(1, failedMessages.size(), "failed branch disposed on reset");
+        assertEquals(1, EventRegistry.registeredCount(), "primary mount listener active again");
+
+        // Reactive effect failure is also caught and disposes primary DOM/listeners.
+        sink.clear();
+        explode.set(true);
+        assertEquals(2, reported.size(), "reactive effect error reported");
+        assertTrue(reported.get(1) instanceof IllegalArgumentException, "original effect error type");
+        assertEquals("effect boom", reported.get(1).getMessage(), "effect error message");
+        assertTrue(failedMessages.contains("effect boom"), "failed snippet rendered effect error");
+        assertEquals(1, EventRegistry.registeredCount(),
+                "primary listener disposed after effect failure; failed reset button only");
+        assertTrue(!sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE).isEmpty(),
+                "failed primary DOM nodes removed");
+
+        // Recover from effect error by clearing condition and resetting.
+        explode.set(false);
+        resetRef.get().run();
+        Dom.flush();
+        assertEquals(3, primaryMounts.get(), "primary remounted after effect error reset");
+
+        root.dispose();
+        Dom.flush();
+        assertEquals(0, EventRegistry.registeredCount(), "all listeners removed on dispose");
+    }
+
+    private static void testMountBoundaryFailedSnippetErrorsPropagateToParent() {
+        resetRuntime();
+        Element host = Dom.createElement("div");
+        Dom.root().appendChild(host);
+        AnchorNode anchor = Dom.createAnchor();
+        host.appendChild(anchor);
+
+        List<String> outerFailed = new ArrayList<>();
+        Snippet2<Throwable, Runnable> outerSnippet = (p, a, supErr, supReset) ->
+                outerFailed.add(supErr.get().getMessage());
+        Snippet2<Throwable, Runnable> innerSnippet = (p, a, supErr, supReset) -> {
+            throw new IllegalStateException("fallback boom");
+        };
+
+        Owner root = Signal.createRoot(r -> Dom.mountBoundary(
+                host,
+                anchor,
+                (p, a) -> Dom.mountBoundary(
+                        p,
+                        a,
+                        (p2, a2) -> {
+                            throw new IllegalStateException("inner boom");
+                        },
+                        (err, reset) -> {},
+                        innerSnippet),
+                null,
+                outerSnippet
+        ));
+        Dom.flush();
+
+        assertEquals(List.of("fallback boom"), outerFailed,
+                "error inside inner failed snippet propagates to parent boundary without looping");
+        root.dispose();
+        Dom.flush();
+    }
+
+    private static void testSignalCreateSubscriberRefcountUpdateAndDeferredStop() {
+        resetRuntime();
+        AtomicInteger starts = new AtomicInteger();
+        AtomicInteger stops = new AtomicInteger();
+        AtomicReference<Runnable> updateRef = new AtomicReference<>();
+
+        Runnable subscribe = Signal.createSubscriber(update -> {
+            starts.incrementAndGet();
+            updateRef.set(update);
+            return stops::incrementAndGet;
+        });
+
+        // Untracked read must not start the external subscription.
+        subscribe.run();
+        assertEquals(0, starts.get(), "untracked read does not start subscription");
+
+        State<Boolean> show = Signal.state(true);
+        AtomicInteger runs = new AtomicInteger();
+        Effect effect = Signal.renderEffect(() -> {
+            if (Boolean.TRUE.equals(show.get())) {
+                subscribe.run();
+                runs.incrementAndGet();
+            }
+        });
+        assertEquals(1, starts.get(), "starts on first tracked read");
+        assertEquals(1, runs.get(), "effect initial run");
+        assertTrue(updateRef.get() != null, "update callback supplied to start");
+
+        updateRef.get().run();
+        assertEquals(2, runs.get(), "external update bumps version and re-runs effect");
+        assertEquals(1, starts.get(), "update does not restart subscription");
+        assertEquals(0, stops.get(), "still active");
+
+        show.set(false);
+        assertEquals(2, runs.get(), "effect re-runs when branch turns off");
+        assertEquals(1, stops.get(), "stop runs when last observer leaves");
+
+        show.set(true);
+        assertEquals(2, starts.get(), "restarts on next tracked read");
+        assertEquals(3, runs.get(), "effect re-ran on show true");
+
+        AtomicInteger runs2 = new AtomicInteger();
+        AtomicReference<Effect> replacement = new AtomicReference<>();
+        Signal.batch(() -> {
+            effect.dispose();
+            replacement.set(Signal.renderEffect(() -> {
+                subscribe.run();
+                runs2.incrementAndGet();
+            }));
+            assertEquals(1, stops.get(), "stop deferred while batch re-tracks");
+        });
+        assertEquals(2, starts.get(), "deferred stop avoids transient restart churn");
+        assertEquals(1, stops.get(), "no extra stop for transient detach");
+        assertEquals(1, runs2.get(), "replacement effect ran");
+        replacement.get().dispose();
+        assertEquals(2, stops.get(), "stop runs after replacement disposed");
+    }
+
+    private static void testResourceTelemetryReloadStaleCancellationAndErrorUnwrap() {
+        resetRuntime();
+        CompletableFuture<String>[] current = new CompletableFuture[1];
+        Resource<String> resource = new Resource<>(() -> current[0]);
+
+        assertTrue(!resource.loading(), "initially not loading");
+        assertEquals(null, resource.data(), "initially no data");
+        assertEquals(null, resource.error(), "initially no error");
+
+        current[0] = new CompletableFuture<>();
+        CompletableFuture<String> first = current[0];
+        resource.reload();
+        assertTrue(resource.loading(), "reload marks loading");
+        first.complete("one");
+        assertTrue(!resource.loading(), "completion clears loading");
+        assertEquals("one", resource.data(), "data updated");
+        assertEquals(null, resource.error(), "no error on success");
+
+        // Stale request cancelled and ignored when superseded.
+        current[0] = new CompletableFuture<>();
+        CompletableFuture<String> stale = current[0];
+        resource.reload();
+        current[0] = new CompletableFuture<>();
+        CompletableFuture<String> fresh = current[0];
+        resource.reload();
+        assertTrue(stale.isCancelled(), "superseded in-flight future cancelled");
+        assertTrue(resource.loading(), "new request still loading");
+        assertTrue(!stale.complete("stale"), "cancelled stale future cannot complete");
+        fresh.complete("fresh");
+        assertEquals("fresh", resource.data(), "fresh result applied");
+        assertTrue(!resource.loading(), "loading cleared");
+
+        // Failure unwraps CompletionException and keeps previous data.
+        current[0] = new CompletableFuture<>();
+        resource.reload();
+        current[0].completeExceptionally(new IllegalStateException("boom"));
+        assertTrue(!resource.loading(), "error clears loading");
+        assertTrue(resource.error() instanceof IllegalStateException,
+                "error unwraps CompletionException: " + resource.error());
+        assertEquals("boom", resource.error().getMessage(), "error cause message");
+        assertEquals("fresh", resource.data(), "previous data preserved on error");
+
+        // Synchronous completed future clears error and loads immediately without pending state.
+        current[0] = CompletableFuture.completedFuture("sync");
+        resource.reload();
+        assertTrue(!resource.loading(), "completed future not loading");
+        assertEquals("sync", resource.data(), "sync completed data applied");
+        assertEquals(null, resource.error(), "reload clears error");
+
+        Resource<String> failing = new Resource<>(() -> {
+            throw new IllegalStateException("loader boom");
+        });
+        failing.reload();
+        assertTrue(!failing.loading(), "loader throw clears loading");
+        assertTrue(failing.error() instanceof IllegalStateException, "loader throw captured");
+        assertEquals("loader boom", failing.error().getMessage(), "loader error message");
+    }
+
+    // =========================================================================
     // Test Infrastructure: Recording Sink & Little-Endian Binary Command Decoder
     // =========================================================================
 
     private static RecordingSink resetRuntime() {
         RecordingSink sink = new RecordingSink();
         Dom.resetForTesting(sink);
+        App.clearDispatcher();
         return sink;
     }
 

@@ -136,12 +136,27 @@ public final class Effect implements ReactiveObserver {
         this.touchedDependencies = touched;
         ReactiveObserver prevObserver = ReactiveRuntime.swapObserver(this);
         Owner prevOwner = ReactiveRuntime.swapOwner(runOwner);
+        Throwable failure = null;
         try {
             fn.run();
+        } catch (Throwable t) {
+            failure = t;
         } finally {
             this.touchedDependencies = null;
             ReactiveRuntime.swapOwner(prevOwner);
             ReactiveRuntime.swapObserver(prevObserver);
+        }
+        if (failure != null) {
+            if (!runOwner.reportError(failure)) {
+                if (failure instanceof RuntimeException runtime) {
+                    throw runtime;
+                }
+                if (failure instanceof Error error) {
+                    throw error;
+                }
+                throw new RuntimeException(failure);
+            }
+            return;
         }
         pruneUntouchedDependencies(touched);
         hasRun = true;
