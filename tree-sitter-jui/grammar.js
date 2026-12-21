@@ -17,6 +17,9 @@ module.exports = grammar({
     $.raw_expression,
     $._each_iterable,
     $._paren_expression,
+    $._render_callee,
+    $._render_arg,
+    $._const_expr,
     $._script_raw_text,
     $._style_raw_text,
     $.text,
@@ -33,6 +36,9 @@ module.exports = grammar({
       $.if_block,
       $.each_block,
       $.key_block,
+      $.snippet_block,
+      $.render_tag,
+      $.const_tag,
       $.interpolation,
       $.comment,
       $.text,
@@ -218,6 +224,75 @@ module.exports = grammar({
 
     key_end: $ => seq(
       '{/key',
+      '}',
+    ),
+
+    snippet_block: $ => seq(
+      $.snippet_start,
+      repeat($._node),
+      $.snippet_end,
+    ),
+
+    snippet_start: $ => seq(
+      '{#snippet',
+      field('name', $.identifier),
+      '(',
+      optional(seq(
+        $.snippet_param,
+        repeat(seq(',', $.snippet_param)),
+        optional(','),
+      )),
+      ')',
+      '}',
+    ),
+
+    snippet_param: $ => seq(
+      field('type', $.type),
+      field('name', $.identifier),
+    ),
+
+    snippet_end: $ => seq(
+      '{/snippet',
+      '}',
+    ),
+
+    type: $ => seq(
+      $.identifier,
+      repeat(seq('.', $.identifier)),
+      optional($.type_arguments),
+      repeat(seq('[', ']')),
+    ),
+
+    type_arguments: $ => seq(
+      '<',
+      $.type,
+      repeat(seq(',', $.type)),
+      '>',
+    ),
+
+    render_tag: $ => seq(
+      '{@render',
+      field('callee', alias($._render_callee, $.raw_expression)),
+      optional($.optional_chain),
+      '(',
+      optional(seq(
+        field('argument', alias($._render_arg, $.raw_expression)),
+        repeat(seq(',', field('argument', alias($._render_arg, $.raw_expression)))),
+        optional(','),
+      )),
+      ')',
+      '}',
+    ),
+
+    optional_chain: _ => '?.',
+
+    const_tag: $ => seq(
+      '{@const',
+      field('type', $.type),
+      field('name', $.identifier),
+      '=',
+      field('expr', alias($._const_expr, $.raw_expression)),
+      optional(';'),
       '}',
     ),
 

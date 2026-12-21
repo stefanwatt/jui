@@ -7,6 +7,9 @@ enum TokenType {
     RAW_EXPRESSION,
     EACH_ITERABLE,
     PAREN_EXPRESSION,
+    RENDER_CALLEE,
+    RENDER_ARG,
+    CONST_EXPR,
     SCRIPT_RAW_TEXT,
     STYLE_RAW_TEXT,
     TEXT,
@@ -224,6 +227,36 @@ static bool scan_expression(TSLexer *lexer, enum TokenType mode) {
             break;
         }
 
+        // Render tag callee: stop before top-level invocation '(' or optional chain '?.'
+        if (mode == RENDER_CALLEE && brace_depth == 0 && paren_depth == 0 && bracket_depth == 0) {
+            if (c == '(') {
+                break;
+            }
+            if (c == '?') {
+                advance(lexer);
+                if (lexer->lookahead == '.') {
+                    return has_content;
+                }
+                has_content = true;
+                lexer->mark_end(lexer);
+                continue;
+            }
+        }
+
+        // Render arguments: stop before top-level ',' or ')' separating arguments
+        if (mode == RENDER_ARG && brace_depth == 0 && paren_depth == 0 && bracket_depth == 0) {
+            if (c == ',' || c == ')') {
+                break;
+            }
+        }
+
+        // Const tag expression: stop before optional top-level ';' terminating the tag
+        if (mode == CONST_EXPR && brace_depth == 0 && paren_depth == 0 && bracket_depth == 0) {
+            if (c == ';') {
+                break;
+            }
+        }
+
         // For each-block iterable: stop before keyword `as` at top level after whitespace
         if (mode == EACH_ITERABLE && has_content && preceded_by_ws &&
             brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 &&
@@ -379,6 +412,18 @@ bool tree_sitter_jui_external_scanner_scan(
 
     if (valid_symbols[PAREN_EXPRESSION]) {
         return scan_expression(lexer, PAREN_EXPRESSION);
+    }
+
+    if (valid_symbols[RENDER_CALLEE]) {
+        return scan_expression(lexer, RENDER_CALLEE);
+    }
+
+    if (valid_symbols[RENDER_ARG]) {
+        return scan_expression(lexer, RENDER_ARG);
+    }
+
+    if (valid_symbols[CONST_EXPR]) {
+        return scan_expression(lexer, CONST_EXPR);
     }
 
     if (valid_symbols[RAW_EXPRESSION]) {

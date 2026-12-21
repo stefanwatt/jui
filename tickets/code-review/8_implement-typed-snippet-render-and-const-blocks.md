@@ -60,3 +60,31 @@ Replace the rigid single-`<slot />` model with Svelte-5-style typed snippets (`{
 
 - Depends on #1 (E2E harness) and #2 (render effects).
 - Unblocks #11 (`<jui:boundary>` uses `{#snippet failed(Throwable err, Runnable reset)}`).
+
+## Notes
+
+Implemented typed snippets, render tags, and `@const` blocks end-to-end:
+
+- Runtime: added `Snippet0`..`Snippet4` functional interfaces and `Dom.mountRender`
+  (reactive snippet identity tracking with optional/null handling, clean dispose/remount,
+  and in-place reactive argument suppliers). Added runtime imports to compiler + shadow.
+- Grammar: added `snippet_block`/`snippet_param`/typed params, `render_tag` with optional `?.`
+  and comma-separated args, and `const_tag`; added scanner modes for callee/args/const expr;
+  regenerated parser and added corpus tests (`tree-sitter-jui/test/corpus/snippets.txt`).
+- Compiler: snippet blocks compile to typed `SnippetN<Boxed...>` lambdas with reactive
+  `__snip_x.get()` param reads, hoisted top-level snippets, implicit component child snippet
+  props (`.header(...)`) alongside `.children(...)`, `{@render}` anchors + `Dom.mountRender`
+  with reactive thunks/optional `?.`, and `{@const}` -> `Signal.derived` bindings inside all
+  block/branch/snippet/component-children scopes.
+- LSP: shadow projection for snippets (typed param locals with exact spans), render tags
+  (valid Java `.mount(...)` calls, `if (callee != null)` for `?.`), and `final ... = (expr);`
+  consts; diagnostics accept implicit child snippets as props; block completions added.
+- Tests: added RuntimeTest coverage, compiler tests, jui-lsp shadow/diagnostics/features tests,
+  and E2E test `inline_fixture_typed_snippets_render_and_const_blocks` covering reusable
+  `ListView` (`Snippet2<Task,Integer> row` + optional `Snippet0 header`), reactive item/index
+  updates without snippet remount, implicit child `{#snippet header()}` + body children, and
+  reactive `{@const}` inside `{#each}`.
+
+Verification: `(cd tree-sitter-jui && tree-sitter test && cargo test)` passed (17/17 corpus,
+4/4 Rust grammar tests); `./scripts/verify.sh` passed (RuntimeTest 33/33 and full Rust workspace
+test suite incl. E2E).

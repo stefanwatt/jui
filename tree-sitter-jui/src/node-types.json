@@ -30,6 +30,42 @@
     }
   },
   {
+    "type": "const_tag",
+    "named": true,
+    "fields": {
+      "expr": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "raw_expression",
+            "named": true
+          }
+        ]
+      },
+      "name": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "identifier",
+            "named": true
+          }
+        ]
+      },
+      "type": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "type",
+            "named": true
+          }
+        ]
+      }
+    }
+  },
+  {
     "type": "document",
     "named": true,
     "root": true,
@@ -40,6 +76,10 @@
       "types": [
         {
           "type": "comment",
+          "named": true
+        },
+        {
+          "type": "const_tag",
           "named": true
         },
         {
@@ -63,7 +103,15 @@
           "named": true
         },
         {
+          "type": "render_tag",
+          "named": true
+        },
+        {
           "type": "script_element",
+          "named": true
+        },
+        {
+          "type": "snippet_block",
           "named": true
         },
         {
@@ -87,6 +135,10 @@
       "types": [
         {
           "type": "comment",
+          "named": true
+        },
+        {
+          "type": "const_tag",
           "named": true
         },
         {
@@ -122,7 +174,15 @@
           "named": true
         },
         {
+          "type": "render_tag",
+          "named": true
+        },
+        {
           "type": "script_element",
+          "named": true
+        },
+        {
+          "type": "snippet_block",
           "named": true
         },
         {
@@ -200,6 +260,10 @@
           "named": true
         },
         {
+          "type": "const_tag",
+          "named": true
+        },
+        {
           "type": "each_block",
           "named": true
         },
@@ -224,11 +288,19 @@
           "named": true
         },
         {
+          "type": "render_tag",
+          "named": true
+        },
+        {
           "type": "script_element",
           "named": true
         },
         {
           "type": "self_closing_tag",
+          "named": true
+        },
+        {
+          "type": "snippet_block",
           "named": true
         },
         {
@@ -259,6 +331,10 @@
           "named": true
         },
         {
+          "type": "const_tag",
+          "named": true
+        },
+        {
           "type": "each_block",
           "named": true
         },
@@ -279,7 +355,15 @@
           "named": true
         },
         {
+          "type": "render_tag",
+          "named": true
+        },
+        {
           "type": "script_element",
+          "named": true
+        },
+        {
+          "type": "snippet_block",
           "named": true
         },
         {
@@ -317,6 +401,10 @@
           "named": true
         },
         {
+          "type": "const_tag",
+          "named": true
+        },
+        {
           "type": "each_block",
           "named": true
         },
@@ -337,7 +425,15 @@
           "named": true
         },
         {
+          "type": "render_tag",
+          "named": true
+        },
+        {
           "type": "script_element",
+          "named": true
+        },
+        {
+          "type": "snippet_block",
           "named": true
         },
         {
@@ -395,6 +491,10 @@
           "named": true
         },
         {
+          "type": "const_tag",
+          "named": true
+        },
+        {
           "type": "each_block",
           "named": true
         },
@@ -431,7 +531,15 @@
           "named": true
         },
         {
+          "type": "render_tag",
+          "named": true
+        },
+        {
           "type": "script_element",
+          "named": true
+        },
+        {
+          "type": "snippet_block",
           "named": true
         },
         {
@@ -494,6 +602,10 @@
           "named": true
         },
         {
+          "type": "const_tag",
+          "named": true
+        },
+        {
           "type": "each_block",
           "named": true
         },
@@ -522,7 +634,15 @@
           "named": true
         },
         {
+          "type": "render_tag",
+          "named": true
+        },
+        {
           "type": "script_element",
+          "named": true
+        },
+        {
+          "type": "snippet_block",
           "named": true
         },
         {
@@ -573,6 +693,42 @@
     }
   },
   {
+    "type": "render_tag",
+    "named": true,
+    "fields": {
+      "argument": {
+        "multiple": true,
+        "required": false,
+        "types": [
+          {
+            "type": "raw_expression",
+            "named": true
+          }
+        ]
+      },
+      "callee": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "raw_expression",
+            "named": true
+          }
+        ]
+      }
+    },
+    "children": {
+      "multiple": false,
+      "required": false,
+      "types": [
+        {
+          "type": "optional_chain",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
     "type": "script_element",
     "named": true,
     "fields": {},
@@ -616,6 +772,130 @@
       "types": [
         {
           "type": "attribute",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "snippet_block",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "comment",
+          "named": true
+        },
+        {
+          "type": "const_tag",
+          "named": true
+        },
+        {
+          "type": "each_block",
+          "named": true
+        },
+        {
+          "type": "element",
+          "named": true
+        },
+        {
+          "type": "if_block",
+          "named": true
+        },
+        {
+          "type": "interpolation",
+          "named": true
+        },
+        {
+          "type": "key_block",
+          "named": true
+        },
+        {
+          "type": "render_tag",
+          "named": true
+        },
+        {
+          "type": "script_element",
+          "named": true
+        },
+        {
+          "type": "snippet_block",
+          "named": true
+        },
+        {
+          "type": "snippet_end",
+          "named": true
+        },
+        {
+          "type": "snippet_start",
+          "named": true
+        },
+        {
+          "type": "style_element",
+          "named": true
+        },
+        {
+          "type": "text",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "snippet_end",
+    "named": true,
+    "fields": {}
+  },
+  {
+    "type": "snippet_param",
+    "named": true,
+    "fields": {
+      "name": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "identifier",
+            "named": true
+          }
+        ]
+      },
+      "type": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "type",
+            "named": true
+          }
+        ]
+      }
+    }
+  },
+  {
+    "type": "snippet_start",
+    "named": true,
+    "fields": {
+      "name": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "identifier",
+            "named": true
+          }
+        ]
+      }
+    },
+    "children": {
+      "multiple": true,
+      "required": false,
+      "types": [
+        {
+          "type": "snippet_param",
           "named": true
         }
       ]
@@ -676,6 +956,40 @@
     "fields": {}
   },
   {
+    "type": "type",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "identifier",
+          "named": true
+        },
+        {
+          "type": "type_arguments",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "type_arguments",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "type",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
     "type": "\"",
     "named": false
   },
@@ -696,7 +1010,15 @@
     "named": false
   },
   {
+    "type": ".",
+    "named": false
+  },
+  {
     "type": "/>",
+    "named": false
+  },
+  {
+    "type": ";",
     "named": false
   },
   {
@@ -724,6 +1046,14 @@
     "named": false
   },
   {
+    "type": "[",
+    "named": false
+  },
+  {
+    "type": "]",
+    "named": false
+  },
+  {
     "type": "as",
     "named": false
   },
@@ -746,6 +1076,10 @@
   {
     "type": "if",
     "named": false
+  },
+  {
+    "type": "optional_chain",
+    "named": true
   },
   {
     "type": "raw_expression",
@@ -784,6 +1118,10 @@
     "named": false
   },
   {
+    "type": "{#snippet",
+    "named": false
+  },
+  {
     "type": "{/each",
     "named": false
   },
@@ -796,7 +1134,19 @@
     "named": false
   },
   {
+    "type": "{/snippet",
+    "named": false
+  },
+  {
     "type": "{:else",
+    "named": false
+  },
+  {
+    "type": "{@const",
+    "named": false
+  },
+  {
+    "type": "{@render",
     "named": false
   },
   {

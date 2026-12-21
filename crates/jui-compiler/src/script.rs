@@ -891,6 +891,8 @@ fn target_state_field<'a>(
             if !is_shadowed(name, scopes)
                 && !env.plain_renames.contains_key(name)
                 && !env.each_vars.contains_key(name)
+                && !env.snippet_params.contains_key(name)
+                && !env.const_vars.contains_key(name)
                 && env.state_fields.contains(name)
             {
                 Some(name)
@@ -1313,6 +1315,12 @@ fn rewrite_node(
                 renamed.clone()
             } else if let Some(each_var) = env.each_vars.get(name) {
                 format!("{each_var}.get()")
+            } else if let Some(snippet_var) = env.snippet_vars.get(name) {
+                snippet_var.clone()
+            } else if let Some(snippet_param) = env.snippet_params.get(name) {
+                format!("{snippet_param}.get()")
+            } else if let Some(const_var) = env.const_vars.get(name) {
+                format!("{const_var}.get()")
             } else if env.state_fields.contains(name)
                 || env.derived_fields.contains(name)
                 || env.prop_fields.contains(name)

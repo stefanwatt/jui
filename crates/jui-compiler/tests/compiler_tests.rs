@@ -615,3 +615,115 @@ fn scopes_focus_pseudo_class_selectors() {
         "input.jui-abcdef:focus"
     );
 }
+
+#[test]
+fn compiles_typed_snippets_render_tags_and_const_tags() {
+    let src = r#"
+<script>
+    package demo;
+    import java.util.List;
+
+    Snippet2<Task, Integer> rowProp = $prop();
+    Snippet0 header = $prop(null);
+    List<Task> items = $prop();
+    int count = $state(0);
+</script>
+
+{#snippet row(Task task, int idx)}
+    {@const var label = task.title().toUpperCase()}
+    {@const int doubled = count * 2;}
+    <div class="row">
+        <span>{idx}</span>
+        <span>{task.title()}</span>
+        <span>{label}</span>
+        <span>{doubled}</span>
+    </div>
+{/snippet}
+
+<div>
+    {@render header?.()}
+    <ListView row={row} />
+</div>
+
+<Card>
+    {#snippet header()}
+        <h2>Header</h2>
+    {/snippet}
+    <p>Body</p>
+</Card>
+
+{#each items as item, i (item.id())}
+    {@const var upper = item.title().toUpperCase()}
+    {@render rowProp(item, i)}
+    <p>{upper}</p>
+{/each}
+"#;
+    let out = compile_component("SnippetDemo", src).expect("snippet syntax should compile");
+    let java = &out.java_source;
+
+    // Runtime imports for typed snippets.
+    assert!(java.contains("import dev.jui.component.Snippet0;"), "{java}");
+    assert!(java.contains("import dev.jui.component.Snippet2;"), "{java}");
+
+    // Snippet block lambda with boxed primitive param + reactive param reads.
+    assert!(
+        java.contains("Snippet2<Task, Integer> __snippet_row = "),
+        "missing snippet declaration:\n{java}"
+    );
+    assert!(java.contains("__snip_task.get().title()"), "param read not rewritten:\n{java}");
+    assert!(java.contains("__snip_idx.get()"), "primitive param read not rewritten:\n{java}");
+
+    // `{@const}` emits reactive derived and rewrites reads in the block.
+    assert!(
+        java.contains("var __const_label = Signal.derived(() -> (__snip_task.get().title().toUpperCase()));"),
+        "missing var const:\n{java}"
+    );
+    assert!(
+        java.contains("Derived<Integer> __const_doubled = Signal.derived(() -> (this.count.get() * 2));"),
+        "missing typed const:\n{java}"
+    );
+    assert!(java.contains("__const_label.get()"), "const read not rewritten:\n{java}");
+    assert!(java.contains("__const_doubled.get()"), "typed const read not rewritten:\n{java}");
+
+    // Render tags: reactive callee, optional flag, thunked args, and no remount on arg updates.
+    assert!(java.contains("Dom.mountRender("), "missing mountRender:\n{java}");
+    assert!(java.contains("() -> (this.header.get()),"), "optional render callee:\n{java}");
+    assert!(java.contains("true,"), "optional `?.` flag:\n{java}");
+    assert!(java.contains("() -> (__each_item.get())"), "reactive arg thunk:\n{java}");
+    assert!(java.contains("() -> (__each_i.get())"), "reactive index thunk:\n{java}");
+    assert!(java.contains("false,"), "required render flag:\n{java}");
+
+    // Top-level snippet is passable as a prop.
+    assert!(java.contains(".row(() -> (__snippet_row))"), "snippet prop pass:\n{java}");
+
+    // Implicit component snippet prop + regular body children.
+    assert!(java.contains(".header((__sp_"), "implicit snippet prop:\n{java}");
+    assert!(java.contains(".children((__slot_p_"), "body children slot:\n{java}");
+
+    // Const inside {#each} uses each item supplier.
+    assert!(
+        java.contains("var __const_upper = Signal.derived(() -> (__each_item.get().title().toUpperCase()));"),
+        "missing each const:\n{java}"
+    );
+}
+
+
+#[test]
+fn hoists_top_level_snippets_for_forward_prop_references() {
+    let src = r#"
+<script>
+    package demo;
+    import java.util.List;
+    List<Task> items = $prop();
+</script>
+<ListView items={items} row={row} />
+{#snippet row(Task task, Integer idx)}
+    <span>{idx}: {task.title()}</span>
+{/snippet}
+"#;
+    let out = compile_component("ForwardSnippet", src).expect("forward snippet ref should compile");
+    let java = &out.java_source;
+    let decl = java.find("Snippet2<Task, Integer> __snippet_row = ").expect("snippet hoisted");
+    let usage = java.find(".row(() -> (__snippet_row))").expect("snippet prop usage");
+    assert!(decl < usage, "snippet declaration must precede prop usage:\n{java}");
+}
