@@ -1,8 +1,9 @@
 //! Document analysis, Tree-sitter cursor context detection, and sibling `.jui` component indexing.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use jui_compiler::ast::{EachBlockNode, ElementNode, MarkupNode, ParsedDocument, PropField, ScriptIr};
 use tree_sitter::{Node, Parser};
@@ -24,6 +25,7 @@ pub struct CssClassDef {
 pub struct SiblingComponent {
     pub name: String,
     pub uri: String,
+    pub package_name: Option<String>,
     pub props: Vec<PropField>,
 }
 
@@ -211,65 +213,231 @@ impl DocumentState {
     }
 }
 
-/// Discovers sibling `.jui` components in the same directory as `doc`, using open buffer
-/// contents when available so edits to `TodoRow.jui` reflect immediately in `App.jui`.
-pub fn load_sibling_components(
+const IGNORED_PROJECT_DIRS: &[&str] = &[".jui-build", "target", ".git", "node_modules"];
+
+fn is_ignored_project_dir(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| IGNORED_PROJECT_DIRS.contains(&name))
+}
+
+fn dir_has_jui_or_java(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("jui" | "java")
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Walks up from `doc_path`'s parent directory to locate the JUI project root,
+/// bounded by the nearest ancestor containing `Cargo.toml` or `.git`.
+pub fn find_project_root(doc_path: Option<&Path>) -> Option<PathBuf> {
+    let raw_path = doc_path?;
+    let abs_doc_path: Cow<'_, Path> = if raw_path.is_relative() {
+        match std::env::current_dir() {
+            Ok(cwd) => Cow::Owned(cwd.join(raw_path)),
+            Err(_) => Cow::Borrowed(raw_path),
+        }
+    } else {
+        Cow::Borrowed(raw_path)
+    };
+
+    let raw_dir = abs_doc_path.parent()?;
+    let doc_dir = if raw_dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_dir
+    };
+
+    let mut repo_boundary: Option<PathBuf> = None;
+    let mut boundary_cur = Some(doc_dir);
+    while let Some(dir) = boundary_cur {
+        if dir.join("Cargo.toml").is_file() || dir.join(".git").exists() {
+            repo_boundary = Some(dir.to_path_buf());
+            break;
+        }
+        boundary_cur = dir.parent();
+    }
+
+    let mut project_root = doc_dir.to_path_buf();
+    if repo_boundary.as_deref() == Some(doc_dir) {
+        return Some(project_root);
+    }
+
+    let mut cur = doc_dir.parent();
+    while let Some(dir) = cur {
+        if repo_boundary.as_deref() == Some(dir) {
+            if dir_has_jui_or_java(dir) {
+                project_root = dir.to_path_buf();
+            }
+            break;
+        }
+        if dir_has_jui_or_java(dir) {
+            project_root = dir.to_path_buf();
+        } else if repo_boundary.is_none() {
+            break;
+        }
+        cur = dir.parent();
+    }
+
+    Some(project_root)
+}
+
+/// Recursively collects `(jui_files, java_files)` under `root`, skipping build and VCS directories.
+pub fn collect_project_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut jui_files = Vec::new();
+    let mut java_files = Vec::new();
+    collect_project_files_rec(root, &mut jui_files, &mut java_files);
+    jui_files.sort();
+    java_files.sort();
+    (jui_files, java_files)
+}
+
+fn collect_project_files_rec(
+    dir: &Path,
+    jui_files: &mut Vec<PathBuf>,
+    java_files: &mut Vec<PathBuf>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if !is_ignored_project_dir(&path) {
+                collect_project_files_rec(&path, jui_files, java_files);
+            }
+        } else if path.is_file() {
+            match path.extension().and_then(|e| e.to_str()) {
+                Some("jui") => jui_files.push(path),
+                Some("java") => java_files.push(path),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Discovers all `.jui` components in the project (excluding `doc`), using open buffer
+/// contents when available so edits reflect immediately.
+pub fn load_all_project_components(
     doc: &DocumentState,
     open_docs: &HashMap<String, DocumentState>,
 ) -> Vec<SiblingComponent> {
-    let Some(path) = &doc.path else {
-        return Vec::new();
-    };
-    let Some(dir) = path.parent() else {
-        return Vec::new();
-    };
-
-    let Ok(entries) = fs::read_dir(dir) else {
+    let Some(root) = find_project_root(doc.path.as_deref())
+        .or_else(|| doc.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)))
+    else {
         return Vec::new();
     };
 
-    let mut siblings = Vec::new();
-    for entry in entries.flatten() {
-        let entry_path = entry.path();
-        if entry_path.extension().and_then(|e| e.to_str()) != Some("jui") {
-            continue;
-        }
+    let (jui_files, _) = collect_project_files(&root);
+    let mut components = Vec::new();
+    for entry_path in jui_files {
         let Some(stem) = entry_path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if stem == doc.component_name {
+
+        let uri = path_to_uri(&entry_path);
+        if uri == doc.uri || doc.path.as_deref() == Some(entry_path.as_path()) {
             continue;
         }
 
-        let uri = path_to_uri(&entry_path);
-        let props = if let Some(open) = open_docs.get(&uri) {
-            open.script_ir.props.clone()
+        let (package_name, props) = if let Some(open) = open_docs.get(&uri) {
+            (
+                open.script_ir.package_name.clone(),
+                open.script_ir.props.clone(),
+            )
         } else if let Ok(src) = fs::read_to_string(&entry_path) {
-            parse_props_only(&src)
+            parse_package_and_props(&src)
         } else {
-            Vec::new()
+            (None, Vec::new())
         };
 
-        siblings.push(SiblingComponent {
+        if package_name == doc.script_ir.package_name && stem == doc.component_name {
+            continue;
+        }
+
+        components.push(SiblingComponent {
             name: stem.to_string(),
             uri,
+            package_name,
             props,
         });
     }
 
-    siblings.sort_by(|a, b| a.name.cmp(&b.name));
-    siblings
+    components.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.uri.cmp(&b.uri)));
+    components
 }
 
-fn parse_props_only(source: &str) -> Vec<PropField> {
+/// Discovers `.jui` components in scope for `doc` (same package or explicitly/wildcard imported),
+/// using open buffer contents when available so edits to `TodoRow.jui` reflect immediately in `App.jui`.
+pub fn load_sibling_components(
+    doc: &DocumentState,
+    open_docs: &HashMap<String, DocumentState>,
+) -> Vec<SiblingComponent> {
+    load_all_project_components(doc, open_docs)
+        .into_iter()
+        .filter(|comp| is_component_in_scope(comp, doc))
+        .collect()
+}
+
+fn is_component_in_scope(comp: &SiblingComponent, doc: &DocumentState) -> bool {
+    if comp.package_name == doc.script_ir.package_name {
+        return true;
+    }
+    let Some(comp_pkg) = comp.package_name.as_deref() else {
+        return false;
+    };
+    doc.script_ir.imports.iter().any(|raw_import| {
+        let Some((imp_pkg, imp_name)) = parse_java_import(raw_import) else {
+            return false;
+        };
+        imp_pkg == comp_pkg && (imp_name == "*" || imp_name == comp.name)
+    })
+}
+
+fn parse_java_import(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = raw.trim().strip_prefix("import")?.trim();
+    if trimmed.starts_with("static")
+        && trimmed
+            .as_bytes()
+            .get("static".len())
+            .is_some_and(|b| b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let path = trimmed.strip_suffix(';').unwrap_or(trimmed).trim();
+    let (pkg, name) = path.rsplit_once('.')?;
+    let pkg = pkg.trim();
+    let name = name.trim();
+    if pkg.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some((pkg, name))
+}
+
+fn parse_package_and_props(source: &str) -> (Option<String>, Vec<PropField>) {
     if let Ok(doc) = jui_compiler::parser::parse_jui(source) {
         if let Some(raw) = &doc.script {
             if let Ok(ir) = jui_compiler::script::parse_script(&raw.text, raw.start_line) {
-                return ir.props;
+                return (ir.package_name, ir.props);
             }
         }
+    } else if let Some((script_text, start_line)) = extract_tag_body_fallback(source, "script") {
+        if let Ok(ir) = jui_compiler::script::parse_script(&script_text, start_line) {
+            return (ir.package_name, ir.props);
+        }
     }
-    Vec::new()
+    (None, Vec::new())
 }
 
 fn classify_from_ts_node(leaf: Node<'_>, text: &str, byte_offset: usize) -> Option<CursorContext> {
@@ -590,4 +758,107 @@ fn extract_css_classes(styles: &[jui_compiler::ast::RawBlock]) -> Vec<CssClassDe
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "jui-lsp-analysis-test-{}-{label}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn find_project_root_and_collect_files_multi_package() {
+        let guard = TempDirGuard::new("multi_pkg");
+        let repo = &guard.0;
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let proj = repo.join("examples/counter");
+        fs::create_dir_all(proj.join("components")).unwrap();
+        fs::create_dir_all(proj.join("model")).unwrap();
+        fs::create_dir_all(proj.join(".jui-build/src")).unwrap();
+        fs::create_dir_all(proj.join("target")).unwrap();
+
+        let app = proj.join("App.jui");
+        let row = proj.join("components/TodoRow.jui");
+        let task = proj.join("model/Task.java");
+        fs::write(&app, "<script>\npackage counter;\n</script>\n<div />").unwrap();
+        fs::write(&row, "<script>\npackage counter.components;\n</script>\n<div />").unwrap();
+        fs::write(&task, "package counter.model;\npublic class Task {}").unwrap();
+        fs::write(proj.join(".jui-build/src/App.java"), "class App {}").unwrap();
+        fs::write(proj.join("target/Ignored.java"), "class Ignored {}").unwrap();
+
+        assert_eq!(find_project_root(Some(&app)).as_deref(), Some(proj.as_path()));
+        assert_eq!(find_project_root(Some(&row)).as_deref(), Some(proj.as_path()));
+        assert_eq!(find_project_root(Some(&task)).as_deref(), Some(proj.as_path()));
+
+        let (jui_files, java_files) = collect_project_files(&proj);
+        assert_eq!(jui_files, vec![app, row]);
+        assert_eq!(java_files, vec![task]);
+    }
+
+    #[test]
+    fn package_aware_sibling_component_resolution() {
+        let guard = TempDirGuard::new("pkg_scope");
+        let proj = &guard.0;
+        fs::create_dir_all(proj.join(".git")).unwrap();
+        fs::create_dir_all(proj.join("components")).unwrap();
+        fs::create_dir_all(proj.join("widgets")).unwrap();
+
+        let app_path = proj.join("App.jui");
+        let same_pkg_path = proj.join("Header.jui");
+        let explicit_import_path = proj.join("components/TodoRow.jui");
+        let wildcard_import_path = proj.join("widgets/Badge.jui");
+        let unimported_path = proj.join("components/SecretModal.jui");
+
+        let app_src = "<script>\npackage counter;\nimport counter.components.TodoRow;\nimport counter.widgets.*;\n</script>\n<div />";
+        fs::write(&app_path, app_src).unwrap();
+        fs::write(
+            &same_pkg_path,
+            "<script>\npackage counter;\nString title = $prop();\n</script>\n<div />",
+        )
+        .unwrap();
+        fs::write(
+            &explicit_import_path,
+            "<script>\npackage counter.components;\nboolean done = $prop();\n</script>\n<div />",
+        )
+        .unwrap();
+        fs::write(
+            &wildcard_import_path,
+            "<script>\npackage counter.widgets;\nString label = $prop();\n</script>\n<div />",
+        )
+        .unwrap();
+        fs::write(
+            &unimported_path,
+            "<script>\npackage counter.components;\n</script>\n<div />",
+        )
+        .unwrap();
+
+        let doc = DocumentState::new(path_to_uri(&app_path), Some(app_path), app_src.to_string(), 1);
+        let open_docs = HashMap::new();
+
+        let all = load_all_project_components(&doc, &open_docs);
+        assert_eq!(all.len(), 4);
+
+        let in_scope = load_sibling_components(&doc, &open_docs);
+        let names: Vec<&str> = in_scope.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["Badge", "Header", "TodoRow"]);
+        assert_eq!(in_scope[0].package_name.as_deref(), Some("counter.widgets"));
+        assert_eq!(in_scope[1].package_name.as_deref(), Some("counter"));
+        assert_eq!(in_scope[2].package_name.as_deref(), Some("counter.components"));
+    }
 }

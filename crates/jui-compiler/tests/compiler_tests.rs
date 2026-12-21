@@ -11,21 +11,25 @@ fn compiles_example_app_jui() {
     let out = compile_file(&path).expect("App.jui should compile cleanly");
 
     assert_eq!(out.component_name, "App");
-    assert_eq!(out.package_name, None);
+    assert_eq!(out.package_name.as_deref(), Some("counter"));
     let scope = out.scope_class.as_ref().expect("App.jui has <style>");
     assert!(scope.starts_with("jui-"));
     assert_eq!(scope.len(), 10);
 
     let java = &out.java_source;
-    // Class & runtime imports
+    // Package, class & imports
+    assert!(java.contains("package counter;"));
     assert!(java.contains("public class App implements Component"));
+    assert!(java.contains("import counter.components.TodoRow;"));
+    assert!(java.contains("import counter.model.Task;"));
     assert!(java.contains("import java.util.List;"));
     assert!(java.contains("import java.util.ArrayList;"));
 
     // State & derived fields + constructors
     assert!(java.contains("private final State<Integer> count;"));
     assert!(java.contains("private final State<String> draft;"));
-    assert!(java.contains("private final State<List<String>> items;"));
+    assert!(java.contains("private final State<List<Task>> items;"));
+    assert!(java.contains("int nextId = 4;"));
     assert!(java.contains("private final Derived<Integer> doubled;"));
     assert!(java.contains("private final Derived<Boolean> isEmpty;"));
     assert!(java.contains("public App() {"));
@@ -42,10 +46,12 @@ fn compiles_example_app_jui() {
     // Methods rewritten properly
     assert!(java.contains("if (this.draft.get() == null || this.draft.get().isBlank()) return;"));
     assert!(java.contains("var next = new ArrayList<>(this.items.get());"));
+    assert!(java.contains("next.add(new Task(nextId++, this.draft.get().trim(), false));"));
     assert!(java.contains("this.items.set(next);"));
     assert!(java.contains("this.draft.set(\"\");"));
-    assert!(java.contains("if (index < 0 || index >= this.items.get().size()) return;"));
-    assert!(java.contains("next.remove(index);"));
+    assert!(java.contains("for (Task task : this.items.get())"));
+    assert!(java.contains("next.add(task.id() == id ? task.toggle() : task);"));
+    assert!(java.contains("if (task.id() != id)"));
 
     // Event handlers
     assert!(java.contains(".onClick(() -> this.count.update(__v -> __v + 1));"));
@@ -64,8 +70,9 @@ fn compiles_example_app_jui() {
     assert!(java.contains("Dom.mountEach("));
     assert!(java.contains("new TodoRow(new TodoRow.Props()"));
     assert!(java.contains(".index(() -> (__each_i.get()))"));
-    assert!(java.contains(".label(() -> (__each_item.get()))"));
-    assert!(java.contains(".onRemove(() -> removeItem(__each_i.get()))"));
+    assert!(java.contains(".task(() -> (__each_task.get()))"));
+    assert!(java.contains(".onToggle(() -> toggleItem(__each_task.get().id()))"));
+    assert!(java.contains(".onRemove(() -> removeItem(__each_task.get().id()))"));
 
     // Scoped styles
     assert!(java.contains("private static boolean __stylesRegistered = false;"));
@@ -80,34 +87,45 @@ fn compiles_example_app_jui() {
 
 #[test]
 fn compiles_example_todo_row_jui() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/counter/TodoRow.jui");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/counter/components/TodoRow.jui");
     let out = compile_file(&path).expect("TodoRow.jui should compile cleanly");
 
     assert_eq!(out.component_name, "TodoRow");
+    assert_eq!(out.package_name.as_deref(), Some("counter.components"));
     let scope = out.scope_class.as_ref().expect("TodoRow.jui has <style>");
     let java = &out.java_source;
+
+    assert!(java.contains("package counter.components;"));
+    assert!(java.contains("import counter.model.Task;"));
 
     // Props builder overloads
     assert!(java.contains("public Props index(Supplier<Integer> supplier)"));
     assert!(java.contains("public Props index(Integer value)"));
-    assert!(java.contains("public Props label(Supplier<String> supplier)"));
-    assert!(java.contains("public Props label(String value)"));
+    assert!(java.contains("public Props task(Supplier<Task> supplier)"));
+    assert!(java.contains("public Props task(Task value)"));
+    assert!(java.contains("public Props onToggle(Supplier<Runnable> supplier)"));
+    assert!(java.contains("public Props onToggle(Runnable value)"));
     assert!(java.contains("public Props onRemove(Supplier<Runnable> supplier)"));
     assert!(java.contains("public Props onRemove(Runnable value)"));
     assert!(java.contains("public Props children(Slot children)"));
 
     // Required vs default prop initialization
     assert!(java.contains("Objects.requireNonNull(__props.index"));
-    assert!(java.contains("Objects.requireNonNull(__props.label"));
+    assert!(java.contains("Objects.requireNonNull(__props.task"));
+    assert!(java.contains("if (__props.onToggle != null)"));
+    assert!(java.contains("this.onToggle = () -> { return () -> {}; };"));
     assert!(java.contains("if (__props.onRemove != null)"));
     assert!(java.contains("this.onRemove = () -> { return () -> {}; };"));
 
     // Interpolations and Runnable prop onclick
+    assert!(java.contains("this.task.get().statusBadge()"));
     assert!(java.contains("this.index.get() + 1"));
-    assert!(java.contains("this.label.get()"));
+    assert!(java.contains("this.task.get().title()"));
+    assert!(java.contains("Runnable __cb = this.onToggle.get(); if (__cb != null) __cb.run();"));
     assert!(java.contains("Runnable __cb = this.onRemove.get(); if (__cb != null) __cb.run();"));
 
     // Scoped CSS
+    assert!(java.contains(&format!("Dom.registerCssRule(\".toggle-btn.{scope}:hover\"")));
     assert!(java.contains(&format!("Dom.registerCssRule(\".remove-btn.{scope}:hover\"")));
 }
 
@@ -287,11 +305,12 @@ fn scopes_css_selectors_accurately() {
 }
 
 #[test]
-fn compiles_dynamic_class_onkeydown_bare_onclick_and_component_children() {
+fn compiles_dynamic_class_onkeydown_event_handlers_and_component_children() {
     let src = r#"
 <script>
     boolean active = $state(false);
     int clicks = $state(0);
+    Runnable handler = () -> clicks++;
 
     void onEnter(KeyEvent e) {
         if ("enter".equals(e.key())) {
@@ -302,7 +321,9 @@ fn compiles_dynamic_class_onkeydown_bare_onclick_and_component_children() {
 
 <div class={active ? "box active" : "box"}>
     <input onkeydown={onEnter} />
-    <button onclick={clicks++}>Bump</button>
+    <button onclick={handler}>Bump</button>
+    <button onclick={foo::bar}>Ref</button>
+    <button onclick={foo.runnableField}>Field</button>
     <Card title="Hello">
         <p>Inside slot: {clicks}</p>
     </Card>
@@ -322,7 +343,9 @@ fn compiles_dynamic_class_onkeydown_bare_onclick_and_component_children() {
         "Signal.effect(() -> __el_1.setClass(String.valueOf(this.active.get() ? \"box active\" : \"box\") + \" {scope}\"));"
     )));
     assert!(java.contains(".onKeyDown(this::onEnter);"));
-    assert!(java.contains(".onClick(() -> { this.clicks.update(__v -> __v + 1); });"));
+    assert!(java.contains(".onClick(handler);"));
+    assert!(java.contains(".onClick(foo::bar);"));
+    assert!(java.contains(".onClick(foo.runnableField);"));
     assert!(java.contains("new Card(new Card.Props()"));
     assert!(java.contains(".title(\"Hello\")"));
     assert!(java.contains(".children((__slot_p_"));

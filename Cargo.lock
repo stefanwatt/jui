@@ -2662,7 +2662,6 @@ name = "jui-lsp"
 version = "0.1.0"
 dependencies = [
  "jui-compiler",
- "serde",
  "serde_json",
  "tree-sitter",
  "tree-sitter-jui",

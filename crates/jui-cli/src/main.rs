@@ -254,11 +254,12 @@ fn cmd_run(raw_args: &[String]) -> Result<(), String> {
     fs::create_dir_all(&classes_dir)
         .map_err(|e| format!("Failed to create {}: {e}", classes_dir.display()))?;
 
-    // 1. Compile all .jui files in proj_dir
+    // 1. Compile all .jui files in proj_dir and collect plain .java files
     let compiled = compile_input_to_dir(&proj_dir, &src_dir)?;
     if compiled.is_empty() {
         return Err(format!("No .jui files found in {}", proj_dir.display()));
     }
+    let java_files = collect_java_files(&proj_dir)?;
 
     // Determine entry component
     let entry_output = select_entry_component(&compiled, requested_entry.as_deref())?;
@@ -304,6 +305,9 @@ public final class JuiEntrypoint {{\n\
         .arg("-d")
         .arg(&classes_dir);
     for (_, java_path, _) in &compiled {
+        javac_cmd.arg(java_path);
+    }
+    for java_path in &java_files {
         javac_cmd.arg(java_path);
     }
     javac_cmd.arg(&entrypoint_path);
@@ -375,7 +379,7 @@ fn cmd_dev(raw_args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("Failed to create {}: {e}", dev_build_root.display()))?;
 
     let mut generation: u64 = 1;
-    let mut last_snapshot = snapshot_jui_files(&proj_dir)?;
+    let mut last_snapshot = snapshot_project_files(&proj_dir)?;
     let initial_build = build_dev_generation(
         &proj_dir,
         requested_entry.as_deref(),
@@ -419,7 +423,7 @@ fn cmd_dev(raw_args: &[String]) -> Result<(), String> {
         .ok_or_else(|| "Failed to open stdin pipe to DevRunner".to_string())?;
 
     println!(
-        "[jui dev] watching {} for .jui changes (close window or Ctrl+C to exit)",
+        "[jui dev] watching {} for .jui/.java changes (close window or Ctrl+C to exit)",
         proj_dir.display()
     );
 
@@ -439,7 +443,7 @@ fn cmd_dev(raw_args: &[String]) -> Result<(), String> {
 
         thread::sleep(Duration::from_millis(150));
 
-        let next_snapshot = match snapshot_jui_files(&proj_dir) {
+        let next_snapshot = match snapshot_project_files(&proj_dir) {
             Ok(s) => s,
             Err(_) => continue,
         };
@@ -450,7 +454,7 @@ fn cmd_dev(raw_args: &[String]) -> Result<(), String> {
 
         // Small debounce so rapid multi-file saves settle into one rebuild.
         thread::sleep(Duration::from_millis(40));
-        if let Ok(settled) = snapshot_jui_files(&proj_dir) {
+        if let Ok(settled) = snapshot_project_files(&proj_dir) {
             last_snapshot = settled;
         }
 
@@ -522,6 +526,7 @@ fn build_dev_generation(
     if compiled.is_empty() {
         return Err(format!("No .jui files found in {}", proj_dir.display()));
     }
+    let java_files = collect_java_files(proj_dir)?;
 
     let entry_output = select_entry_component(&compiled, requested_entry)?;
     let entry_fqn = match &entry_output.package_name {
@@ -537,6 +542,9 @@ fn build_dev_generation(
         .arg("-d")
         .arg(&classes_dir);
     for (_, java_path, _) in &compiled {
+        javac_cmd.arg(java_path);
+    }
+    for java_path in &java_files {
         javac_cmd.arg(java_path);
     }
 
@@ -589,9 +597,9 @@ fn prune_old_generations(dev_build_root: &Path, current_gen: u64) {
     }
 }
 
-/// Content-hashed snapshot of all `.jui` files under `proj_dir` (immune to atomic rename-on-save).
-fn snapshot_jui_files(proj_dir: &Path) -> Result<BTreeMap<PathBuf, u64>, String> {
-    let files = collect_jui_files(proj_dir)?;
+/// Content-hashed snapshot of all `.jui` and `.java` files under `proj_dir` (immune to atomic rename-on-save).
+fn snapshot_project_files(proj_dir: &Path) -> Result<BTreeMap<PathBuf, u64>, String> {
+    let files = collect_files_by_extensions(proj_dir, &["jui", "java"])?;
     let mut map = BTreeMap::new();
     for path in files {
         if let Ok(bytes) = fs::read(&path) {
@@ -696,17 +704,39 @@ fn collect_jui_files(input: &Path) -> Result<Vec<PathBuf>, String> {
     if input.is_file() {
         return Ok(vec![input.to_path_buf()]);
     }
+    collect_files_by_extensions(input, &["jui"])
+}
+
+fn collect_java_files(input: &Path) -> Result<Vec<PathBuf>, String> {
+    if input.is_file() {
+        return if input.extension().and_then(|e| e.to_str()) == Some("java") {
+            Ok(vec![input.to_path_buf()])
+        } else {
+            Ok(Vec::new())
+        };
+    }
+    collect_files_by_extensions(input, &["java"])
+}
+
+fn collect_files_by_extensions(input: &Path, extensions: &[&str]) -> Result<Vec<PathBuf>, String> {
+    if input.is_file() {
+        let matches = input
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| extensions.contains(&ext));
+        return Ok(if matches { vec![input.to_path_buf()] } else { Vec::new() });
+    }
     if !input.is_dir() {
         return Err(format!("Input path `{}` does not exist", input.display()));
     }
 
     let mut files = Vec::new();
-    collect_jui_files_rec(input, &mut files)?;
+    collect_files_rec(input, extensions, &mut files)?;
     files.sort();
     Ok(files)
 }
 
-fn collect_jui_files_rec(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+fn collect_files_rec(dir: &Path, extensions: &[&str], out: &mut Vec<PathBuf>) -> Result<(), String> {
     let entries = fs::read_dir(dir)
         .map_err(|e| format!("Failed to read directory {}: {e}", dir.display()))?;
     for entry in entries {
@@ -717,8 +747,12 @@ fn collect_jui_files_rec(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Strin
             if matches!(name, ".jui-build" | "target" | ".git" | "node_modules") {
                 continue;
             }
-            collect_jui_files_rec(&path, out)?;
-        } else if path.extension().and_then(|e| e.to_str()) == Some("jui") {
+            collect_files_rec(&path, extensions, out)?;
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| extensions.contains(&ext))
+        {
             out.push(path);
         }
     }
@@ -948,15 +982,50 @@ mod tests {
     fn snapshot_detects_content_changes() {
         let dir = env::temp_dir().join("jui_cli_snapshot_test");
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(dir.join("model")).unwrap();
         let file = dir.join("App.jui");
+        let java_file = dir.join("model/Task.java");
         fs::write(&file, "<div>v1</div>").unwrap();
-        let s1 = snapshot_jui_files(&dir).unwrap();
-        let s2 = snapshot_jui_files(&dir).unwrap();
+        fs::write(&java_file, "public record Task(int id) {}").unwrap();
+
+        let s1 = snapshot_project_files(&dir).unwrap();
+        let s2 = snapshot_project_files(&dir).unwrap();
         assert_eq!(s1, s2);
+
         fs::write(&file, "<div>v2</div>").unwrap();
-        let s3 = snapshot_jui_files(&dir).unwrap();
+        let s3 = snapshot_project_files(&dir).unwrap();
         assert_ne!(s1, s3);
+
+        fs::write(&java_file, "public record Task(int id, String title) {}").unwrap();
+        let s4 = snapshot_project_files(&dir).unwrap();
+        assert_ne!(s3, s4);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collects_java_files_and_skips_build_dirs() {
+        let dir = env::temp_dir().join("jui_cli_collect_java_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("model")).unwrap();
+        fs::create_dir_all(dir.join(".jui-build/src")).unwrap();
+        fs::create_dir_all(dir.join("target/classes")).unwrap();
+        fs::create_dir_all(dir.join(".git/hooks")).unwrap();
+        fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+
+        let task_java = dir.join("model/Task.java");
+        let root_java = dir.join("Helper.java");
+        fs::write(&task_java, "package model; public record Task() {}").unwrap();
+        fs::write(&root_java, "public class Helper {}").unwrap();
+        fs::write(dir.join("App.jui"), "<div />").unwrap();
+        fs::write(dir.join(".jui-build/src/App.java"), "class App {}").unwrap();
+        fs::write(dir.join("target/classes/Ignored.java"), "class Ignored {}").unwrap();
+        fs::write(dir.join(".git/hooks/Ignored.java"), "class Ignored {}").unwrap();
+        fs::write(dir.join("node_modules/pkg/Ignored.java"), "class Ignored {}").unwrap();
+
+        let found = collect_java_files(&dir).unwrap();
+        assert_eq!(found, vec![root_java, task_java]);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

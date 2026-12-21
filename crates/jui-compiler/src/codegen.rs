@@ -561,12 +561,9 @@ impl<'a> CodeGenerator<'a> {
             self.line(&format!(
                 "{el_var}.onClick(() -> {{ Runnable __cb = this.{trimmed}.get(); if (__cb != null) __cb.run(); }});"
             ));
-        } else if is_lambda_or_method_ref(trimmed) {
-            let rewritten = rewrite_expression(trimmed, env)?;
-            self.line(&format!("{el_var}.onClick({rewritten});"));
         } else {
             let rewritten = rewrite_expression(trimmed, env)?;
-            self.line(&format!("{el_var}.onClick(() -> {{ {rewritten}; }});"));
+            self.line(&format!("{el_var}.onClick({rewritten});"));
         }
         Ok(())
     }
@@ -591,12 +588,9 @@ impl<'a> CodeGenerator<'a> {
             self.line(&format!(
                 "{el_var}.{method}(__ev -> {{ var __cb = this.{trimmed}.get(); if (__cb != null) __cb.accept(__ev); }});"
             ));
-        } else if is_lambda_or_method_ref(trimmed) {
-            let rewritten = rewrite_expression(trimmed, env)?;
-            self.line(&format!("{el_var}.{method}({rewritten});"));
         } else {
             let rewritten = rewrite_expression(trimmed, env)?;
-            self.line(&format!("{el_var}.{method}(__ev -> {{ {rewritten}; }});"));
+            self.line(&format!("{el_var}.{method}({rewritten});"));
         }
         Ok(())
     }

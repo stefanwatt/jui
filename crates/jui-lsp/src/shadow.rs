@@ -1,0 +1,1032 @@
+//! Position-preserving Shadow `.java` projector for `.jui` single-file components.
+//!
+//! Projects a `.jui` file into a valid Java class so `jdtls` can provide real Java
+//! type-checking, hover documentation, dot-completions (`draft.`, `items.`, `task.`),
+//! JDK/project class completions, and go-to-definition into `.java` and `.jui` files.
+
+use tree_sitter::{Node, Parser};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpanMap {
+    pub jui_line: u32,    // 0-based
+    pub jui_col: u32,     // 0-based UTF-16/char col
+    pub shadow_line: u32, // 0-based
+    pub shadow_col: u32,  // 0-based
+    pub len: u32,         // length of mapped region on that line (UTF-16 units)
+}
+
+#[derive(Debug, Clone)]
+pub struct ShadowDoc {
+    pub component_name: String,
+    pub package_name: Option<String>,
+    pub java_source: String,
+    pub spans: Vec<SpanMap>,
+}
+
+impl ShadowDoc {
+    /// Maps a 0-based `(line, col)` in `.jui` to a 0-based `(line, col)` in `shadow.java_source`.
+    pub fn jui_to_shadow(&self, jui_line: u32, jui_col: u32) -> Option<(u32, u32)> {
+        let mut boundary_match: Option<(u32, u32)> = None;
+        for span in &self.spans {
+            if span.jui_line != jui_line {
+                continue;
+            }
+            let end = span.jui_col.saturating_add(span.len);
+            if jui_col >= span.jui_col && jui_col < end {
+                let offset = jui_col - span.jui_col;
+                return Some((span.shadow_line, span.shadow_col + offset));
+            }
+            if jui_col == end && boundary_match.is_none() {
+                boundary_match = Some((span.shadow_line, span.shadow_col + span.len));
+            }
+        }
+        boundary_match
+    }
+
+    /// Maps a 0-based `(line, col)` in `shadow.java_source` back to a 0-based `(line, col)` in `.jui`.
+    pub fn shadow_to_jui(&self, shadow_line: u32, shadow_col: u32) -> Option<(u32, u32)> {
+        let mut boundary_match: Option<(u32, u32)> = None;
+        for span in &self.spans {
+            if span.shadow_line != shadow_line {
+                continue;
+            }
+            let end = span.shadow_col.saturating_add(span.len);
+            if shadow_col >= span.shadow_col && shadow_col < end {
+                let offset = shadow_col - span.shadow_col;
+                return Some((span.jui_line, span.jui_col + offset));
+            }
+            if shadow_col == end && boundary_match.is_none() {
+                boundary_match = Some((span.jui_line, span.jui_col + span.len));
+            }
+        }
+        boundary_match
+    }
+}
+
+/// Builds a position-preserving shadow `.java` document for a `.jui` component.
+pub fn build_shadow_java(component_name: &str, jui_source: &str) -> ShadowDoc {
+    let line_index = LineIndex::new(jui_source);
+    let mut builder = ShadowBuilder::new();
+
+    // 1. Extract <script>...</script> resiliently (works even with syntax errors mid-edit).
+    let script_lines = extract_script_lines(jui_source, &line_index);
+
+    // 2. Split leading `package` and `import` declarations from the class body.
+    let mut package_name: Option<String> = None;
+    let mut package_line: Option<ScriptLine<'_>> = None;
+    let mut import_lines: Vec<ScriptLine<'_>> = Vec::new();
+    let mut body_start_idx = 0usize;
+    let mut in_block_comment = false;
+
+    for (idx, sl) in script_lines.iter().enumerate() {
+        let trimmed = sl.text.trim();
+        if in_block_comment {
+            if trimmed.contains("*/") {
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        if trimmed.starts_with("/*") {
+            if !trimmed.contains("*/") {
+                in_block_comment = true;
+            }
+            continue;
+        }
+        if let Some(pkg) = parse_package_decl(trimmed) {
+            package_name = Some(pkg);
+            package_line = Some(sl.clone());
+            body_start_idx = idx + 1;
+            continue;
+        }
+        if trimmed.starts_with("import ") && trimmed.ends_with(';') {
+            import_lines.push(sl.clone());
+            body_start_idx = idx + 1;
+            continue;
+        }
+        body_start_idx = idx;
+        break;
+    }
+    if body_start_idx == 0 && (!import_lines.is_empty() || package_line.is_some()) {
+        body_start_idx = script_lines.len();
+    }
+
+    // Emit package declaration first (Java requires `package` before `import`).
+    if let Some(pkg_sl) = package_line {
+        builder.push_mapped_line(&pkg_sl, "", "");
+    }
+
+    // Emit user imports verbatim with 1:1 SpanMaps.
+    let mut existing_imports: Vec<String> = Vec::new();
+    for imp in &import_lines {
+        existing_imports.push(imp.text.trim().to_string());
+        builder.push_mapped_line(imp, "", "");
+    }
+
+    // Emit required JUI runtime imports if not already imported.
+    let required_imports = [
+        ("dev.jui.dom.InputEvent", "dev.jui.dom.*"),
+        ("dev.jui.dom.KeyEvent", "dev.jui.dom.*"),
+        ("dev.jui.component.Component", "dev.jui.component.*"),
+        ("dev.jui.component.Slot", "dev.jui.component.*"),
+    ];
+    for (fqn, wildcard) in required_imports {
+        let already = existing_imports.iter().any(|imp| {
+            imp == &format!("import {fqn};") || imp == &format!("import {wildcard};")
+        });
+        if !already {
+            builder.push_synthetic_line(&format!("import {fqn};"));
+        }
+    }
+
+    let safe_name = sanitize_class_name(component_name);
+    builder.push_synthetic_line(&format!("public class {safe_name} implements Component {{"));
+
+    // 3. Emit <script> body lines verbatim, wrapping top-level `$effect(...)` in `{ ... }`.
+    let body_lines = if body_start_idx <= script_lines.len() {
+        &script_lines[body_start_idx..]
+    } else {
+        &[]
+    };
+    emit_script_body(&mut builder, body_lines);
+
+    // 4. Project markup expressions into synthetic `void __jui_template__() { ... }`.
+    builder.push_synthetic_line("    void __jui_template__() {");
+    project_markup(&mut builder, jui_source, &line_index);
+    builder.push_synthetic_line("    }");
+
+    // 5. Emit rune helper stubs + `mount` stub at the bottom of the class.
+    builder.push_synthetic_line(
+        "    @Override public void mount(dev.jui.dom.Element parent, dev.jui.dom.Node anchor) {}",
+    );
+    builder.push_synthetic_line("    private static <T> T $state(T initial) { return initial; }");
+    builder.push_synthetic_line("    private static <T> T $derived(T value) { return value; }");
+    builder.push_synthetic_line("    private static <T> T $prop() { return null; }");
+    builder.push_synthetic_line("    private static <T> T $prop(T defaultValue) { return defaultValue; }");
+    builder.push_synthetic_line("    private static void $effect(Runnable fn) {}");
+    builder.push_synthetic_line("}");
+
+    ShadowDoc {
+        component_name: safe_name,
+        package_name,
+        java_source: builder.out,
+        spans: builder.spans,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ScriptLine<'a> {
+    jui_line: u32,
+    jui_col: u32,
+    text: &'a str,
+}
+
+struct LineIndex {
+    line_starts: Vec<usize>,
+}
+
+impl LineIndex {
+    fn new(text: &str) -> Self {
+        let mut line_starts = vec![0usize];
+        for (idx, b) in text.bytes().enumerate() {
+            if b == b'\n' {
+                line_starts.push(idx + 1);
+            }
+        }
+        Self { line_starts }
+    }
+
+    fn byte_to_pos(&self, text: &str, byte_offset: usize) -> (u32, u32) {
+        let clamped = byte_offset.min(text.len());
+        let line_idx = match self.line_starts.binary_search(&clamped) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        let line_start = self.line_starts[line_idx];
+        let col = utf16_len(&text[line_start..clamped]);
+        (line_idx as u32, col)
+    }
+}
+
+struct ShadowBuilder {
+    out: String,
+    spans: Vec<SpanMap>,
+    current_line: u32,
+    temp_counter: usize,
+}
+
+impl ShadowBuilder {
+    fn new() -> Self {
+        Self {
+            out: String::with_capacity(2048),
+            spans: Vec::new(),
+            current_line: 0,
+            temp_counter: 0,
+        }
+    }
+
+    fn next_id(&mut self) -> usize {
+        let id = self.temp_counter;
+        self.temp_counter += 1;
+        id
+    }
+
+    fn push_synthetic_line(&mut self, line: &str) {
+        self.out.push_str(line);
+        self.out.push('\n');
+        self.current_line += 1;
+    }
+
+    fn push_mapped_line(&mut self, sl: &ScriptLine<'_>, prefix: &str, suffix: &str) {
+        let shadow_col = utf16_len(prefix);
+        let len = utf16_len(sl.text);
+        self.out.push_str(prefix);
+        self.out.push_str(sl.text);
+        self.out.push_str(suffix);
+        self.out.push('\n');
+        self.spans.push(SpanMap {
+            jui_line: sl.jui_line,
+            jui_col: sl.jui_col,
+            shadow_line: self.current_line,
+            shadow_col,
+            len,
+        });
+        self.current_line += 1;
+    }
+
+    /// Emits a possibly multi-line `.jui` slice wrapped in `prefix` and `suffix`,
+    /// recording a 1:1 `SpanMap` for every line of `slice`.
+    fn push_mapped_expr(
+        &mut self,
+        jui_source: &str,
+        line_index: &LineIndex,
+        start_byte: usize,
+        end_byte: usize,
+        prefix: &str,
+        suffix: &str,
+    ) {
+        if start_byte > end_byte || end_byte > jui_source.len() {
+            return;
+        }
+        let slice = &jui_source[start_byte..end_byte];
+        let (start_line, start_col) = line_index.byte_to_pos(jui_source, start_byte);
+        let lines: Vec<&str> = slice.split('\n').collect();
+        let last_idx = lines.len().saturating_sub(1);
+
+        for (i, raw_line) in lines.iter().enumerate() {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            let pre = if i == 0 { prefix } else { "" };
+            let suf = if i == last_idx { suffix } else { "" };
+            let jui_line = start_line + i as u32;
+            let jui_col = if i == 0 { start_col } else { 0 };
+            let shadow_col = utf16_len(pre);
+            let len = utf16_len(line);
+
+            self.out.push_str(pre);
+            self.out.push_str(line);
+            self.out.push_str(suf);
+            self.out.push('\n');
+
+            self.spans.push(SpanMap {
+                jui_line,
+                jui_col,
+                shadow_line: self.current_line,
+                shadow_col,
+                len,
+            });
+            self.current_line += 1;
+        }
+    }
+}
+
+fn utf16_len(s: &str) -> u32 {
+    s.encode_utf16().count() as u32
+}
+
+fn sanitize_class_name(name: &str) -> String {
+    let mut out = String::new();
+    for (i, ch) in name.chars().enumerate() {
+        if i == 0 {
+            if ch.is_ascii_alphabetic() || ch == '_' || ch == '$' {
+                out.push(ch);
+            } else {
+                out.push('_');
+                if ch.is_ascii_digit() {
+                    out.push(ch);
+                }
+            }
+        } else if ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "Component".to_string()
+    } else {
+        out
+    }
+}
+
+fn parse_package_decl(trimmed: &str) -> Option<String> {
+    let rest = trimmed.strip_prefix("package ")?.trim();
+    let pkg = rest.strip_suffix(';')?.trim();
+    if pkg.is_empty() {
+        None
+    } else {
+        Some(pkg.to_string())
+    }
+}
+
+/// Resiliently extracts the `<script>...</script>` body lines with their exact
+/// 0-based `(jui_line, jui_col)` positions.
+fn extract_script_lines<'a>(jui_source: &'a str, line_index: &LineIndex) -> Vec<ScriptLine<'a>> {
+    let lower = jui_source.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    let mut body_start: Option<usize> = None;
+
+    while let Some(rel) = lower[search_from..].find("<script") {
+        let tag_start = search_from + rel;
+        let after = tag_start + "<script".len();
+        let next_byte = lower.as_bytes().get(after).copied();
+        let valid_boundary = matches!(
+            next_byte,
+            Some(b'>' | b' ' | b'\t' | b'\n' | b'\r')
+        );
+        if valid_boundary {
+            if let Some(gt_rel) = lower[after..].find('>') {
+                body_start = Some(after + gt_rel + 1);
+                break;
+            }
+        }
+        search_from = after;
+    }
+
+    let Some(start_byte) = body_start else {
+        return Vec::new();
+    };
+
+    let end_byte = lower[start_byte..]
+        .find("</script>")
+        .map(|rel| start_byte + rel)
+        .unwrap_or(jui_source.len());
+
+    let body = &jui_source[start_byte..end_byte];
+    let mut result = Vec::new();
+    let mut cursor = start_byte;
+
+    for raw_line in body.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let (jui_line, jui_col) = line_index.byte_to_pos(jui_source, cursor);
+        // Skip empty leading fragment immediately after `<script>` before first newline
+        if !(cursor == start_byte && line.is_empty()) {
+            // Skip trailing whitespace-only fragment immediately before `</script>`
+            let is_trailing_before_close =
+                cursor + raw_line.len() == end_byte && line.trim().is_empty();
+            if !is_trailing_before_close {
+                result.push(ScriptLine {
+                    jui_line,
+                    jui_col,
+                    text: line,
+                });
+            }
+        }
+        cursor += raw_line.len() + 1;
+    }
+
+    result
+}
+
+/// Emits `<script>` body lines verbatim while wrapping top-level `$effect(...);`
+/// statements in an instance initializer block `{ ... }` so they are valid Java.
+fn emit_script_body(builder: &mut ShadowBuilder, lines: &[ScriptLine<'_>]) {
+    let mut brace_depth: i32 = 0;
+    let mut in_block_comment = false;
+    let mut in_effect = false;
+    let mut effect_paren_depth: i32 = 0;
+    let mut effect_brace_depth: i32 = 0;
+
+    for sl in lines {
+        let trimmed = sl.text.trim();
+        let starts_effect = !in_effect
+            && !in_block_comment
+            && brace_depth == 0
+            && is_effect_call_start(trimmed);
+
+        let prefix = if starts_effect {
+            in_effect = true;
+            effect_paren_depth = 0;
+            effect_brace_depth = 0;
+            "{ "
+        } else {
+            ""
+        };
+
+        let mut effect_finished_on_this_line = false;
+        scan_java_line(
+            sl.text,
+            &mut in_block_comment,
+            &mut brace_depth,
+            in_effect,
+            &mut effect_paren_depth,
+            &mut effect_brace_depth,
+            &mut effect_finished_on_this_line,
+        );
+
+        let suffix = if in_effect && effect_finished_on_this_line {
+            in_effect = false;
+            " }"
+        } else {
+            ""
+        };
+
+        builder.push_mapped_line(sl, prefix, suffix);
+    }
+
+    // If user is mid-typing an unclosed `$effect(...)`, close the initializer block cleanly.
+    if in_effect {
+        builder.push_synthetic_line("    }");
+    }
+}
+
+fn is_effect_call_start(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("$effect") else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    rest.starts_with('(')
+}
+
+/// Scans a Java line updating `brace_depth`, `in_block_comment`, and `$effect` nesting state,
+/// ignoring delimiters inside string/char literals and comments.
+fn scan_java_line(
+    line: &str,
+    in_block_comment: &mut bool,
+    brace_depth: &mut i32,
+    in_effect: bool,
+    effect_paren_depth: &mut i32,
+    effect_brace_depth: &mut i32,
+    effect_finished: &mut bool,
+) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut in_char = false;
+
+    while i < len {
+        let b = bytes[i];
+        if *in_block_comment {
+            if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                *in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_string {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_char {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_char = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            break;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            *in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_char = true;
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'{' => {
+                *brace_depth += 1;
+                if in_effect {
+                    *effect_brace_depth += 1;
+                }
+            }
+            b'}' => {
+                *brace_depth = (*brace_depth - 1).max(0);
+                if in_effect {
+                    *effect_brace_depth = (*effect_brace_depth - 1).max(0);
+                }
+            }
+            b'(' => {
+                if in_effect {
+                    *effect_paren_depth += 1;
+                }
+            }
+            b')' => {
+                if in_effect {
+                    *effect_paren_depth = (*effect_paren_depth - 1).max(0);
+                }
+            }
+            b';' => {
+                if in_effect && *effect_paren_depth == 0 && *effect_brace_depth == 0 {
+                    *effect_finished = true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// Walks the `tree-sitter-jui` AST and projects markup expressions, `{#if}`, `{#each}`,
+/// and event/attribute expressions into `__jui_template__()`.
+fn project_markup(builder: &mut ShadowBuilder, jui_source: &str, line_index: &LineIndex) {
+    let mut parser = Parser::new();
+    if parser.set_language(&tree_sitter_jui::LANGUAGE.into()).is_err() {
+        return;
+    }
+    let Some(tree) = parser.parse(jui_source, None) else {
+        return;
+    };
+    walk_node(builder, tree.root_node(), jui_source, line_index, 2);
+}
+
+fn walk_node(
+    builder: &mut ShadowBuilder,
+    node: Node<'_>,
+    jui_source: &str,
+    line_index: &LineIndex,
+    indent: usize,
+) {
+    match node.kind() {
+        "script_element" | "style_element" | "comment" | "text" => {}
+
+        "each_block" => {
+            emit_each_block(builder, node, jui_source, line_index, indent);
+        }
+
+        "if_block" => {
+            emit_if_block(builder, node, jui_source, line_index, indent);
+        }
+
+        "attribute" => {
+            emit_attribute_expr(builder, node, jui_source, line_index, indent);
+        }
+
+        "interpolation" => {
+            if let Some(raw_expr) = find_child_by_kind(node, "raw_expression") {
+                let id = builder.next_id();
+                let pad = "    ".repeat(indent);
+                let prefix = format!("{pad}Object __v{id} = (");
+                builder.push_mapped_expr(
+                    jui_source,
+                    line_index,
+                    raw_expr.start_byte(),
+                    raw_expr.end_byte(),
+                    &prefix,
+                    ");",
+                );
+            }
+        }
+
+        "raw_expression" => {
+            // Error-recovery fallback: if a raw_expression sits directly inside an ERROR node.
+            let id = builder.next_id();
+            let pad = "    ".repeat(indent);
+            let prefix = format!("{pad}Object __v{id} = (");
+            builder.push_mapped_expr(
+                jui_source,
+                line_index,
+                node.start_byte(),
+                node.end_byte(),
+                &prefix,
+                ");",
+            );
+        }
+
+        _ => {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                walk_node(builder, child, jui_source, line_index, indent);
+            }
+        }
+    }
+}
+
+fn emit_each_block(
+    builder: &mut ShadowBuilder,
+    node: Node<'_>,
+    jui_source: &str,
+    line_index: &LineIndex,
+    indent: usize,
+) {
+    let pad = "    ".repeat(indent);
+    let inner_pad = "    ".repeat(indent + 1);
+    let each_start = find_child_by_kind(node, "each_start");
+
+    let binding_node = each_start.and_then(|s| s.child_by_field_name("binding"));
+    let iterable_node = each_start.and_then(|s| s.child_by_field_name("iterable"));
+    let index_node = each_start.and_then(|s| s.child_by_field_name("index"));
+    let key_node = each_start.and_then(|s| s.child_by_field_name("key"));
+
+    let fallback_binding = format!("__item{}", builder.next_id());
+    let binding_name = binding_node
+        .and_then(|n| n.utf8_text(jui_source.as_bytes()).ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&fallback_binding);
+
+    if let Some(iter_node) = iterable_node {
+        // Emit `for (var <binding> : (<iterable>)) {` mapping both `<binding>` and `<iterable>`
+        // when `<iterable>` is single-line, or mapping `<iterable>` cleanly across multiple lines.
+        let prefix = format!("{pad}for (var {binding_name} : (");
+        let for_shadow_line = builder.current_line;
+        let binding_shadow_col = utf16_len(&format!("{pad}for (var "));
+        if let Some(b_node) = binding_node {
+            let (b_line, b_col) = line_index.byte_to_pos(jui_source, b_node.start_byte());
+            builder.spans.push(SpanMap {
+                jui_line: b_line,
+                jui_col: b_col,
+                shadow_line: for_shadow_line,
+                shadow_col: binding_shadow_col,
+                len: utf16_len(binding_name),
+            });
+        }
+        builder.push_mapped_expr(
+            jui_source,
+            line_index,
+            iter_node.start_byte(),
+            iter_node.end_byte(),
+            &prefix,
+            ")) {",
+        );
+    } else {
+        builder.push_synthetic_line(&format!(
+            "{pad}for (var {binding_name} : java.util.Collections.emptyList()) {{"
+        ));
+    }
+
+    if let Some(idx_node) = index_node {
+        if let Ok(idx_name) = idx_node.utf8_text(jui_source.as_bytes()) {
+            if !idx_name.is_empty() {
+                let (idx_line, idx_col) = line_index.byte_to_pos(jui_source, idx_node.start_byte());
+                let idx_prefix = format!("{inner_pad}int ");
+                let shadow_line = builder.current_line;
+                builder.push_synthetic_line(&format!("{idx_prefix}{idx_name} = 0;"));
+                builder.spans.push(SpanMap {
+                    jui_line: idx_line,
+                    jui_col: idx_col,
+                    shadow_line,
+                    shadow_col: utf16_len(&idx_prefix),
+                    len: utf16_len(idx_name),
+                });
+            }
+        }
+    }
+
+    if let Some(k_node) = key_node {
+        let id = builder.next_id();
+        let prefix = format!("{inner_pad}Object __k{id} = (");
+        builder.push_mapped_expr(
+            jui_source,
+            line_index,
+            k_node.start_byte(),
+            k_node.end_byte(),
+            &prefix,
+            ");",
+        );
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if matches!(child.kind(), "each_start" | "each_end") {
+            continue;
+        }
+        walk_node(builder, child, jui_source, line_index, indent + 1);
+    }
+
+    builder.push_synthetic_line(&format!("{pad}}}"));
+}
+
+fn emit_if_block(
+    builder: &mut ShadowBuilder,
+    node: Node<'_>,
+    jui_source: &str,
+    line_index: &LineIndex,
+    indent: usize,
+) {
+    let pad = "    ".repeat(indent);
+    let if_start = find_child_by_kind(node, "if_start");
+    let cond_node = if_start.and_then(|s| s.child_by_field_name("condition"));
+
+    if let Some(cond) = cond_node {
+        let prefix = format!("{pad}if (");
+        builder.push_mapped_expr(
+            jui_source,
+            line_index,
+            cond.start_byte(),
+            cond.end_byte(),
+            &prefix,
+            ") {",
+        );
+    } else {
+        builder.push_synthetic_line(&format!("{pad}if (true) {{"));
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "if_start" | "if_end" => {}
+            "else_if_clause" => {
+                if let Some(elif_cond) = child.child_by_field_name("condition") {
+                    let prefix = format!("{pad}}} else if (");
+                    builder.push_mapped_expr(
+                        jui_source,
+                        line_index,
+                        elif_cond.start_byte(),
+                        elif_cond.end_byte(),
+                        &prefix,
+                        ") {",
+                    );
+                } else {
+                    builder.push_synthetic_line(&format!("{pad}}} else if (true) {{"));
+                }
+                let mut ec = child.walk();
+                for grand in child.children(&mut ec) {
+                    if grand.kind() == "raw_expression"
+                        && child
+                            .child_by_field_name("condition")
+                            .map(|c| c.id() == grand.id())
+                            .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    walk_node(builder, grand, jui_source, line_index, indent + 1);
+                }
+            }
+            "else_clause" => {
+                builder.push_synthetic_line(&format!("{pad}}} else {{"));
+                let mut ec = child.walk();
+                for grand in child.children(&mut ec) {
+                    walk_node(builder, grand, jui_source, line_index, indent + 1);
+                }
+            }
+            _ => {
+                walk_node(builder, child, jui_source, line_index, indent + 1);
+            }
+        }
+    }
+
+    builder.push_synthetic_line(&format!("{pad}}}"));
+}
+
+fn emit_attribute_expr(
+    builder: &mut ShadowBuilder,
+    node: Node<'_>,
+    jui_source: &str,
+    line_index: &LineIndex,
+    indent: usize,
+) {
+    let Some(val_node) = node.child_by_field_name("value") else {
+        return;
+    };
+    if val_node.kind() != "expression" {
+        return;
+    }
+    let Some(raw_expr) = find_child_by_kind(val_node, "raw_expression") else {
+        return;
+    };
+
+    let attr_name = node
+        .child_by_field_name("name")
+        .and_then(|n| n.utf8_text(jui_source.as_bytes()).ok())
+        .unwrap_or("");
+    let expr_text = raw_expr.utf8_text(jui_source.as_bytes()).unwrap_or("");
+
+    let id = builder.next_id();
+    let pad = "    ".repeat(indent);
+
+    let (prefix, suffix) = match attr_name {
+        "oninput" => (
+            format!("{pad}java.util.function.Consumer<InputEvent> __h{id} = "),
+            ";",
+        ),
+        "onkeydown" => (
+            format!("{pad}java.util.function.Consumer<KeyEvent> __h{id} = "),
+            ";",
+        ),
+        "onclick" => {
+            if expr_text.contains("->") || expr_text.contains("::") || expr_text.contains('.') {
+                (format!("{pad}Runnable __h{id} = "), ";")
+            } else {
+                (format!("{pad}Object __v{id} = ("), ");")
+            }
+        }
+        _ if expr_text.trim_start().starts_with("()") && expr_text.contains("->") => {
+            (format!("{pad}Runnable __h{id} = "), ";")
+        }
+        _ => (format!("{pad}Object __v{id} = ("), ");"),
+    };
+
+    builder.push_mapped_expr(
+        jui_source,
+        line_index,
+        raw_expr.start_byte(),
+        raw_expr.end_byte(),
+        &prefix,
+        suffix,
+    );
+}
+
+fn find_child_by_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() == kind {
+            return Some(child);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn char_at(text: &str, line: u32, col: u32) -> Option<char> {
+        let line_str = text.lines().nth(line as usize)?;
+        let mut u16_pos = 0u32;
+        for ch in line_str.chars() {
+            if u16_pos == col {
+                return Some(ch);
+            }
+            u16_pos += ch.len_utf16() as u32;
+        }
+        None
+    }
+
+    fn slice_at(text: &str, line: u32, col: u32, len: usize) -> String {
+        let Some(line_str) = text.lines().nth(line as usize) else {
+            return String::new();
+        };
+        line_str
+            .chars()
+            .skip(col as usize)
+            .take(len)
+            .collect()
+    }
+
+    #[test]
+    fn maps_script_lines_and_package_imports() {
+        let src = r#"<script>
+    package demo.app;
+    import java.util.List;
+
+    String draft = $state("");
+    void clear() {
+        draft = "";
+    }
+</script>
+<div>{draft}</div>
+"#;
+        let doc = build_shadow_java("App", src);
+        assert_eq!(doc.package_name.as_deref(), Some("demo.app"));
+        assert!(doc.java_source.contains("package demo.app;"));
+        assert!(doc.java_source.contains("import java.util.List;"));
+        assert!(doc.java_source.contains("import dev.jui.dom.InputEvent;"));
+        assert!(doc.java_source.contains("public class App implements Component {"));
+
+        // Line 4 in src: `    String draft = $state("");` -> `draft` starts at col 11
+        let (sl, sc) = doc.jui_to_shadow(4, 11).expect("draft should map");
+        assert_eq!(slice_at(&doc.java_source, sl, sc, 5), "draft");
+        assert_eq!(doc.shadow_to_jui(sl, sc), Some((4, 11)));
+
+        // Line 6 in src: `        draft = "";` -> `draft` starts at col 8
+        let (sl2, sc2) = doc.jui_to_shadow(6, 8).expect("body line should map");
+        assert_eq!(slice_at(&doc.java_source, sl2, sc2, 5), "draft");
+        assert_eq!(doc.shadow_to_jui(sl2, sc2), Some((6, 8)));
+    }
+
+    #[test]
+    fn maps_multiline_and_singleline_effect_blocks() {
+        let src = r#"<script>
+    int count = $state(0);
+    $effect(() -> {
+        System.out.println(count);
+    });
+    $effect(() -> System.out.println(count));
+</script>
+<div>{count}</div>
+"#;
+        let doc = build_shadow_java("Counter", src);
+        // Opening `$effect` line (line 2) should be prefixed with `{ `
+        let (sl_open, sc_open) = doc.jui_to_shadow(2, 4).expect("effect open should map");
+        assert_eq!(slice_at(&doc.java_source, sl_open, sc_open, 7), "$effect");
+        assert_eq!(doc.shadow_to_jui(sl_open, sc_open), Some((2, 4)));
+        let open_line = doc.java_source.lines().nth(sl_open as usize).unwrap();
+        assert!(open_line.starts_with("{ "));
+
+        // Inside `$effect` body (line 3): `count` at col 27
+        let (sl_body, sc_body) = doc.jui_to_shadow(3, 27).expect("effect body should map");
+        assert_eq!(slice_at(&doc.java_source, sl_body, sc_body, 5), "count");
+        assert_eq!(doc.shadow_to_jui(sl_body, sc_body), Some((3, 27)));
+
+        // Closing `$effect` line (line 4) should end with ` }`
+        let (sl_close, _) = doc.jui_to_shadow(4, 4).expect("effect close should map");
+        let close_line = doc.java_source.lines().nth(sl_close as usize).unwrap();
+        assert!(close_line.ends_with(" }"));
+
+        // Single-line `$effect` (line 5) should have both `{ ` and ` }`
+        let (sl_single, sc_single) = doc.jui_to_shadow(5, 4).expect("single effect should map");
+        assert_eq!(slice_at(&doc.java_source, sl_single, sc_single, 7), "$effect");
+        let single_line = doc.java_source.lines().nth(sl_single as usize).unwrap();
+        assert!(single_line.starts_with("{ ") && single_line.ends_with(" }"));
+    }
+
+    #[test]
+    fn maps_each_body_and_oninput_event_inference() {
+        let src = r#"<script>
+    import java.util.List;
+    String draft = $state("");
+    List<String> items = $state(List.of("a", "b"));
+</script>
+<div>
+    <input value={draft} oninput={(e) -> draft = e.value()} />
+    {#each items as item, i (item)}
+        <span>{item.toUpperCase()}</span>
+    {/each}
+</div>
+"#;
+        let doc = build_shadow_java("Todo", src);
+        assert!(doc
+            .java_source
+            .contains("java.util.function.Consumer<InputEvent> __h"));
+        assert!(doc.java_source.contains("for (var item : (items)) {"));
+        assert!(doc.java_source.contains("int i = 0;"));
+
+        // Line 6: `    <input value={draft} oninput={(e) -> draft = e.value()} />`
+        let line6 = src.lines().nth(6).unwrap();
+        let e_val_col = line6.find("e.value()").unwrap() as u32;
+        let (sl, sc) = doc
+            .jui_to_shadow(6, e_val_col)
+            .expect("oninput expr should map");
+        assert_eq!(slice_at(&doc.java_source, sl, sc, 9), "e.value()");
+        assert_eq!(doc.shadow_to_jui(sl, sc), Some((6, e_val_col)));
+
+        // Line 8: `        <span>{item.toUpperCase()}</span>`
+        let line8 = src.lines().nth(8).unwrap();
+        let item_col = line8.find("item.toUpperCase()").unwrap() as u32;
+        let (sl8, sc8) = doc
+            .jui_to_shadow(8, item_col)
+            .expect("each body expr should map");
+        assert_eq!(
+            slice_at(&doc.java_source, sl8, sc8, 18),
+            "item.toUpperCase()"
+        );
+        assert_eq!(doc.shadow_to_jui(sl8, sc8), Some((8, item_col)));
+        assert_eq!(char_at(&doc.java_source, sl8, sc8), Some('i'));
+    }
+
+    #[test]
+    fn resilient_when_mid_typing_dot_completion() {
+        let src = r#"<script>
+    String draft = $state("");
+    void test() {
+        draft.
+    }
+</script>
+<div>{draft}</div>
+"#;
+        let doc = build_shadow_java("DraftTest", src);
+        // Line 3: `        draft.` -> cursor right after `.` at col 14
+        let (sl, sc) = doc
+            .jui_to_shadow(3, 14)
+            .expect("cursor right after dot should map");
+        assert_eq!(doc.shadow_to_jui(sl, sc), Some((3, 14)));
+        let shadow_line = doc.java_source.lines().nth(sl as usize).unwrap();
+        assert_eq!(shadow_line, "        draft.");
+    }
+}

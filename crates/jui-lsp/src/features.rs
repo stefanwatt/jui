@@ -1,9 +1,13 @@
 //! LSP interactive features: completion, hover, go-to-definition, and document symbols.
 
+use std::collections::HashSet;
+
 use serde_json::{json, Value};
 
 use crate::analysis::{CursorContext, DocumentState, EachVarInfo, SiblingComponent};
+use crate::jdtls::JdtlsProxy;
 use crate::protocol::{java_ident_at_offset, position_to_byte_offset, word_at_offset};
+use crate::shadow::ShadowDoc;
 
 // LSP CompletionItemKind constants
 const KIND_METHOD: u32 = 2;
@@ -116,23 +120,35 @@ const CSS_PROPERTIES: &[(&str, &str)] = &[
 pub fn completions(
     doc: &DocumentState,
     siblings: &[SiblingComponent],
+    shadow: Option<&ShadowDoc>,
+    jdtls: Option<&JdtlsProxy>,
     line: u32,
     character: u32,
 ) -> Value {
     let offset = position_to_byte_offset(&doc.text, line, character);
     let ctx = doc.cursor_context(offset);
     let mut items: Vec<Value> = Vec::new();
+    let is_member_dot = is_dot_completion_context(&doc.text, offset);
 
     match ctx {
         CursorContext::InScript => {
-            add_rune_completions(&mut items);
-            add_component_symbol_completions(doc, &mut items);
-            items.push(snippet_item(
-                "import List",
-                "import java.util.List;\nimport java.util.ArrayList;",
-                "Java List/ArrayList imports",
-                KIND_SNIPPET,
-            ));
+            if is_member_dot {
+                if let (Some(path), Some(sh), Some(proxy)) = (doc.path.as_deref(), shadow, jdtls) {
+                    items = proxy.completion(path, sh, line, character);
+                }
+            } else {
+                add_rune_completions(&mut items);
+                add_component_symbol_completions(doc, &mut items);
+                items.push(snippet_item(
+                    "import List",
+                    "import java.util.List;\nimport java.util.ArrayList;",
+                    "Java List/ArrayList imports",
+                    KIND_SNIPPET,
+                ));
+                if let (Some(path), Some(sh), Some(proxy)) = (doc.path.as_deref(), shadow, jdtls) {
+                    merge_jdtls_completions(&mut items, proxy.completion(path, sh, line, character));
+                }
+            }
         }
         CursorContext::InBlockDirective => {
             items.push(snippet_item(
@@ -156,8 +172,17 @@ pub fn completions(
             ));
         }
         CursorContext::InExpression { each_vars } => {
-            add_each_var_completions(&each_vars, &mut items);
-            add_component_symbol_completions(doc, &mut items);
+            if is_member_dot {
+                if let (Some(path), Some(sh), Some(proxy)) = (doc.path.as_deref(), shadow, jdtls) {
+                    items = proxy.completion(path, sh, line, character);
+                }
+            } else {
+                add_each_var_completions(&each_vars, &mut items);
+                add_component_symbol_completions(doc, &mut items);
+                if let (Some(path), Some(sh), Some(proxy)) = (doc.path.as_deref(), shadow, jdtls) {
+                    merge_jdtls_completions(&mut items, proxy.completion(path, sh, line, character));
+                }
+            }
         }
         CursorContext::InTagName => {
             for (tag, desc) in HTML_ELEMENTS {
@@ -242,6 +267,8 @@ pub fn completions(
 pub fn hover(
     doc: &DocumentState,
     siblings: &[SiblingComponent],
+    shadow: Option<&ShadowDoc>,
+    jdtls: Option<&JdtlsProxy>,
     line: u32,
     character: u32,
 ) -> Value {
@@ -358,12 +385,23 @@ pub fn hover(
         return markdown_hover(&format!("**Component method**\n\n```java\n{sig}\n```"));
     }
 
+    // 4. Delegate Java classes, JDK methods, record accessors, and local variables to `jdtls`!
+    if matches!(ctx, CursorContext::InScript | CursorContext::InExpression { .. }) {
+        if let (Some(path), Some(sh), Some(proxy)) = (doc.path.as_deref(), shadow, jdtls) {
+            if let Some(h) = proxy.hover(path, sh, line, character) {
+                return h;
+            }
+        }
+    }
+
     Value::Null
 }
 
 pub fn goto_definition(
     doc: &DocumentState,
     siblings: &[SiblingComponent],
+    shadow: Option<&ShadowDoc>,
+    jdtls: Option<&JdtlsProxy>,
     line: u32,
     character: u32,
 ) -> Value {
@@ -429,7 +467,44 @@ pub fn goto_definition(
         return location(&doc.uri, l, c, m.name.len() as u32);
     }
 
+    // 5. Delegate Java types, methods, and plain `.java` references to `jdtls`!
+    if matches!(ctx, CursorContext::InScript | CursorContext::InExpression { .. }) {
+        if let (Some(path), Some(sh), Some(proxy)) = (doc.path.as_deref(), shadow, jdtls) {
+            if let Some(loc) = proxy.definition(path, sh, line, character) {
+                return loc;
+            }
+        }
+    }
+
     Value::Null
+}
+
+fn is_dot_completion_context(text: &str, byte_offset: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = byte_offset.min(bytes.len());
+    // Walk back past any partial identifier being typed after `.`
+    while i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'$') {
+        i -= 1;
+    }
+    // Skip spaces between `.` and identifier
+    while i > 0 && (bytes[i - 1] == b' ' || bytes[i - 1] == b'\t') {
+        i -= 1;
+    }
+    i > 0 && bytes[i - 1] == b'.'
+}
+
+fn merge_jdtls_completions(items: &mut Vec<Value>, jdtls_items: Vec<Value>) {
+    let mut seen: HashSet<String> = items
+        .iter()
+        .filter_map(|it| it["label"].as_str().map(String::from))
+        .collect();
+    for item in jdtls_items {
+        if let Some(label) = item["label"].as_str() {
+            if seen.insert(label.to_string()) {
+                items.push(item);
+            }
+        }
+    }
 }
 
 pub fn document_symbols(doc: &DocumentState) -> Value {

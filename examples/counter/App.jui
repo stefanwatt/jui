@@ -1,10 +1,20 @@
 <script>
+    package counter;
+
+    import counter.components.TodoRow;
+    import counter.model.Task;
+    import counter.model.Foo;
     import java.util.List;
     import java.util.ArrayList;
 
     int count = $state(0);
     String draft = $state("");
-    List<String> items = $state(new ArrayList<>(List.of("Build FFM bridge", "Write Tree-sitter grammar", "Compile Java reactivity")));
+    List<Task> items = $state(new ArrayList<>(List.of(
+        new Task(1, "Build FFM bridge", true),
+        new Task(2, "Write Tree-sitter grammar", true),
+        new Task(3, "Proxy Java LSP via jdtls", false)
+    )));
+    int nextId = 4;
 
     int doubled = $derived(count * 2);
     boolean isEmpty = $derived(items.isEmpty());
@@ -16,15 +26,26 @@
     void addItem() {
         if (draft == null || draft.isBlank()) return;
         var next = new ArrayList<>(items);
-        next.add(draft.trim());
+        next.add(new Task(nextId++, draft.trim(), false));
         items = next;
         draft = "";
     }
 
-    void removeItem(int index) {
-        if (index < 0 || index >= items.size()) return;
-        var next = new ArrayList<>(items);
-        next.remove(index);
+    void toggleItem(int id) {
+        var next = new ArrayList<Task>(items.size());
+        for (Task task : items) {
+            next.add(task.id() == id ? task.toggle() : task);
+        }
+        items = next;
+    }
+
+    void removeItem(int id) {
+        var next = new ArrayList<Task>(items.size());
+        for (Task task : items) {
+            if (task.id() != id) {
+                next.add(task);
+            }
+        }
         items = next;
     }
 </script>
@@ -37,6 +58,7 @@
             <button class="btn btn-primary" onclick={() -> count++}>+1 Increment</button>
             <button class="btn" onclick={() -> count--}>-1 Decrement</button>
             <button class="btn" onclick={() -> count = 0}>Reset</button>
+            <button class="btn" onclick={Foo::foo}>Foo</button>
         </div>
     </div>
 
@@ -52,8 +74,8 @@
             <p class="muted">No tasks left — add one above!</p>
         {:else}
             <div class="flex flex-col gap-2">
-                {#each items as item, i (item)}
-                    <TodoRow index={i} label={item} onRemove={() -> removeItem(i)} />
+                {#each items as task, i (task.id())}
+                    <TodoRow index={i} task={task} onToggle={() -> toggleItem(task.id())} onRemove={() -> removeItem(task.id())} />
                 {/each}
             </div>
         {/if}

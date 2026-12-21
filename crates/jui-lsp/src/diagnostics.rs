@@ -12,7 +12,9 @@ use std::sync::OnceLock;
 use jui_compiler::ast::{ElementNode, MarkupNode};
 use serde_json::{json, Value};
 
-use crate::analysis::{DocumentState, SiblingComponent};
+use crate::analysis::{
+    collect_project_files, find_project_root, DocumentState, SiblingComponent,
+};
 
 /// Computes instant compiler + sibling component prop diagnostics.
 pub fn compute_fast_diagnostics(
@@ -168,6 +170,9 @@ pub fn compute_javac_diagnostics(
 
     // Write current document
     let self_java = write_compiled_java(&src_dir, &compiled_self);
+    let self_java_str = self_java
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
     if let Some(p) = self_java {
         generated_lines.insert(
             p.to_string_lossy().into_owned(),
@@ -176,38 +181,42 @@ pub fn compute_javac_diagnostics(
         java_files.push(p);
     }
 
-    // Write sibling .jui components in the same directory so cross-component Props type-check!
-    if let Some(dir) = doc.path.as_ref().and_then(|p| p.parent()) {
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()) != Some("jui") {
-                    continue;
-                }
-                let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if stem == doc.component_name {
-                    continue;
-                }
-                let uri = crate::protocol::path_to_uri(&p);
-                let src = open_docs
-                    .get(&uri)
-                    .map(|d| d.text.clone())
-                    .or_else(|| fs::read_to_string(&p).ok());
-                if let Some(src_text) = src {
-                    if let Ok(out) = jui_compiler::compile_component(stem, &src_text) {
-                        if let Some(jp) = write_compiled_java(&src_dir, &out) {
-                            generated_lines.insert(
-                                jp.to_string_lossy().into_owned(),
-                                out.java_source.lines().map(String::from).collect(),
-                            );
-                            java_files.push(jp);
-                        }
+    // Write all other project .jui components (respecting package subdirectories) and include
+    // all plain .java files in the project so cross-package types and Props type-check.
+    let project_root = find_project_root(doc.path.as_deref())
+        .or_else(|| doc.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)));
+    if let Some(root) = project_root {
+        let (jui_files, plain_java_files) = collect_project_files(&root);
+        for p in jui_files {
+            let uri = crate::protocol::path_to_uri(&p);
+            if uri == doc.uri || doc.path.as_deref() == Some(p.as_path()) {
+                continue;
+            }
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let src = open_docs
+                .get(&uri)
+                .map(|d| d.text.clone())
+                .or_else(|| fs::read_to_string(&p).ok());
+            if let Some(src_text) = src {
+                if let Ok(out) = jui_compiler::compile_component(stem, &src_text) {
+                    if out.package_name == compiled_self.package_name
+                        && out.component_name == compiled_self.component_name
+                    {
+                        continue;
+                    }
+                    if let Some(jp) = write_compiled_java(&src_dir, &out) {
+                        generated_lines.insert(
+                            jp.to_string_lossy().into_owned(),
+                            out.java_source.lines().map(String::from).collect(),
+                        );
+                        java_files.push(jp);
                     }
                 }
             }
         }
+        java_files.extend(plain_java_files);
     }
 
     let mut cmd = Command::new(&javac);
@@ -233,7 +242,13 @@ pub fn compute_javac_diagnostics(
     }
 
     let target_jui_filename = format!("{}.jui", doc.component_name);
-    parse_javac_stderr(&stderr, &generated_lines, &target_jui_filename, &doc.text)
+    parse_javac_stderr(
+        &stderr,
+        &generated_lines,
+        self_java_str.as_deref(),
+        &target_jui_filename,
+        &doc.text,
+    )
 }
 
 fn write_compiled_java(
@@ -255,6 +270,7 @@ fn write_compiled_java(
 fn parse_javac_stderr(
     stderr: &str,
     generated_lines: &HashMap<String, Vec<String>>,
+    self_java_path: Option<&str>,
     target_jui_filename: &str,
     doc_text: &str,
 ) -> Vec<Value> {
@@ -293,32 +309,36 @@ fn parse_javac_stderr(
             }
             i = j;
 
-            if let Some(src_lines) = generated_lines.get(file_path) {
-                if let Some((src_file, jui_line_1based)) =
-                    find_nearest_src_location(src_lines, java_line)
-                {
-                    if src_file == target_jui_filename {
-                        let l0 = jui_line_1based.saturating_sub(1) as u32;
-                        let line_len = doc_text
-                            .lines()
-                            .nth(l0 as usize)
-                            .map(|l| l.len() as u32)
-                            .unwrap_or(1)
-                            .max(1);
-                        let start_col = doc_text
-                            .lines()
-                            .nth(l0 as usize)
-                            .map(|l| l.bytes().take_while(|b| b.is_ascii_whitespace()).count() as u32)
-                            .unwrap_or(0);
-                        diagnostics.push(make_diagnostic(
-                            l0,
-                            start_col,
-                            l0,
-                            line_len,
-                            severity,
-                            "jui-javac",
-                            &msg,
-                        ));
+            if self_java_path.is_none_or(|sp| sp == file_path) {
+                if let Some(src_lines) = generated_lines.get(file_path) {
+                    if let Some((src_file, jui_line_1based)) =
+                        find_nearest_src_location(src_lines, java_line)
+                    {
+                        if src_file == target_jui_filename {
+                            let l0 = jui_line_1based.saturating_sub(1) as u32;
+                            let line_len = doc_text
+                                .lines()
+                                .nth(l0 as usize)
+                                .map(|l| l.len() as u32)
+                                .unwrap_or(1)
+                                .max(1);
+                            let start_col = doc_text
+                                .lines()
+                                .nth(l0 as usize)
+                                .map(|l| {
+                                    l.bytes().take_while(|b| b.is_ascii_whitespace()).count() as u32
+                                })
+                                .unwrap_or(0);
+                            diagnostics.push(make_diagnostic(
+                                l0,
+                                start_col,
+                                l0,
+                                line_len,
+                                severity,
+                                "jui-javac",
+                                &msg,
+                            ));
+                        }
                     }
                 }
             }
@@ -364,7 +384,7 @@ fn find_nearest_src_location(lines: &[String], java_line_1based: usize) -> Optio
     None
 }
 
-fn detect_runtime_cp(doc_path: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn detect_runtime_cp(doc_path: Option<&Path>) -> Option<PathBuf> {
     if let Ok(cp) = env::var("JUI_RUNTIME_CP") {
         let p = PathBuf::from(cp);
         if p.is_dir() {
@@ -485,4 +505,56 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::path_to_uri;
+
+    #[test]
+    fn javac_diagnostics_resolve_plain_java_and_subpackage_jui() {
+        let runtime_cp = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../java/jui-runtime/build/classes");
+        if !runtime_cp.is_dir() {
+            // Skip if runtime classes haven't been built in this environment.
+            return;
+        }
+
+        let proj = env::temp_dir().join(format!("jui-lsp-diag-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&proj);
+        fs::create_dir_all(proj.join(".git")).unwrap();
+        fs::create_dir_all(proj.join("components")).unwrap();
+        fs::create_dir_all(proj.join("model")).unwrap();
+
+        let task_java = proj.join("model/Task.java");
+        fs::write(
+            &task_java,
+            "package counter.model;\npublic record Task(String title) {}\n",
+        )
+        .unwrap();
+
+        let row_jui = proj.join("components/TodoRow.jui");
+        fs::write(
+            &row_jui,
+            "<script>\npackage counter.components;\nimport counter.model.Task;\nTask task = $prop();\n</script>\n<div>{task.title()}</div>\n",
+        )
+        .unwrap();
+
+        let app_jui = proj.join("App.jui");
+        let app_ok = "<script>\npackage counter;\nimport counter.components.TodoRow;\nimport counter.model.Task;\nTask item = $state(new Task(\"hi\"));\n</script>\n<TodoRow task={item} />\n";
+        fs::write(&app_jui, app_ok).unwrap();
+
+        let doc_ok = DocumentState::new(path_to_uri(&app_jui), Some(app_jui.clone()), app_ok.to_string(), 1);
+        let open_docs = HashMap::new();
+        let diags_ok = compute_javac_diagnostics(&doc_ok, &open_docs, 1);
+        assert!(diags_ok.is_empty(), "expected no javac errors, got: {diags_ok:?}");
+
+        let app_bad = "<script>\npackage counter;\nimport counter.components.TodoRow;\nimport counter.model.Task;\nTask item = $state(new Task(123));\n</script>\n<TodoRow task={item} />\n";
+        let doc_bad = DocumentState::new(path_to_uri(&app_jui), Some(app_jui), app_bad.to_string(), 2);
+        let diags_bad = compute_javac_diagnostics(&doc_bad, &open_docs, 2);
+        assert!(!diags_bad.is_empty(), "expected javac type error for Task(123)");
+
+        let _ = fs::remove_dir_all(&proj);
+    }
 }

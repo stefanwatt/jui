@@ -80,7 +80,7 @@ mod tests {
             .expect("style_element missing raw_text");
         assert!(style_raw.utf8_text(source.as_bytes()).unwrap().contains(".app-shell"));
 
-        // Verify each_start fields in App.jui: {#each items as item, i (item)}
+        // Verify each_start fields in App.jui: {#each items as task, i (task.id())}
         fn find_first<'a>(node: tree_sitter::Node<'a>, kind: &str) -> Option<tree_sitter::Node<'a>> {
             if node.kind() == kind {
                 return Some(node);
@@ -101,7 +101,7 @@ mod tests {
         );
         assert_eq!(
             each_start.child_by_field_name("binding").unwrap().utf8_text(source.as_bytes()).unwrap(),
-            "item"
+            "task"
         );
         assert_eq!(
             each_start.child_by_field_name("index").unwrap().utf8_text(source.as_bytes()).unwrap(),
@@ -109,7 +109,7 @@ mod tests {
         );
         assert_eq!(
             each_start.child_by_field_name("key").unwrap().utf8_text(source.as_bytes()).unwrap(),
-            "item"
+            "task.id()"
         );
 
         let if_start = find_first(root, "if_start").expect("if_start not found");
@@ -122,7 +122,7 @@ mod tests {
     #[test]
     fn parses_example_todo_row_jui_without_errors() {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let row_path = manifest_dir.join("../examples/counter/TodoRow.jui");
+        let row_path = manifest_dir.join("../examples/counter/components/TodoRow.jui");
         let source = std::fs::read_to_string(&row_path)
             .unwrap_or_else(|e| panic!("Failed to read {}: {}", row_path.display(), e));
 
@@ -139,7 +139,7 @@ mod tests {
         let top_kinds: Vec<&str> = root.named_children(&mut cursor).map(|n| n.kind()).collect();
         assert_eq!(top_kinds, vec!["script_element", "element", "style_element"]);
 
-        // Verify `{index + 1}. {label}` preserves `. ` text span
+        // Verify `{task.statusBadge()} {index + 1}. {task.title()}` preserves `. ` text span
         let sexp = root.to_sexp();
         assert!(!sexp.contains("ERROR") && !sexp.contains("MISSING"));
         let div = root.named_child(1).unwrap();
@@ -149,9 +149,11 @@ mod tests {
             .named_children(&mut sc)
             .map(|n| (n.kind(), n.utf8_text(source.as_bytes()).unwrap()))
             .collect();
-        assert_eq!(span_children[1], ("interpolation", "{index + 1}"));
-        assert_eq!(span_children[2], ("text", ". "));
-        assert_eq!(span_children[3], ("interpolation", "{label}"));
+        assert_eq!(span_children[1], ("interpolation", "{task.statusBadge()}"));
+        assert_eq!(span_children[2], ("text", " "));
+        assert_eq!(span_children[3], ("interpolation", "{index + 1}"));
+        assert_eq!(span_children[4], ("text", ". "));
+        assert_eq!(span_children[5], ("interpolation", "{task.title()}"));
     }
 
     #[test]

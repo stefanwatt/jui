@@ -150,73 +150,79 @@ fn end_to_end_jui_lsp_hover_definition_completion_symbols_and_javac_diagnostics(
     let javac_clean = client.read_next_diagnostics(&app_uri);
     assert!(javac_clean.is_empty(), "javac clean diags: {javac_clean:?}");
 
-    // 3. Hover on `{count}` (line 35 -> 0-based line 34, col 37)
+    // 3. Hover on `{count}` (line 54 -> 0-based line 53)
+    let count_line = app_text.lines().position(|l| l.contains("Count: {count}")).unwrap() as u32;
+    let count_col = app_text.lines().nth(count_line as usize).unwrap().find("{count}").unwrap() as u32 + 2;
     let hover_count = client.request(
         "textDocument/hover",
         json!({
             "textDocument": { "uri": app_uri },
-            "position": { "line": 34, "character": 37 }
+            "position": { "line": count_line, "character": count_col }
         }),
     );
     let md = hover_count["result"]["contents"]["value"].as_str().unwrap_or("");
     assert!(md.contains("$state") && md.contains("State<Integer>"), "hover: {md}");
 
-    // 4. Hover on `<TodoRow` (line 57 -> 0-based line 56, col 22)
+    // 4. Hover on `<TodoRow` (imported from counter.components.TodoRow!)
+    let todo_line = app_text.lines().position(|l| l.contains("<TodoRow")).unwrap() as u32;
+    let todo_col = app_text.lines().nth(todo_line as usize).unwrap().find("TodoRow").unwrap() as u32 + 2;
     let hover_comp = client.request(
         "textDocument/hover",
         json!({
             "textDocument": { "uri": app_uri },
-            "position": { "line": 56, "character": 22 }
+            "position": { "line": todo_line, "character": todo_col }
         }),
     );
     let comp_md = hover_comp["result"]["contents"]["value"].as_str().unwrap_or("");
-    assert!(comp_md.contains("TodoRow") && comp_md.contains("label"), "hover: {comp_md}");
+    assert!(comp_md.contains("TodoRow") && comp_md.contains("task"), "hover: {comp_md}");
 
-    // 5. Go-to-definition from `{count}` -> line 4 (`int count = $state(0);`)
+    // 5. Go-to-definition from `{count}` -> `int count = $state(0);`
+    let count_decl_line = app_text.lines().position(|l| l.contains("int count = $state(0)")).unwrap() as u64;
     let def_count = client.request(
         "textDocument/definition",
         json!({
             "textDocument": { "uri": app_uri },
-            "position": { "line": 34, "character": 37 }
+            "position": { "line": count_line, "character": count_col }
         }),
     );
     assert_eq!(def_count["result"]["uri"], app_uri);
-    assert_eq!(def_count["result"]["range"]["start"]["line"], 4);
+    assert_eq!(def_count["result"]["range"]["start"]["line"], count_decl_line);
 
-    // 6. Go-to-definition from `<TodoRow` -> `TodoRow.jui`
+    // 6. Go-to-definition from `<TodoRow` -> `components/TodoRow.jui`
     let def_comp = client.request(
         "textDocument/definition",
         json!({
             "textDocument": { "uri": app_uri },
-            "position": { "line": 56, "character": 22 }
+            "position": { "line": todo_line, "character": todo_col }
         }),
     );
     assert!(
         def_comp["result"]["uri"]
             .as_str()
             .unwrap_or("")
-            .ends_with("/TodoRow.jui"),
+            .ends_with("/components/TodoRow.jui"),
         "def: {def_comp}"
     );
 
     // 7. Go-to-definition from `card` in `class="... card"` -> `.card` in `<style>`
-    let card_col = app_text.lines().nth(32).unwrap().find("card").unwrap() as u32;
+    let card_line = app_text.lines().position(|l| l.contains("p-5 card")).unwrap() as u32;
+    let card_col = app_text.lines().nth(card_line as usize).unwrap().find("card").unwrap() as u32;
     let def_css = client.request(
         "textDocument/definition",
         json!({
             "textDocument": { "uri": app_uri },
-            "position": { "line": 32, "character": card_col + 1 }
+            "position": { "line": card_line, "character": card_col + 1 }
         }),
     );
     assert_eq!(def_css["result"]["uri"], app_uri);
-    assert!(def_css["result"]["range"]["start"]["line"].as_u64().unwrap() >= 65);
+    assert!(def_css["result"]["range"]["start"]["line"].as_u64().unwrap() >= 82);
 
     // 8. Completions inside `class="..."` include scoped `.card` and Tailwind `flex`
     let comp_cls = client.request(
         "textDocument/completion",
         json!({
             "textDocument": { "uri": app_uri },
-            "position": { "line": 32, "character": card_col }
+            "position": { "line": card_line, "character": card_col }
         }),
     );
     let labels: Vec<&str> = comp_cls["result"]["items"]
