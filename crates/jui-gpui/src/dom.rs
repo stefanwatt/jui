@@ -45,6 +45,7 @@ struct CachedResolvedStyle {
     resolved: ResolvedStyle,
     css_rules_version: u64,
     is_focused: bool,
+    is_disabled: bool,
 }
 
 /// Retained DOM tree + registered CSS rules.
@@ -122,6 +123,14 @@ impl DomArena {
         self.style_resolve_count
     }
 
+    /// Returns `true` if the node is an element carrying a `disabled` attribute.
+    pub fn is_disabled(&self, node_id: u32) -> bool {
+        matches!(
+            self.nodes.get(&node_id).map(|n| &n.kind),
+            Some(NodeKind::Element(el)) if el.attrs.contains_key("disabled")
+        )
+    }
+
     /// Returns `true` if the node exists, is focusable and not disabled.
     pub fn is_focusable(&self, node_id: u32) -> bool {
         if node_id == ROOT_NODE_ID {
@@ -139,7 +148,7 @@ impl DomArena {
         }
         if matches!(
             el.tag.as_str(),
-            "input" | "textarea" | "button" | "select"
+            "input" | "textarea" | "button" | "select" | "checkbox"
         ) {
             return true;
         }
@@ -235,7 +244,7 @@ impl DomArena {
     /// Resolves and caches an element's style, recomputing only when the CSS rule
     /// version, focus state or the element's style-dirty flag has changed.
     pub fn resolve_node_style(&mut self, node_id: u32, is_focused: bool) -> ResolvedStyle {
-        let (tag, classes, inline_style, dirty) = match self.nodes.get(&node_id) {
+        let (tag, classes, inline_style, dirty, is_disabled) = match self.nodes.get(&node_id) {
             Some(DomNode {
                 kind: NodeKind::Element(el),
                 ..
@@ -244,6 +253,7 @@ impl DomArena {
                 el.classes.clone(),
                 el.attrs.get("style").cloned(),
                 el.style_dirty,
+                el.attrs.contains_key("disabled"),
             ),
             _ => return ResolvedStyle::default(),
         };
@@ -251,18 +261,22 @@ impl DomArena {
         let version = self.css_rules_version;
         if !dirty {
             if let Some(entry) = self.style_cache.get(&node_id) {
-                if entry.css_rules_version == version && entry.is_focused == is_focused {
+                if entry.css_rules_version == version
+                    && entry.is_focused == is_focused
+                    && entry.is_disabled == is_disabled
+                {
                     return entry.resolved.clone();
                 }
             }
         }
 
-        let resolved = crate::style::resolve_element_style(
+        let resolved = crate::style::resolve_element_style_with_state(
             &tag,
             &classes,
             inline_style.as_deref(),
             &self.css_rules,
             is_focused,
+            is_disabled,
         );
         self.style_resolve_count += 1;
         if let Some(DomNode {
@@ -278,9 +292,37 @@ impl DomArena {
                 resolved: resolved.clone(),
                 css_rules_version: version,
                 is_focused,
+                is_disabled,
             },
         );
         resolved
+    }
+
+    /// Returns the concatenated text content of a node subtree.
+    pub fn text_content(&self, node_id: u32) -> String {
+        let mut out = String::new();
+        self.collect_text_content(node_id, &mut out);
+        out
+    }
+
+    fn collect_text_content(&self, node_id: u32, out: &mut String) {
+        match self.nodes.get(&node_id).map(|n| &n.kind) {
+            Some(NodeKind::Text(text)) => out.push_str(text),
+            Some(NodeKind::Element(el)) => {
+                for &child in &el.children {
+                    self.collect_text_content(child, out);
+                }
+            }
+            Some(NodeKind::Anchor) | None => {}
+        }
+    }
+
+    /// Returns the element's tag name, if the node exists and is an element.
+    pub fn tag_name(&self, node_id: u32) -> Option<&str> {
+        match &self.nodes.get(&node_id)?.kind {
+            NodeKind::Element(el) => Some(el.tag.as_str()),
+            _ => None,
+        }
     }
 
     pub fn get_event_callback(&self, node_id: u32, event_type: u8) -> Option<u32> {
@@ -832,6 +874,82 @@ mod tests {
         arena.apply_command(Command::ClearCssRules);
         assert!(arena.css_rules().is_empty());
     }
+    #[test]
+    fn disabled_checkbox_and_select_dom_handling() {
+        let mut arena = DomArena::new();
+        arena.apply_command(Command::CreateElement {
+            node_id: 1,
+            tag: "button".into(),
+        });
+        arena.apply_command(Command::AppendChild {
+            parent_id: 0,
+            child_id: 1,
+        });
+        arena.apply_command(Command::SetClass {
+            node_id: 1,
+            class: "btn".into(),
+        });
+        arena.apply_command(Command::RegisterCssRule {
+            selector: ".btn:disabled".into(),
+            props: "background-color: #445566;".into(),
+        });
+        arena.apply_command(Command::SetAttr {
+            node_id: 1,
+            key: "disabled".into(),
+            value: "true".into(),
+        });
+        assert!(arena.is_disabled(1));
+        assert!(!arena.is_focusable(1));
+        let disabled_style = arena.resolve_node_style(1, false);
+        assert_eq!(disabled_style.base.bg, Some(gpui::rgb(0x445566)));
+
+        arena.apply_command(Command::RemoveAttr {
+            node_id: 1,
+            key: "disabled".into(),
+        });
+        assert!(!arena.is_disabled(1));
+        assert!(arena.is_focusable(1));
+        let enabled_style = arena.resolve_node_style(1, false);
+        assert_ne!(enabled_style.base.bg, Some(gpui::rgb(0x445566)));
+
+        // Checkbox alias is focusable, and select text_content collects option labels.
+        arena.apply_command(Command::CreateElement {
+            node_id: 2,
+            tag: "checkbox".into(),
+        });
+        arena.apply_command(Command::AppendChild {
+            parent_id: 0,
+            child_id: 2,
+        });
+        assert!(arena.is_focusable(2));
+
+        arena.apply_command(Command::CreateElement {
+            node_id: 3,
+            tag: "select".into(),
+        });
+        arena.apply_command(Command::AppendChild {
+            parent_id: 0,
+            child_id: 3,
+        });
+        arena.apply_command(Command::CreateElement {
+            node_id: 4,
+            tag: "option".into(),
+        });
+        arena.apply_command(Command::AppendChild {
+            parent_id: 3,
+            child_id: 4,
+        });
+        arena.apply_command(Command::CreateText {
+            node_id: 5,
+            text: "Alpha".into(),
+        });
+        arena.apply_command(Command::AppendChild {
+            parent_id: 4,
+            child_id: 5,
+        });
+        assert_eq!(arena.text_content(3), "Alpha");
+    }
+
     #[test]
     fn focusability_rules_and_preorder_tab_cycling() {
         let mut arena = DomArena::new();

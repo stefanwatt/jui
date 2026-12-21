@@ -11,6 +11,7 @@ pub mod dom;
 pub mod protocol;
 pub mod render;
 pub mod style;
+pub mod text_input;
 
 use std::sync::Arc;
 

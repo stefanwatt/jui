@@ -77,6 +77,11 @@ void jui_quit(void);
 - `4`: `EVENT_FOCUS` (payload: `""`; emitted on focus transitions)
 - `5`: `EVENT_BLUR` (payload: `""`; emitted on focus transitions)
 - `6`: `EVENT_KEYUP` (payload: same structured `key|ctrl|shift|alt|meta` format as `EVENT_KEYDOWN`)
+- `7`: `EVENT_CHANGE` (payload: `"true"`/`"false"` for checkboxes, or the selected option value for `<select>`)
+- `8`: `EVENT_MOUSEENTER` (payload: `""`)
+- `9`: `EVENT_MOUSELEAVE` (payload: `""`)
+- `10`: `EVENT_MOUSEDOWN` (payload: `""`)
+- `11`: `EVENT_MOUSEUP` (payload: `""`)
 
 ### Focus & Keyboard Routing
 - Focus state is a single `focused_node_id: Option<u32>`.
@@ -115,14 +120,16 @@ Every command begins with a 1-byte opcode:
 ### Supported Elements (v0.2)
 - Layout / block containers: `div`, `section`, `main`, `header`, `footer`, `ul`, `li`, `p`, `h1`, `h2`, `h3`
 - Inline text containers: `span`, `label`
-- Interactive: `button`, `input` (single-line editable text input supporting `value` and `placeholder` attrs, `EVENT_INPUT`, `EVENT_KEYDOWN`, `EVENT_KEYUP`, `EVENT_FOCUS`, `EVENT_BLUR`), `textarea`, `select` (focusable)
+- Interactive: `button`, `input` (single-line editable text input supporting `value`, `placeholder`, `type="checkbox"`, `checked`, `disabled`; `EVENT_INPUT`, `EVENT_CHANGE`, `EVENT_KEYDOWN`, `EVENT_KEYUP`, `EVENT_FOCUS`, `EVENT_BLUR`), `checkbox` (alias for checkbox input), `textarea` (multi-line editable text input supporting `value`, `placeholder`, `disabled`; Enter inserts newlines, Up/Down move lines with vertical scrolling), `select` with `option` children (click or Enter/Space opens an anchored dropdown, Up/Down/Enter/Escape navigate; selecting emits `EVENT_CHANGE` with the option value), `img` (`src` resolved via assets dir and rendered with `gpui::img`), `svg` (`src` resolved via assets dir and rendered with `gpui::svg().path(...)`, tinted with `text_color`)
+- `disabled` on interactive elements (`button`, `input`, `textarea`, `select`) blocks click, input, change, and focus, and enables `:disabled` (and Tailwind `disabled:`) styling.
+- Text inputs maintain per-node editing state (char-based cursor, selection anchor, horizontal scroll); controlled `SET_ATTR("value", ...)` echoes preserve cursor/selection, while external value changes clamp the cursor and clear the selection.
 - Comment/marker anchor (optional): `comment` or `CREATE_ANCHOR` (`NodeKind::Anchor`, used as a `{#if}` / `{#each}` anchor; renders nothing in GPUI without affecting adjacent text coalescing).
 
 ### Styling Resolution (Tailwind Utilities + Scoped `<style>` CSS)
 - Classes in `SET_CLASS` are whitespace-separated (e.g. `"flex flex-col gap-4 p-6 card jui-abc123"`).
 - Rust applies styles in order:
   1. Default tag styles (e.g. `h1` bold/larger, `button` clickable cursor + default padding/bg/rounded, `input` border + padding + focus ring).
-  2. Matching `REGISTER_CSS_RULE` entries (supports `.class`, `tag`, `tag.class`, `.a.b`, and `:hover` / `:focus` pseudo-class variants!).
+  2. Matching `REGISTER_CSS_RULE` entries (supports `.class`, `tag`, `tag.class`, `.a.b`, and `:hover` / `:focus` / `:disabled` pseudo-class variants!).
   3. Tailwind utility classes (flex, flex-col, flex-row, flex-1, shrink-0, min-h-0, min-w-0, items-center, justify-between, justify-center, gap-N, p-N, px-N, py-N, m-N, mx-N, my-N, w-full, h-full, text-sm/base/lg/xl/2xl, font-bold/semibold/medium, rounded/rounded-md/rounded-lg/rounded-xl, bg-*, text-*, border, border-*, cursor-pointer, overflow-hidden/auto/scroll, overflow-y-auto/scroll, overflow-x-auto/scroll, hover:*, focus:*, etc.).
   4. Inline `style` attribute (`SET_ATTR("style", "color:#fff;padding:8px;")`).
 - Resolved styles are cached per node and invalidated by `css_rules_version` changes (`REGISTER_CSS_RULE` / `CLEAR_CSS_RULES`), `SET_CLASS`, `SET_ATTR("style"|"disabled")`, `REMOVE_ATTR`, and focus-state changes.
@@ -186,7 +193,7 @@ Rust crate export:
   - `public void dispose()`
 
 ### `dev.jui.dom`
-- `EventRegistry` constants: `EVENT_CLICK = 1`, `EVENT_INPUT = 2`, `EVENT_KEYDOWN = 3`, `EVENT_FOCUS = 4`, `EVENT_BLUR = 5`, `EVENT_KEYUP = 6`.
+- `EventRegistry` constants: `EVENT_CLICK = 1`, `EVENT_INPUT = 2`, `EVENT_KEYDOWN = 3`, `EVENT_FOCUS = 4`, `EVENT_BLUR = 5`, `EVENT_KEYUP = 6`, `EVENT_CHANGE = 7`, `EVENT_MOUSEENTER = 8`, `EVENT_MOUSELEAVE = 9`, `EVENT_MOUSEDOWN = 10`, `EVENT_MOUSEUP = 11`.
 - `public sealed class Node permits Element, TextNode, AnchorNode` (has `public int id()`, `public void remove()`)
 - `public final class Element extends Node`:
   - `public Element setClass(String className)`
@@ -199,6 +206,11 @@ Rust crate export:
   - `public Element onKeyUp(Consumer<KeyEvent> handler)`
   - `public Element onFocus(Runnable handler)`
   - `public Element onBlur(Runnable handler)`
+  - `public Element onChange(Consumer<InputEvent> handler)`
+  - `public Element onMouseEnter(Runnable handler)`
+  - `public Element onMouseLeave(Runnable handler)`
+  - `public Element onMouseDown(Runnable handler)`
+  - `public Element onMouseUp(Runnable handler)`
   - `public Element appendChild(Node child)`
   - `public Element insertBefore(Node child, Node anchor)`
 - `public final class TextNode extends Node`:

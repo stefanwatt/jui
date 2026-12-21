@@ -1046,7 +1046,7 @@ fn emit_attribute_expr(
     let id = builder.next_id();
 
     let (prefix, suffix) = match attr_name {
-        "oninput" => (
+        "oninput" | "onchange" => (
             format!("{pad}java.util.function.Consumer<InputEvent> __h{id} = "),
             ";",
         ),
@@ -1054,7 +1054,8 @@ fn emit_attribute_expr(
             format!("{pad}java.util.function.Consumer<KeyEvent> __h{id} = "),
             ";",
         ),
-        "onclick" | "onfocus" | "onblur" => {
+        "onclick" | "onfocus" | "onblur" | "onmouseenter" | "onmouseleave" | "onmousedown"
+        | "onmouseup" => {
             if expr_text.contains("->") || expr_text.contains("::") || expr_text.contains('.') {
                 (format!("{pad}Runnable __h{id} = "), ";")
             } else {
@@ -1436,6 +1437,24 @@ mod tests {
         let doc = build_shadow_java("Events", src);
         assert!(doc.java_source.contains("Runnable __h"));
         assert!(doc.java_source.contains("java.util.function.Consumer<KeyEvent> __h"));
+    }
+
+    #[test]
+    fn maps_change_and_mouse_event_handler_attrs() {
+        let src = r#"<script>
+    boolean checked = $state(false);
+    int hovers = $state(0);
+</script>
+<div>
+    <input type="checkbox" checked={checked} onchange={(e) -> checked = e.value().equals("true")} />
+    <button onmouseenter={() -> hovers++} onmouseleave={() -> hovers--} onmousedown={() -> hovers++} onmouseup={() -> hovers--}>Hover</button>
+</div>
+"#;
+        let doc = build_shadow_java("Events", src);
+        assert!(doc
+            .java_source
+            .contains("java.util.function.Consumer<InputEvent> __h"));
+        assert!(doc.java_source.contains("Runnable __h"));
     }
 
 }

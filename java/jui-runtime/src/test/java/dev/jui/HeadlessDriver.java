@@ -20,7 +20,9 @@ import java.util.List;
  * <p>Mounts a compiled entry component into {@link Dom} with a capturing {@link CommandSink},
  * emits each flushed binary command buffer as a {@code BATCH <hex>} line, and accepts
  * synthetic event lines ({@code CLICK <cbId>}, {@code INPUT <cbId> <text>},
- * {@code KEYDOWN <cbId> <key>}, {@code DISPOSE}, {@code COUNT}, {@code QUIT}) on stdin.
+ * {@code CHANGE <cbId> <value>}, {@code KEYDOWN <cbId> <key>},
+ * {@code MOUSEENTER <cbId>}, {@code MOUSELEAVE <cbId>}, {@code MOUSEDOWN <cbId>},
+ * {@code MOUSEUP <cbId>}, {@code DISPOSE}, {@code COUNT}, {@code QUIT}) on stdin.
  *
  * <p>The actual process stdout is reserved for the protocol; {@code System.out} is redirected
  * to stderr so component effects (such as {@code System.out.println}) cannot corrupt it.
@@ -103,7 +105,22 @@ public final class HeadlessDriver {
                             EventRegistry.dispatch(Integer.parseInt(rest), EventRegistry.EVENT_INPUT, "");
                         } else {
                             int cbId = Integer.parseInt(rest.substring(0, sep));
-                            EventRegistry.dispatch(cbId, EventRegistry.EVENT_INPUT, rest.substring(sep + 1));
+                            EventRegistry.dispatch(
+                                    cbId,
+                                    EventRegistry.EVENT_INPUT,
+                                    unescapePayload(rest.substring(sep + 1)));
+                        }
+                    } else if (trimmed.startsWith("CHANGE ")) {
+                        String rest = trimmed.substring("CHANGE ".length());
+                        int sep = rest.indexOf(' ');
+                        if (sep < 0) {
+                            EventRegistry.dispatch(Integer.parseInt(rest), EventRegistry.EVENT_CHANGE, "");
+                        } else {
+                            int cbId = Integer.parseInt(rest.substring(0, sep));
+                            EventRegistry.dispatch(
+                                    cbId,
+                                    EventRegistry.EVENT_CHANGE,
+                                    unescapePayload(rest.substring(sep + 1)));
                         }
                     } else if (trimmed.startsWith("KEYDOWN ")) {
                         String rest = trimmed.substring("KEYDOWN ".length());
@@ -114,6 +131,26 @@ public final class HeadlessDriver {
                             int cbId = Integer.parseInt(rest.substring(0, sep));
                             EventRegistry.dispatch(cbId, EventRegistry.EVENT_KEYDOWN, rest.substring(sep + 1));
                         }
+                    } else if (trimmed.startsWith("MOUSEENTER ")) {
+                        EventRegistry.dispatch(
+                                Integer.parseInt(trimmed.substring("MOUSEENTER ".length()).trim()),
+                                EventRegistry.EVENT_MOUSEENTER,
+                                "");
+                    } else if (trimmed.startsWith("MOUSELEAVE ")) {
+                        EventRegistry.dispatch(
+                                Integer.parseInt(trimmed.substring("MOUSELEAVE ".length()).trim()),
+                                EventRegistry.EVENT_MOUSELEAVE,
+                                "");
+                    } else if (trimmed.startsWith("MOUSEDOWN ")) {
+                        EventRegistry.dispatch(
+                                Integer.parseInt(trimmed.substring("MOUSEDOWN ".length()).trim()),
+                                EventRegistry.EVENT_MOUSEDOWN,
+                                "");
+                    } else if (trimmed.startsWith("MOUSEUP ")) {
+                        EventRegistry.dispatch(
+                                Integer.parseInt(trimmed.substring("MOUSEUP ".length()).trim()),
+                                EventRegistry.EVENT_MOUSEUP,
+                                "");
                     } else {
                         throw new IllegalArgumentException("unknown command: " + trimmed);
                     }
@@ -129,6 +166,36 @@ public final class HeadlessDriver {
         } catch (Throwable t) {
             t.printStackTrace(System.err);
         }
+    }
+
+    private static String unescapePayload(String raw) {
+        if (raw.indexOf('\\') < 0) {
+            return raw;
+        }
+        StringBuilder out = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char ch = raw.charAt(i);
+            if (ch == '\\' && i + 1 < raw.length()) {
+                char next = raw.charAt(i + 1);
+                if (next == 'n') {
+                    out.append('\n');
+                    i++;
+                    continue;
+                }
+                if (next == 'r') {
+                    out.append('\r');
+                    i++;
+                    continue;
+                }
+                if (next == '\\') {
+                    out.append('\\');
+                    i++;
+                    continue;
+                }
+            }
+            out.append(ch);
+        }
+        return out.toString();
     }
 
     private static void emitBatches(PrintStream protocol, CapturingSink sink) {

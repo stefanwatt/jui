@@ -39,3 +39,19 @@
 
 - Depends on #4 (focus manager, key routing, scroll handles, style cache).
 - Unblocks #7 (`bind:value` / `bind:checked`).
+
+### Implementation summary
+
+- Added `crates/jui-gpui/src/text_input.rs` with pure-Rust `TextInputState` (char-based cursor, selection anchor, horizontal scroll, word/line navigation, select/copy/cut/paste, multi-line movement, controlled value reconciliation) and thorough unit tests.
+- Upgraded `crates/jui-gpui/src/render.rs`: real editable `<input>` and `<textarea>` with selection highlight bands, clipboard shortcuts, controlled echo/reset handling, and textarea `ScrollHandle`; checkbox inputs/aliases; `<select>` with `deferred(anchored(...))` dropdown; `<img>` via `gpui::img`; `<svg>` via `gpui::svg().path(...)` with `text_color`; disabled interaction blocking; mouse enter/leave/down/up events.
+- Added `EVENT_CHANGE` (7), `EVENT_MOUSEENTER` (8), `EVENT_MOUSELEAVE` (9), `EVENT_MOUSEDOWN` (10), `EVENT_MOUSEUP` (11) to SPEC, protocol, render, Java `EventRegistry`/`Element`, HeadlessDriver, E2E harness, and compiler codegen (`onchange`, `onmouseenter`, `onmouseleave`, `onmousedown`, `onmouseup`).
+- Added `:disabled` selector/Tailwind `disabled:` support in `style.rs` and disabled style cache invalidation in `DomArena`.
+- Updated LSP `HTML_ELEMENTS`, `BUILTIN_ATTRS`, `:disabled` completion, and shadow event typing for new tags/attrs/events.
+- Added E2E fixture coverage for checkbox/select `EVENT_CHANGE`, textarea multi-line input, disabled button focus/style, mouseenter dispatch, and media `src` attributes, plus Java `RuntimeTest` coverage for new event constants/handlers.
+
+### Verification
+
+- `./scripts/verify.sh` passes with 0 failures:
+  - JUI Runtime Tests: 25 passed, 0 failed
+  - jui-gpui: 28 passed; jui-lsp: 17 passed; jui-compiler: 12 passed; tree-sitter-jui: 4 passed
+  - E2E tests: 4 passed; LSP integration tests: 1 passed

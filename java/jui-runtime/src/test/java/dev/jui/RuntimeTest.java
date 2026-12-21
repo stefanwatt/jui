@@ -63,6 +63,7 @@ public final class RuntimeTest {
         run("testCommandBufferExactByteLayoutAllOpcodes", RuntimeTest::testCommandBufferExactByteLayoutAllOpcodes);
         run("testEventsAndSubtreeCleanup", RuntimeTest::testEventsAndSubtreeCleanup);
         run("testFocusBlurKeyUpEventsAndKeyEventModifiers", RuntimeTest::testFocusBlurKeyUpEventsAndKeyEventModifiers);
+        run("testChangeAndMouseEvents", RuntimeTest::testChangeAndMouseEvents);
         run("testDomDiffCachesAndNewOpcodes", RuntimeTest::testDomDiffCachesAndNewOpcodes);
         run("testControlledInputResetEdgeCase", RuntimeTest::testControlledInputResetEdgeCase);
         run("testMountIfTogglingAndDisposal", RuntimeTest::testMountIfTogglingAndDisposal);
@@ -1491,6 +1492,65 @@ public final class RuntimeTest {
         container.remove();
         Dom.flush();
         assertEquals(0, EventRegistry.registeredCount(), "removing subtree cleans up keydown handler too");
+    }
+
+    private static void testChangeAndMouseEvents() {
+        RecordingSink sink = resetRuntime();
+
+        assertEquals(7, (int) EventRegistry.EVENT_CHANGE, "EVENT_CHANGE constant");
+        assertEquals(8, (int) EventRegistry.EVENT_MOUSEENTER, "EVENT_MOUSEENTER constant");
+        assertEquals(9, (int) EventRegistry.EVENT_MOUSELEAVE, "EVENT_MOUSELEAVE constant");
+        assertEquals(10, (int) EventRegistry.EVENT_MOUSEDOWN, "EVENT_MOUSEDOWN constant");
+        assertEquals(11, (int) EventRegistry.EVENT_MOUSEUP, "EVENT_MOUSEUP constant");
+
+        Element checkbox = Dom.createElement("input");
+        Element panel = Dom.createElement("div");
+        panel.appendChild(checkbox);
+        Dom.root().appendChild(panel);
+
+        List<String> events = new ArrayList<>();
+        checkbox.onChange(e -> events.add("change:" + e.value()));
+        checkbox.onMouseEnter(() -> events.add("enter"));
+        checkbox.onMouseLeave(() -> events.add("leave"));
+        checkbox.onMouseDown(() -> events.add("down"));
+        checkbox.onMouseUp(() -> events.add("up"));
+        Dom.flush();
+
+        assertEquals(5, EventRegistry.registeredCount(), "5 change/mouse handlers registered");
+        Map<Integer, Integer> cbByEvent = new HashMap<>();
+        for (DecodedCmd cmd : sink.commandsOfOpcode(CommandBuffer.OP_REGISTER_EVENT)) {
+            cbByEvent.put(cmd.a2(), cmd.a3());
+        }
+        int changeCb = cbByEvent.get((int) EventRegistry.EVENT_CHANGE);
+        int enterCb = cbByEvent.get((int) EventRegistry.EVENT_MOUSEENTER);
+        int leaveCb = cbByEvent.get((int) EventRegistry.EVENT_MOUSELEAVE);
+        int downCb = cbByEvent.get((int) EventRegistry.EVENT_MOUSEDOWN);
+        int upCb = cbByEvent.get((int) EventRegistry.EVENT_MOUSEUP);
+        assertEquals(true, changeCb > 0, "CHANGE registration emitted");
+        assertEquals(true, enterCb > 0, "MOUSEENTER registration emitted");
+        assertEquals(true, leaveCb > 0, "MOUSELEAVE registration emitted");
+        assertEquals(true, downCb > 0, "MOUSEDOWN registration emitted");
+        assertEquals(true, upCb > 0, "MOUSEUP registration emitted");
+
+        EventRegistry.dispatch(changeCb, EventRegistry.EVENT_CHANGE, "true");
+        EventRegistry.dispatch(enterCb, EventRegistry.EVENT_MOUSEENTER, "");
+        EventRegistry.dispatch(leaveCb, EventRegistry.EVENT_MOUSELEAVE, "");
+        EventRegistry.dispatch(downCb, EventRegistry.EVENT_MOUSEDOWN, "");
+        EventRegistry.dispatch(upCb, EventRegistry.EVENT_MOUSEUP, "");
+        assertEquals(
+                List.of("change:true", "enter", "leave", "down", "up"),
+                events,
+                "change and mouse event payloads dispatched");
+
+        sink.clear();
+        checkbox.onChange(null);
+        checkbox.onMouseEnter(null);
+        checkbox.onMouseLeave(null);
+        checkbox.onMouseDown(null);
+        checkbox.onMouseUp(null);
+        Dom.flush();
+        assertEquals(0, EventRegistry.registeredCount(), "all change/mouse handlers unregistered");
+        assertEquals(5, sink.commandsOfOpcode(CommandBuffer.OP_UNREGISTER_EVENT).size(), "5 unregister commands");
     }
 
     // =========================================================================

@@ -724,6 +724,26 @@ impl<'a> CodeGenerator<'a> {
                 self.emit_consumer_handler(&var, "onKeyUp", &attr.value, env)?;
                 continue;
             }
+            if lower_name == "onchange" {
+                self.emit_consumer_handler(&var, "onChange", &attr.value, env)?;
+                continue;
+            }
+            if lower_name == "onmouseenter" {
+                self.emit_runnable_handler(&var, "onMouseEnter", "onmouseenter", &attr.value, env)?;
+                continue;
+            }
+            if lower_name == "onmouseleave" {
+                self.emit_runnable_handler(&var, "onMouseLeave", "onmouseleave", &attr.value, env)?;
+                continue;
+            }
+            if lower_name == "onmousedown" {
+                self.emit_runnable_handler(&var, "onMouseDown", "onmousedown", &attr.value, env)?;
+                continue;
+            }
+            if lower_name == "onmouseup" {
+                self.emit_runnable_handler(&var, "onMouseUp", "onmouseup", &attr.value, env)?;
+                continue;
+            }
 
             match &attr.value {
                 AttrValue::BoolTrue => {

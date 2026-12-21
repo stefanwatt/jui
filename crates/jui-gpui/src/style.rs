@@ -15,6 +15,7 @@ pub struct CssSelector {
     pub classes: Vec<String>,
     pub hover: bool,
     pub focus: bool,
+    pub disabled: bool,
 }
 
 impl CssSelector {
@@ -33,6 +34,7 @@ impl CssSelector {
 
         let mut hover = false;
         let mut focus = false;
+        let mut disabled = false;
         let mut tag: Option<String> = None;
         let mut classes: Vec<String> = Vec::new();
 
@@ -52,6 +54,8 @@ impl CssSelector {
                 hover = true;
             } else if pseudo.eq_ignore_ascii_case("focus") {
                 focus = true;
+            } else if pseudo.eq_ignore_ascii_case("disabled") {
+                disabled = true;
             }
             rest = &after[pseudo_end..];
         }
@@ -87,6 +91,7 @@ impl CssSelector {
             classes,
             hover,
             focus,
+            disabled,
         })
     }
 
@@ -108,10 +113,24 @@ impl CssSelector {
 
     /// Matches including dynamic pseudo-class requirements.
     pub fn matches_state(&self, tag: &str, element_classes: &[String], is_focused: bool) -> bool {
+        self.matches_state_with_disabled(tag, element_classes, is_focused, false)
+    }
+
+    /// Matches including `:focus` and `:disabled` pseudo-class requirements.
+    pub fn matches_state_with_disabled(
+        &self,
+        tag: &str,
+        element_classes: &[String],
+        is_focused: bool,
+        is_disabled: bool,
+    ) -> bool {
         if !self.matches(tag, element_classes) {
             return false;
         }
         if self.focus && !is_focused {
+            return false;
+        }
+        if self.disabled && !is_disabled {
             return false;
         }
         true
@@ -475,6 +494,18 @@ pub fn resolve_element_style(
     css_rules: &[CssRule],
     is_focused: bool,
 ) -> ResolvedStyle {
+    resolve_element_style_with_state(tag, classes, inline_style, css_rules, is_focused, false)
+}
+
+/// Resolves an element's style including `:focus` and `:disabled` pseudo-class state.
+pub fn resolve_element_style_with_state(
+    tag: &str,
+    classes: &[String],
+    inline_style: Option<&str>,
+    css_rules: &[CssRule],
+    is_focused: bool,
+    is_disabled: bool,
+) -> ResolvedStyle {
     let mut resolved = ResolvedStyle::default();
 
     // 1. Default tag styles
@@ -483,7 +514,7 @@ pub fn resolve_element_style(
     // 2. Matching registered CSS rules
     for rule in css_rules {
         for sel in &rule.selectors {
-            if !sel.matches_state(tag, classes, is_focused) {
+            if !sel.matches_state_with_disabled(tag, classes, is_focused, is_disabled) {
                 continue;
             }
             let target = if sel.hover {
@@ -500,8 +531,12 @@ pub fn resolve_element_style(
     // 3. Tailwind utility classes
     for class in classes {
         if let Some(focus_cls) = class.strip_prefix("focus:") {
-            if is_focused {
+            if is_focused && !is_disabled {
                 apply_tailwind_class(&mut resolved.base, focus_cls);
+            }
+        } else if let Some(disabled_cls) = class.strip_prefix("disabled:") {
+            if is_disabled {
+                apply_tailwind_class(&mut resolved.base, disabled_cls);
             }
         } else if let Some(hover_cls) = class.strip_prefix("hover:") {
             apply_tailwind_class(&mut resolved.hover, hover_cls);
@@ -518,7 +553,7 @@ pub fn resolve_element_style(
     }
 
     // Default focus ring for focused form controls.
-    if is_focused && matches!(tag, "input" | "textarea" | "select") {
+    if is_focused && !is_disabled && matches!(tag, "input" | "textarea" | "select" | "checkbox") {
         resolved.base.border_color = Some(rgb(0x89b4fa));
         if resolved.base.border_top.is_none() {
             resolved.base.set_border_all(px(1.5).into());
@@ -575,6 +610,60 @@ fn apply_default_tag_style(tag: &str, base: &mut StyleBlock, hover: &mut StyleBl
             base.padding_bottom = Some(px(6.0).into());
             base.padding_left = Some(px(10.0).into());
             base.padding_right = Some(px(10.0).into());
+        }
+        "textarea" => {
+            base.display = Some(Display::Flex);
+            base.flex_direction = Some(FlexDirection::Column);
+            base.align_items = Some(AlignItems::Start);
+            base.flex_grow = Some(1.0);
+            base.flex_shrink = Some(1.0);
+            base.min_width = Some(px(140.0).into());
+            base.min_height = Some(px(72.0).into());
+            base.cursor = Some(CursorStyle::IBeam);
+            base.bg = Some(rgb(0x181825));
+            base.text_color = Some(rgb(0xcdd6f4));
+            base.border_color = Some(rgb(0x45475a));
+            base.set_border_all(px(1.0).into());
+            base.border_radius = Some(px(6.0).into());
+            base.padding_top = Some(px(6.0).into());
+            base.padding_bottom = Some(px(6.0).into());
+            base.padding_left = Some(px(10.0).into());
+            base.padding_right = Some(px(10.0).into());
+        }
+        "select" => {
+            base.display = Some(Display::Flex);
+            base.flex_direction = Some(FlexDirection::Row);
+            base.align_items = Some(AlignItems::Center);
+            base.justify_content = Some(JustifyContent::SpaceBetween);
+            base.min_width = Some(px(100.0).into());
+            base.min_height = Some(px(36.0).into());
+            base.cursor = Some(CursorStyle::PointingHand);
+            base.bg = Some(rgb(0x181825));
+            base.text_color = Some(rgb(0xcdd6f4));
+            base.border_color = Some(rgb(0x45475a));
+            base.set_border_all(px(1.0).into());
+            base.border_radius = Some(px(6.0).into());
+            base.padding_top = Some(px(6.0).into());
+            base.padding_bottom = Some(px(6.0).into());
+            base.padding_left = Some(px(10.0).into());
+            base.padding_right = Some(px(10.0).into());
+        }
+        "checkbox" => {
+            base.display = Some(Display::Flex);
+            base.align_items = Some(AlignItems::Center);
+            base.justify_content = Some(JustifyContent::Center);
+            base.width = Some(gpui::Length::Definite(px(18.0).into()));
+            base.height = Some(gpui::Length::Definite(px(18.0).into()));
+            base.cursor = Some(CursorStyle::PointingHand);
+            base.bg = Some(rgb(0x181825));
+            base.text_color = Some(rgb(0x11111b));
+            base.border_color = Some(rgb(0x45475a));
+            base.set_border_all(px(1.0).into());
+            base.border_radius = Some(px(4.0).into());
+        }
+        "svg" => {
+            base.width = Some(gpui::Length::Definite(px(20.0).into()));
+            base.height = Some(gpui::Length::Definite(px(20.0).into()));
         }
         "ul" => {
             base.display = Some(Display::Flex);
@@ -1693,4 +1782,58 @@ mod tests {
         assert_eq!(resolved.base.overflow_y, Some(Overflow::Scroll));
     }
 
+    #[test]
+    fn css_disabled_selector_and_tailwind_disabled_variant() {
+        let sel_disabled = CssSelector::parse(".btn.jui-1:disabled").unwrap();
+        assert!(sel_disabled.disabled);
+        let classes = vec!["btn".to_string(), "jui-1".to_string()];
+        assert!(!sel_disabled.matches_state_with_disabled("button", &classes, false, false));
+        assert!(sel_disabled.matches_state_with_disabled("button", &classes, false, true));
+
+        let rules = vec![
+            CssRule::parse(".btn.jui-1", "background-color: #313244;"),
+            CssRule::parse(".btn.jui-1:disabled", "background-color: #585b70;"),
+        ];
+        let enabled = resolve_element_style_with_state(
+            "button",
+            &classes,
+            None,
+            &rules,
+            false,
+            false,
+        );
+        assert_eq!(enabled.base.bg, Some(rgb(0x313244)));
+        let disabled = resolve_element_style_with_state(
+            "button",
+            &classes,
+            None,
+            &rules,
+            false,
+            true,
+        );
+        assert_eq!(disabled.base.bg, Some(rgb(0x585b70)));
+
+        let tw = vec![
+            "bg-slate-800".to_string(),
+            "disabled:bg-red-500".to_string(),
+        ];
+        let enabled_tw = resolve_element_style_with_state(
+            "button",
+            &tw,
+            None,
+            &[],
+            false,
+            false,
+        );
+        assert_eq!(enabled_tw.base.bg, Some(rgb(0x1e293b)));
+        let disabled_tw = resolve_element_style_with_state(
+            "button",
+            &tw,
+            None,
+            &[],
+            false,
+            true,
+        );
+        assert_eq!(disabled_tw.base.bg, Some(rgb(0xef4444)));
+    }
 }
