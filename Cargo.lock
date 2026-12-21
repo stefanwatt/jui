@@ -2633,6 +2633,7 @@ name = "jui-cli"
 version = "0.1.0"
 dependencies = [
  "jui-compiler",
+ "jui-gpui",
  "jui-lsp",
  "serde_json",
 ]

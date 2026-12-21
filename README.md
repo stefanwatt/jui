@@ -35,8 +35,18 @@ cargo build
 
 ## Running Tests
 
+Single verification command (inside `nix develop`, or with OpenJDK 25 `javac`/`java` and `cargo` on `PATH`):
+
 ```bash
-# Rust workspace tests (tree-sitter-jui, jui-compiler, jui-cli, jui-gpui)
+./scripts/verify.sh
+```
+
+This rebuilds the Java 25 runtime and test classes, runs `dev.jui.RuntimeTest`, and runs the Rust workspace tests (including the headless E2E suite in `crates/jui-cli/tests/e2e_tests.rs`). The E2E harness compiles `java/jui-runtime` + its headless driver into a temporary directory with `javac --release 25`, so it works from a fresh checkout without a display server and fails with an explicit message if `javac`/`java` is missing.
+
+Individual commands:
+
+```bash
+# Rust workspace tests (tree-sitter-jui, jui-compiler, jui-cli, jui-gpui, including E2E)
 nix develop --command cargo test
 
 # Tree-sitter grammar corpus tests

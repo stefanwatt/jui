@@ -13,4 +13,5 @@ jui-compiler = { path = "../jui-compiler" }
 jui-lsp = { path = "../jui-lsp" }
 
 [dev-dependencies]
+jui-gpui = { path = "../jui-gpui" }
 serde_json = "1"
