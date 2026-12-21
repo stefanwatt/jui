@@ -471,7 +471,8 @@ fn classify_from_ts_node(leaf: Node<'_>, text: &str, byte_offset: usize) -> Opti
                     return Some(CursorContext::InStyle);
                 }
             }
-            "raw_expression" | "expression" | "interpolation" => {
+            "raw_expression" | "expression" | "interpolation" | "type" | "snippet_param"
+            | "const_tag" => {
                 in_expression = true;
             }
             "quoted_attribute_value" | "attribute_value" => {
@@ -693,6 +694,9 @@ fn collect_each_vars_in_nodes(nodes: &[MarkupNode], line_1based: usize, out: &mu
             }
             MarkupNode::KeyBlock(KeyBlockNode { body, .. }) => {
                 collect_each_vars_in_nodes(body, line_1based, out);
+            }
+            MarkupNode::SnippetBlock(snippet) => {
+                collect_each_vars_in_nodes(&snippet.body, line_1based, out);
             }
             MarkupNode::EachBlock(EachBlockNode {
                 iterable,

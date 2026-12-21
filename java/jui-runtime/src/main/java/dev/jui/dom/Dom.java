@@ -36,11 +36,11 @@ public final class Dom {
 
     /**
      * Mounts a resolved snippet object (e.g. {@code Snippet0}..{@code Snippet4} or {@code Slot})
-     * inside a reactive render region.
+     * inside a reactive render region with full compile-time type safety.
      */
     @FunctionalInterface
-    public interface SnippetBinder {
-        void mount(Object snippet, Element parent, Node anchor);
+    public interface SnippetBinder<S> {
+        void mount(S snippet, Element parent, Node anchor);
     }
 
     private static final CommandBuffer commandBuffer = new CommandBuffer();
@@ -253,13 +253,14 @@ public final class Dom {
      * Reactive typed snippet render tag ({@code {@render snippet(args...)}} and
      * {@code {@render snippet?.(args...)}}).
      */
-    public static void mountRender(
+    public static <S> void mountRender(
             Element parent,
             Node anchor,
-            Supplier<?> resolved,
+            Supplier<S> resolved,
             boolean optional,
-            SnippetBinder binder
+            SnippetBinder<S> binder
     ) {
+        Signal.checkUiThread();
         Objects.requireNonNull(parent, "parent");
         Objects.requireNonNull(resolved, "resolved");
         Objects.requireNonNull(binder, "binder");
@@ -278,15 +279,9 @@ public final class Dom {
         final boolean[] initializedRef = new boolean[1];
 
         hostOwner.runWith(() -> Signal.renderEffect(() -> {
-            Object next = resolved.get();
+            S next = resolved.get();
             if (initializedRef[0] && currentSnippetRef[0] == next) {
                 return;
-            }
-            if (next == null && (initializedRef[0] || !optional)) {
-                if (!optional) {
-                    throw new NullPointerException(
-                            "Cannot render a null snippet (`{@render ...}`); use `?.(...)` for an optional snippet");
-                }
             }
             Signal.untracked(() -> {
                 if (snippetOwnerRef[0] != null) {
@@ -297,6 +292,10 @@ public final class Dom {
                 initializedRef[0] = true;
                 currentSnippetRef[0] = next;
                 if (next == null) {
+                    if (!optional) {
+                        throw new NullPointerException(
+                                "Cannot render a null snippet (`{@render ...}`); use `?.(...)` for an optional snippet");
+                    }
                     return null;
                 }
                 Owner snippetOwner = hostOwner.createChild();
@@ -306,7 +305,7 @@ public final class Dom {
                 activeRegionRef[0] = region;
                 mountRegionStack.push(region);
                 try {
-                    final Object snippet = next;
+                    final S snippet = next;
                     snippetOwner.runWith(() -> binder.mount(snippet, parent, anchor));
                 } finally {
                     mountRegionStack.pop();

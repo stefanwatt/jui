@@ -289,6 +289,50 @@ pub struct RewriteEnv {
     pub snippet_vars: HashMap<String, String>,
 }
 
+impl RewriteEnv {
+    pub fn clear_template_binding(&mut self, name: &str) {
+        self.each_vars.remove(name);
+        self.snippet_vars.remove(name);
+        self.snippet_params.remove(name);
+        self.const_vars.remove(name);
+    }
+
+    pub fn bind_each_var(&mut self, name: String, var: String) {
+        self.clear_template_binding(&name);
+        self.each_vars.insert(name, var);
+    }
+
+    pub fn bind_snippet_var(&mut self, name: String, var: String) {
+        self.clear_template_binding(&name);
+        self.snippet_vars.insert(name, var);
+    }
+
+    pub fn bind_snippet_param(&mut self, name: String, var: String) {
+        self.clear_template_binding(&name);
+        self.snippet_params.insert(name, var);
+    }
+
+    pub fn bind_const_var(&mut self, name: String, var: String) {
+        self.clear_template_binding(&name);
+        self.const_vars.insert(name, var);
+    }
+
+    pub fn has_template_binding(&self, name: &str) -> bool {
+        self.each_vars.contains_key(name)
+            || self.snippet_vars.contains_key(name)
+            || self.snippet_params.contains_key(name)
+            || self.const_vars.contains_key(name)
+    }
+
+    pub fn template_supplier_var(&self, name: &str) -> Option<&str> {
+        self.each_vars
+            .get(name)
+            .or_else(|| self.snippet_params.get(name))
+            .or_else(|| self.const_vars.get(name))
+            .map(String::as_str)
+    }
+}
+
 // ---- Style IR ----
 
 #[derive(Debug, Clone)]

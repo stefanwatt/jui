@@ -177,6 +177,14 @@ pub fn build_shadow_java(component_name: &str, jui_source: &str) -> ShadowDoc {
     };
     emit_script_body(&mut builder, body_lines);
 
+    let has_children_decl = body_lines.iter().any(|l| {
+        let t = l.text.trim();
+        t.contains(" children ") || t.contains(" children=") || t.contains(" children;")
+    });
+    if !has_children_decl {
+        builder.push_synthetic_line("    private Slot children;");
+    }
+
     // 4. Project markup expressions into synthetic `void __jui_template__() { ... }`.
     builder.push_synthetic_line("    void __jui_template__() {");
     project_markup(&mut builder, jui_source, &line_index);
@@ -704,7 +712,21 @@ fn project_markup(builder: &mut ShadowBuilder, jui_source: &str, line_index: &Li
     let Some(tree) = parser.parse(jui_source, None) else {
         return;
     };
-    walk_node(builder, tree.root_node(), jui_source, line_index, 2);
+    let root = tree.root_node();
+    // Hoist top-level `{#snippet}` declarations first to match `codegen.rs` visibility.
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        if child.kind() == "snippet_block" {
+            emit_snippet_block(builder, child, jui_source, line_index, 2);
+        }
+    }
+    let mut cursor2 = root.walk();
+    for child in root.children(&mut cursor2) {
+        if child.kind() == "snippet_block" {
+            continue;
+        }
+        walk_node(builder, child, jui_source, line_index, 2);
+    }
 }
 
 fn walk_node(
@@ -774,6 +796,31 @@ fn walk_node(
                 &prefix,
                 ");",
             );
+        }
+
+        "element" => {
+            let mut has_scoped_child = false;
+            let mut c = node.walk();
+            for child in node.children(&mut c) {
+                if matches!(child.kind(), "const_tag" | "snippet_block") {
+                    has_scoped_child = true;
+                    break;
+                }
+            }
+            if has_scoped_child {
+                let pad = "    ".repeat(indent);
+                builder.push_synthetic_line(&format!("{pad}{{"));
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    walk_node(builder, child, jui_source, line_index, indent + 1);
+                }
+                builder.push_synthetic_line(&format!("{pad}}}"));
+            } else {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    walk_node(builder, child, jui_source, line_index, indent);
+                }
+            }
         }
 
         _ => {
@@ -1057,6 +1104,9 @@ fn emit_snippet_block(
     line_index: &LineIndex,
     indent: usize,
 ) {
+    let Some(start_node) = find_child_by_kind(node, "snippet_start") else {
+        return;
+    };
     let outer_pad = "    ".repeat(indent);
     let wrap_scope = is_component_element_parent(node, jui_source);
     let scope_indent = if wrap_scope { indent + 1 } else { indent };
@@ -1065,10 +1115,6 @@ fn emit_snippet_block(
     }
     let pad = "    ".repeat(scope_indent);
     let inner_pad = "    ".repeat(scope_indent + 1);
-    let snippet_start = find_child_by_kind(node, "snippet_start");
-    let Some(start_node) = snippet_start else {
-        return;
-    };
     let name_node = start_node.child_by_field_name("name");
     let snippet_name = name_node
         .map(|n| node_text(n, jui_source).trim())
@@ -1087,7 +1133,10 @@ fn emit_snippet_block(
         let Some(param_name_node) = child.child_by_field_name("name") else {
             continue;
         };
-        let type_text = node_text(type_node, jui_source).trim().to_string();
+        let type_text = node_text(type_node, jui_source)
+            .replace('\n', " ")
+            .trim()
+            .to_string();
         params.push((type_node, param_name_node, type_text));
     }
 
@@ -1101,19 +1150,22 @@ fn emit_snippet_block(
         format!("Snippet{}<{}>", params.len(), args.join(", "))
     };
 
-    let decl_prefix = format!("{pad}{snippet_type} ");
-    let decl_suffix = " = null;".to_string();
-    let mut parts = vec![ShadowPart::Text(decl_prefix)];
-    if let Some(nn) = name_node {
-        parts.push(ShadowPart::Mapped {
-            start: nn.start_byte(),
-            end: nn.end_byte(),
-        });
-    } else {
-        parts.push(ShadowPart::Text(snippet_name.to_string()));
+    // Implicit child snippets inside `<Comp>` become props rather than colliding local vars.
+    if !wrap_scope {
+        let decl_prefix = format!("{pad}{snippet_type} ");
+        let decl_suffix = " = null;".to_string();
+        let mut parts = vec![ShadowPart::Text(decl_prefix)];
+        if let Some(nn) = name_node {
+            parts.push(ShadowPart::Mapped {
+                start: nn.start_byte(),
+                end: nn.end_byte(),
+            });
+        } else {
+            parts.push(ShadowPart::Text(snippet_name.to_string()));
+        }
+        parts.push(ShadowPart::Text(decl_suffix));
+        builder.push_piecewise_line(jui_source, line_index, &parts);
     }
-    parts.push(ShadowPart::Text(decl_suffix));
-    builder.push_piecewise_line(jui_source, line_index, &parts);
 
     builder.push_synthetic_line(&format!("{pad}{{"));
 
@@ -1122,9 +1174,10 @@ fn emit_snippet_block(
         let type_slice = node_text(*type_node, jui_source);
         let name_slice = node_text(*param_name_node, jui_source);
         if type_slice.contains('\n') || name_slice.contains('\n') {
+            let clean_name = name_slice.replace('\n', " ");
             builder.push_synthetic_line(&format!(
                 "{inner_pad}{type_text} {} = {init};",
-                name_slice.trim()
+                clean_name.trim()
             ));
         } else {
             let parts = vec![
@@ -1170,7 +1223,6 @@ fn emit_render_tag(
     let Some(callee_node) = node.child_by_field_name("callee") else {
         return;
     };
-    let callee_text = node_text(callee_node, jui_source).trim();
     let mut optional = false;
     let mut arg_nodes: Vec<Node<'_>> = Vec::new();
     let mut cursor = node.walk();
@@ -1182,28 +1234,31 @@ fn emit_render_tag(
         }
     }
 
+    let id = builder.next_id();
+    let rvar = format!("__render_{id}");
+    let callee_slice = node_text(callee_node, jui_source);
     if optional {
-        let callee_slice = node_text(callee_node, jui_source);
         if callee_slice.contains('\n') {
             builder.push_mapped_expr(
                 jui_source,
                 line_index,
                 callee_node.start_byte(),
                 callee_node.end_byte(),
-                &format!("{pad}if ("),
-                " != null) {",
+                &format!("{pad}var {rvar} = ("),
+                ");",
             );
         } else {
             let parts = vec![
-                ShadowPart::Text(format!("{pad}if (")),
+                ShadowPart::Text(format!("{pad}var {rvar} = (")),
                 ShadowPart::Mapped {
                     start: callee_node.start_byte(),
                     end: callee_node.end_byte(),
                 },
-                ShadowPart::Text(" != null) {".to_string()),
+                ShadowPart::Text(");".to_string()),
             ];
             builder.push_piecewise_line(jui_source, line_index, &parts);
         }
+        builder.push_synthetic_line(&format!("{pad}if ({rvar} != null) {{"));
     }
 
     let call_pad = if optional { inner_pad } else { pad.clone() };
@@ -1213,15 +1268,15 @@ fn emit_render_tag(
         ".mount(null, null,".to_string()
     };
     if optional {
-        builder.push_synthetic_line(&format!("{call_pad}{callee_text}{call_suffix}"));
+        builder.push_synthetic_line(&format!("{call_pad}{rvar}{call_suffix}"));
     } else {
         builder.push_mapped_expr(
             jui_source,
             line_index,
             callee_node.start_byte(),
             callee_node.end_byte(),
-            &call_pad,
-            &call_suffix,
+            &format!("{call_pad}("),
+            &format!("){call_suffix}"),
         );
     }
     if !arg_nodes.is_empty() {
@@ -1260,8 +1315,14 @@ fn emit_const_tag(
     else {
         return;
     };
-    let type_text = node_text(type_node, jui_source).trim();
-    let name_text = node_text(name_node, jui_source).trim();
+    let type_text = node_text(type_node, jui_source)
+        .replace('\n', " ")
+        .trim()
+        .to_string();
+    let name_text = node_text(name_node, jui_source)
+        .replace('\n', " ")
+        .trim()
+        .to_string();
     let expr_slice = node_text(expr_node, jui_source);
     if !expr_slice.contains('\n')
         && !node_text(type_node, jui_source).contains('\n')
@@ -1816,9 +1877,10 @@ mod tests {
         assert!(java.contains("Task item = null;"), "{java}");
         assert!(java.contains("int i = 0;"), "{java}");
         assert!(java.contains("final var label = (item.title().toUpperCase());"), "{java}");
-        assert!(java.contains("if (header != null) {"), "{java}");
-        assert!(java.contains("header.mount(null, null);"), "{java}");
-        assert!(java.contains("row.mount(null, null,"), "{java}");
+        assert!(java.contains("var __render_2 = (header);"), "{java}");
+        assert!(java.contains("if (__render_2 != null) {"), "{java}");
+        assert!(java.contains("__render_2.mount(null, null);"), "{java}");
+        assert!(java.contains("(row).mount(null, null,"), "{java}");
         assert!(java.contains("() -> (item)"), "{java}");
         assert!(java.contains("() -> (i));"), "{java}");
 

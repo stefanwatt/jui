@@ -697,7 +697,7 @@ fn compiles_typed_snippets_render_tags_and_const_tags() {
     assert!(java.contains(".row(() -> (__snippet_row))"), "snippet prop pass:\n{java}");
 
     // Implicit component snippet prop + regular body children.
-    assert!(java.contains(".header((__sp_"), "implicit snippet prop:\n{java}");
+    assert!(java.contains(".header((Element __sp_"), "implicit snippet prop:\n{java}");
     assert!(java.contains(".children((__slot_p_"), "body children slot:\n{java}");
 
     // Const inside {#each} uses each item supplier.

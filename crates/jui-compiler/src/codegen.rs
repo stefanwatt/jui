@@ -156,7 +156,10 @@ impl<'a> CodeGenerator<'a> {
         self.blank();
 
         // Component fields
-        self.line("private final Slot __children;");
+        let has_children_prop = self.has_explicit_children_prop();
+        if !has_children_prop {
+            self.line("private final Slot __children;");
+        }
         for prop in &self.script.props {
             self.src_comment(prop.line);
             self.line(&format!(
@@ -224,12 +227,21 @@ impl<'a> CodeGenerator<'a> {
             self.emit_indented_block(&format!("{rewritten};"));
         }
 
+        // Bind implicit `children` slot so `{@render children?.()}` works without declaring a `$prop`.
+        if !self.has_explicit_children_prop()
+            && !env.state_fields.contains("children")
+            && !env.derived_fields.contains("children")
+            && !env.prop_fields.contains("children")
+        {
+            env.bind_snippet_var("children".to_string(), "this.__children".to_string());
+        }
+
         // Hoist top-level snippet declarations so they are visible anywhere in the template
         // scope (including component props like `<List row={row} />` declared before the snippet).
         for node in markup {
             if let MarkupNode::SnippetBlock(snippet) = node {
                 let var = self.emit_snippet_declaration(snippet, "__parent", Some("__anchor"), &env)?;
-                env.snippet_vars.insert(snippet.name.clone(), var);
+                env.bind_snippet_var(snippet.name.clone(), var);
             }
         }
         for node in markup {
@@ -319,7 +331,12 @@ impl<'a> CodeGenerator<'a> {
         self.line("}");
     }
 
+    fn has_explicit_children_prop(&self) -> bool {
+        self.script.props.iter().any(|p| p.name == "children")
+    }
+
     fn emit_props_builder(&mut self) {
+        let has_children_prop = self.has_explicit_children_prop();
         self.line("public static class Props {");
         self.indent += 1;
 
@@ -329,7 +346,9 @@ impl<'a> CodeGenerator<'a> {
                 prop.boxed_type, prop.name
             ));
         }
-        self.line("private Slot children;");
+        if !has_children_prop {
+            self.line("private Slot children;");
+        }
 
         for prop in &self.script.props {
             self.blank();
@@ -358,13 +377,15 @@ impl<'a> CodeGenerator<'a> {
             }
         }
 
-        self.blank();
-        self.line("public Props children(Slot children) {");
-        self.indent += 1;
-        self.line("this.children = children;");
-        self.line("return this;");
-        self.indent -= 1;
-        self.line("}");
+        if !has_children_prop {
+            self.blank();
+            self.line("public Props children(Slot children) {");
+            self.indent += 1;
+            self.line("this.children = children;");
+            self.line("return this;");
+            self.indent -= 1;
+            self.line("}");
+        }
 
         self.indent -= 1;
         self.line("}");
@@ -382,7 +403,9 @@ impl<'a> CodeGenerator<'a> {
         self.line(&format!("public {class_name}(Props props) {{"));
         self.indent += 1;
         self.line("Props __props = props != null ? props : new Props();");
-        self.line("this.__children = __props.children;");
+        if !self.has_explicit_children_prop() {
+            self.line("this.__children = __props.children;");
+        }
 
         // 1. Initialize props
         for prop in &self.script.props {
@@ -566,7 +589,7 @@ impl<'a> CodeGenerator<'a> {
         self.indent += 1;
         let mut body_env = env.clone();
         for (param, sup) in snippet.params.iter().zip(supplier_vars.iter()) {
-            body_env.snippet_params.insert(param.name.clone(), sup.clone());
+            body_env.bind_snippet_param(param.name.clone(), sup.clone());
         }
         let body_res = self.emit_markup_list(&snippet.body, &p_var, Some(&a_var), &mut body_env);
         body_res?;
@@ -608,18 +631,13 @@ impl<'a> CodeGenerator<'a> {
         let p_var = self.alloc_name(&format!("__rp_{id}"));
         let a_var = self.alloc_name(&format!("__ra_{id}"));
         let mount_call = if rewritten_args.is_empty() {
-            format!("((Slot) {snip_var}).mount({p_var}, {a_var})")
+            format!("{snip_var}.mount({p_var}, {a_var})")
         } else {
             let thunks: Vec<String> = rewritten_args
                 .iter()
                 .map(|arg| format!("() -> ({arg})"))
                 .collect();
-            let type_args = vec!["Object"; rewritten_args.len()].join(", ");
-            let cast = format!("(Snippet{}<{type_args}>)", rewritten_args.len());
-            format!(
-                "({cast} {snip_var}).mount({p_var}, {a_var}, {})",
-                thunks.join(", ")
-            )
+            format!("{snip_var}.mount({p_var}, {a_var}, {})", thunks.join(", "))
         };
 
         self.line("Dom.mountRender(");
@@ -659,7 +677,7 @@ impl<'a> CodeGenerator<'a> {
                 "Derived<{boxed}> {var} = Signal.derived(() -> ({expr}));"
             ));
         }
-        env.const_vars.insert(const_tag.name.clone(), var);
+        env.bind_const_var(const_tag.name.clone(), var);
         Ok(())
     }
 
@@ -672,16 +690,26 @@ impl<'a> CodeGenerator<'a> {
     ) -> Result<(), CompileError> {
         self.src_comment(el.line);
         let anchor_arg = anchor.unwrap_or("null");
-        self.line("if (this.__children != null) {");
-        self.indent += 1;
-        self.line(&format!("this.__children.mount({parent}, {anchor_arg});"));
-        self.indent -= 1;
+        if self.has_explicit_children_prop() {
+            let slot_var = format!("__slot_{}", self.next_id());
+            self.line(&format!("Slot {slot_var} = this.children.get();"));
+            self.line(&format!("if ({slot_var} != null) {{"));
+            self.indent += 1;
+            self.line(&format!("{slot_var}.mount({parent}, {anchor_arg});"));
+            self.indent -= 1;
+        } else {
+            self.line("if (this.__children != null) {");
+            self.indent += 1;
+            self.line(&format!("this.__children.mount({parent}, {anchor_arg});"));
+            self.indent -= 1;
+        }
         if el.children.is_empty() {
             self.line("}");
         } else {
             self.line("} else {");
             self.indent += 1;
-            self.emit_markup_list(&el.children, parent, anchor, env)?;
+            let mut fallback_env = env.clone();
+            self.emit_markup_list(&el.children, parent, anchor, &mut fallback_env)?;
             self.indent -= 1;
             self.line("}");
         }
@@ -959,7 +987,8 @@ impl<'a> CodeGenerator<'a> {
         self.emit_attach(parent, &var, anchor);
 
         if !el.children.is_empty() {
-            self.emit_markup_list(&el.children, &var, None, env)?;
+            let mut child_env = env.clone();
+            self.emit_markup_list(&el.children, &var, None, &mut child_env)?;
         }
         Ok(())
     }
@@ -979,14 +1008,19 @@ impl<'a> CodeGenerator<'a> {
         };
         let trimmed = expr.trim();
 
-        if self.script.method_names.contains(trimmed) {
+        if let Some(sup_var) = env.template_supplier_var(trimmed) {
+            self.line(&format!(
+                "{el_var}.{method}(() -> {{ Runnable __cb = {sup_var}.get(); if (__cb != null) __cb.run(); }});"
+            ));
+        } else if !env.has_template_binding(trimmed) && self.script.method_names.contains(trimmed) {
             self.line(&format!("{el_var}.{method}(this::{trimmed});"));
-        } else if self
-            .script
-            .prop_types
-            .get(trimmed)
-            .map(|t| is_runnable_type(t))
-            .unwrap_or(false)
+        } else if !env.has_template_binding(trimmed)
+            && self
+                .script
+                .prop_types
+                .get(trimmed)
+                .map(|t| is_runnable_type(t))
+                .unwrap_or(false)
         {
             self.line(&format!(
                 "{el_var}.{method}(() -> {{ Runnable __cb = this.{trimmed}.get(); if (__cb != null) __cb.run(); }});"
@@ -1012,9 +1046,14 @@ impl<'a> CodeGenerator<'a> {
         };
         let trimmed = expr.trim();
 
-        if self.script.method_names.contains(trimmed) {
+        if let Some(sup_var) = env.template_supplier_var(trimmed) {
+            self.line(&format!(
+                "{el_var}.{method}(__ev -> {{ var __cb = {sup_var}.get(); if (__cb != null) __cb.accept(__ev); }});"
+            ));
+        } else if !env.has_template_binding(trimmed) && self.script.method_names.contains(trimmed) {
             self.line(&format!("{el_var}.{method}(this::{trimmed});"));
-        } else if self.script.prop_types.contains_key(trimmed) {
+        } else if !env.has_template_binding(trimmed) && self.script.prop_types.contains_key(trimmed)
+        {
             self.line(&format!(
                 "{el_var}.{method}(__ev -> {{ var __cb = this.{trimmed}.get(); if (__cb != null) __cb.accept(__ev); }});"
             ));
@@ -1057,7 +1096,9 @@ impl<'a> CodeGenerator<'a> {
                 }
                 AttrValue::Expr(expr) => {
                     let trimmed = expr.trim();
-                    if self.script.method_names.contains(trimmed) {
+                    if !env.has_template_binding(trimmed)
+                        && self.script.method_names.contains(trimmed)
+                    {
                         self.line(&format!(".{name}(this::{trimmed})"));
                     } else if is_lambda_or_method_ref(trimmed) {
                         let rewritten = rewrite_expression(trimmed, env)?;
@@ -1070,14 +1111,35 @@ impl<'a> CodeGenerator<'a> {
             }
         }
 
+        let mut seen_props: HashSet<&str> = el.attributes.iter().map(|a| a.name.as_str()).collect();
         let mut snippet_children = Vec::new();
         let mut regular_children = Vec::new();
         for child in &el.children {
             if let MarkupNode::SnippetBlock(snippet) = child {
+                if !seen_props.insert(snippet.name.as_str()) {
+                    return Err(CompileError::at(
+                        snippet.line,
+                        1,
+                        format!(
+                            "Duplicate prop/snippet `{}` passed to `<{tag}>`",
+                            snippet.name
+                        ),
+                    ));
+                }
                 snippet_children.push(snippet);
             } else {
                 regular_children.push(child);
             }
+        }
+
+        if seen_props.contains("children") && !regular_children.is_empty() {
+            return Err(CompileError::at(
+                el.line,
+                1,
+                format!(
+                    "Cannot pass both an explicit `children` prop/snippet and regular child markup to `<{tag}>`"
+                ),
+            ));
         }
 
         for snippet in snippet_children {
@@ -1126,10 +1188,10 @@ impl<'a> CodeGenerator<'a> {
         for param in &snippet.params {
             supplier_vars.push(self.alloc_name(&format!("__snip_{}", param.name)));
         }
-        let mut lambda_params = format!("{p_var}, {a_var}");
-        for sup in &supplier_vars {
-            lambda_params.push_str(", ");
-            lambda_params.push_str(sup);
+        let mut lambda_params = format!("Element {p_var}, Node {a_var}");
+        for (param, sup) in snippet.params.iter().zip(supplier_vars.iter()) {
+            let boxed = box_java_type(&param.type_name);
+            lambda_params.push_str(&format!(", Supplier<{boxed}> {sup}"));
         }
 
         self.src_comment(snippet.line);
@@ -1140,7 +1202,7 @@ impl<'a> CodeGenerator<'a> {
         self.indent += 1;
         let mut body_env = env.clone();
         for (param, sup) in snippet.params.iter().zip(supplier_vars.iter()) {
-            body_env.snippet_params.insert(param.name.clone(), sup.clone());
+            body_env.bind_snippet_param(param.name.clone(), sup.clone());
         }
         let body_res = self.emit_markup_list(&snippet.body, &p_var, Some(&a_var), &mut body_env);
         body_res?;
@@ -1297,13 +1359,9 @@ impl<'a> CodeGenerator<'a> {
         self.indent += 1;
 
         let mut body_env = env.clone();
-        body_env
-            .each_vars
-            .insert(each_node.binding.clone(), item_param.clone());
+        body_env.bind_each_var(each_node.binding.clone(), item_param.clone());
         if let Some(idx_name) = &each_node.index {
-            body_env
-                .each_vars
-                .insert(idx_name.clone(), idx_param.clone());
+            body_env.bind_each_var(idx_name.clone(), idx_param.clone());
         }
 
         let body_res = self.emit_markup_list(&each_node.body, &p_var, Some(&a_var), &mut body_env);

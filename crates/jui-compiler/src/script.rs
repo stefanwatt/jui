@@ -890,9 +890,7 @@ fn target_state_field<'a>(
             let name = node_text(node, src);
             if !is_shadowed(name, scopes)
                 && !env.plain_renames.contains_key(name)
-                && !env.each_vars.contains_key(name)
-                && !env.snippet_params.contains_key(name)
-                && !env.const_vars.contains_key(name)
+                && !env.has_template_binding(name)
                 && env.state_fields.contains(name)
             {
                 Some(name)

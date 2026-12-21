@@ -75,6 +75,23 @@ fn validate_component_props(
                         for child in children {
                             if let MarkupNode::SnippetBlock(snippet) = child {
                                 passed.insert(snippet.name.as_str());
+                                if snippet.name != "children"
+                                    && !declared.contains(snippet.name.as_str())
+                                {
+                                    let l0 = snippet.line.saturating_sub(1) as u32;
+                                    out.push(make_diagnostic(
+                                        l0,
+                                        0,
+                                        l0,
+                                        120,
+                                        2, // Warning
+                                        "jui-lsp",
+                                        &format!(
+                                            "Unknown snippet prop `{}` on component `<{}>`",
+                                            snippet.name, tag_name
+                                        ),
+                                    ));
+                                }
                             }
                         }
 
