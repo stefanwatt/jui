@@ -135,14 +135,14 @@
     void clearSearch() {
         query = "";
         filter = "all";
+        searchFocused = false;
         shortcutMessage = "Filters cleared";
     }
 
     void clearCompleted() {
-        for (int i = tasks.size() - 1; i >= 0; i--) {
-            if (tasks.get(i).done()) {
-                tasks.remove(i);
-            }
+        boolean removed = tasks.removeIf(Item::done);
+        if (removed && selectedId != -1 && findSelected() == null) {
+            selectedId = -1;
         }
         revision = revision + 1;
         shortcutMessage = "Cleared completed tasks";
@@ -185,25 +185,29 @@
     }
 
     void saveWorkspace() {
-        String summary = buildSaveSummary();
-        saveFuture = CompletableFuture.completedFuture(summary);
-        prefs.put("lastSaved", "rev " + revision);
+        int currentRevision = revision;
+        String currentQuery = query;
+        String currentTheme = prefs.get("theme");
+        List<Item> snapshotTasks = List.copyOf(tasks);
+        saveFuture = CompletableFuture.supplyAsync(
+                () -> buildSaveSummary(currentRevision, currentQuery, currentTheme, snapshotTasks));
+        prefs.put("lastSaved", "rev " + currentRevision);
         shortcutMessage = "Workspace saved";
     }
 
-    String buildSaveSummary() {
+    static String buildSaveSummary(
+            int currentRevision, String currentQuery, String currentTheme, List<Item> snapshotTasks) {
         Map<String, Object> snapshot = new LinkedHashMap<>();
-        snapshot.put("revision", revision);
-        snapshot.put("count", tasks.size());
-        snapshot.put("query", query);
-        snapshot.put("theme", prefs.get("theme"));
-        List<Map<String, Object>> rows = new ArrayList<>();
-        int limit = Math.min(3, tasks.size());
-        for (int i = 0; i < limit; i++) {
-            Item item = tasks.get(i);
+        snapshot.put("revision", currentRevision);
+        snapshot.put("count", snapshotTasks.size());
+        snapshot.put("query", currentQuery);
+        snapshot.put("theme", currentTheme);
+        List<Map<String, Object>> rows = new ArrayList<>(snapshotTasks.size());
+        for (Item item : snapshotTasks) {
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("id", item.id());
             row.put("title", item.title());
+            row.put("category", item.category());
             row.put("done", item.done());
             rows.add(row);
         }
@@ -232,12 +236,17 @@
     void onGlobalKey(KeyEvent e) {
         String key = e.key() == null ? "" : e.key();
         if ("k".equalsIgnoreCase(key) && (e.ctrl() || e.meta())) {
+            // NOTE: Programmatic Element.focus() is not yet supported in the FFI protocol;
+            // we highlight the bound search input visually until OP_FOCUS_NODE lands.
             searchFocused = true;
             shortcutMessage = "Search focused (Ctrl+K)";
         } else if ("escape".equalsIgnoreCase(key)) {
             if (dialogOpen) {
                 dialogOpen = false;
                 shortcutMessage = "Dialog closed (Escape)";
+            } else if (searchFocused) {
+                searchFocused = false;
+                shortcutMessage = "Search focus cleared (Escape)";
             } else {
                 shortcutMessage = "Escape pressed";
             }
@@ -357,7 +366,7 @@
                 {/await}
             </div>
 
-            {#if activeTab == "tasks"}
+            {#if "tasks".equals(activeTab)}
                 <div class="list-header flex flex-row items-center justify-between gap-2">
                     <span class="visible-count">Showing {visibleCount} of {totalCount}</span>
                     <div class="flex flex-row gap-2">

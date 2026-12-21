@@ -62,4 +62,19 @@
   - Add batched reorder/range move for keyed reverse: currently 2,000 `INSERT_BEFORE` commands (24.9 KB, 2.22 ms Java + 0.68 ms Rust apply).
   - Investigate finer-grained `ReactiveList` per-item signals only if profiling confirms coarse version recompute dominates single-row update Java time (1.26 ms vs 0.62 ms append; FFI/Rust side already 32 B / 1.47 µs).
   - Style resolution is not a bottleneck (0.50 ms uncached / 0.58 ms cached frame over 3,008 elements); defer CSS combinators/`:where()` and compiler `Memoizer`/native animation work.
-- Verification: `./scripts/verify.sh` passed (exit 0, 0 failures, including new E2E + LSP tests); `./scripts/bench.sh` passed (exit 0).
+- Neon code review fixes applied:
+  - Fixed `DomArena::resolve_node_style` (`crates/jui-gpui/src/dom.rs`) cloning `tag`/`classes`/`style` before cache lookup; warm cached style pass over 3,008 elements dropped to `0.44–0.47 ms` (faster than uncached `0.58 ms`).
+  - Fixed `examples/workbench/App.jui`: replaced `activeTab == "tasks"` with `"tasks".equals(activeTab)`, changed `clearCompleted()` to single-batch `tasks.removeIf(Item::done)` with `selectedId` reset, made `saveWorkspace()` serialize all tasks asynchronously via `CompletableFuture.supplyAsync(...)` (exercising `{#await}` `{:pending}` → `{:then}`), and cleared `searchFocused` on `Escape`/`clearSearch`.
+  - Fixed `examples/workbench/components/Tabs.jui`: null-safe `java.util.Objects.equals(active, tab)`.
+  - Hardened `examples/workbench/libs/JsonCodec.java.txt` (RFC 8259 strict number grammar, non-finite float/double rejection, strict ASCII hex `\uXXXX`, ASCII whitespace) and rebuilt `examples/workbench/libs/workbench-json.jar`.
+  - Upgraded `crates/jui-cli/tests/bench_tests.rs` (proper JVM warmup, 7-sample odd medians + true even median, opcode breakdown `insert_before`/`set_text`, cold-JVM mount label, RAII temp dir guard) and `e2e_tests.rs` (added `E2eSession::pump()`, async save verification, `task-remove` + `clear-done` assertions).
+  - Updated `BENCHMARKS.md` with post-fix baseline numbers:
+    - Mount (cold JVM, 1,000 rows): Java `42.29 ms`, FFI `261,748 B` (`15,045` cmds), Rust decode `0.90 ms`, apply `2.84 ms`, style uncached `0.58 ms` / cached cold `2.88 ms` / cached warm `0.47 ms`.
+    - Update one (warmed): Java `0.67 ms`, `33 B` (`2` cmds), Rust apply `1.40 µs`, cached style frame `0.44 ms`.
+    - Reverse (warmed): Java `1.61 ms`, `24,888 B` (`2,000` cmds = `999 INSERT_BEFORE` + `1,001 SET_TEXT`), Rust apply `0.55 ms`.
+    - Filter apply (`1000 -> 111`): Java `1.72 ms`, `5,678 B` (`1,001` cmds), Rust apply `1.19 ms`.
+    - Filter clear (`111 -> 1000`): Java `2.79 ms`, `233,167 B` (`13,447` cmds), Rust apply `1.50 ms`.
+    - Append: Java `0.22 ms`, `283 B` (`16` cmds), Rust apply `4.61 µs`.
+    - Rebuild (`examples/workbench`): `jui compile` `8.79 ms`, `javac` `995.8 ms`, total `1,004.6 ms`.
+  - Filed concrete Stage 4 backlog tickets per AC #3: `#14` (programmatic focus protocol & `Element.focus()`), `#15` (incremental `javac` rebuild latency), `#16` (virtualized list component).
+- Verification: full suite `(cd tree-sitter-jui && tree-sitter test) && ./scripts/verify.sh && ./scripts/bench.sh` green.

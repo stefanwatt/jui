@@ -14,7 +14,7 @@
 
 <div class="tabs flex flex-row gap-2" role="tablist">
     {#each tabs as tab, i (tab)}
-        {@const var selected = active.equals(tab)}
+        {@const var selected = java.util.Objects.equals(active, tab)}
         <button class="tab-btn" class:active={selected} role="tab" onclick={() -> selectTab(tab)}>
             {@render tabLabel(tab)}
         </button>

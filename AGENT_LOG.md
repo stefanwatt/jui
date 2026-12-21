@@ -175,3 +175,11 @@ in isolated worktrees.
 + 13 E2E + all Rust/LSP/grammar tests green), and moved to done/. Ticket #11 running in wt/t11; #13
 queued next.
 
+### 22:36Z · status · #13 · antigravity
+
+Completed full backlog (#1-#13), Neon-audited and verified. Fixed DomArena::resolve_node_style
+cache cloning bug (warm cached pass 0.44-0.47 ms vs 0.58 ms uncached over 3,008 elements), hardened
+workbench/JsonCodec and async save, and recorded warmed 1,000-row baseline in BENCHMARKS.md (mount
+42.3 ms cold, update_one 0.67 ms / 33 B, reverse 1.61 ms / 999 INSERT_BEFORE + 1,001 SET_TEXT,
+rebuild 1.005 s = 8.8 ms jui + 996 ms javac). Filed Stage 4 backlog tickets #14-#16.
+

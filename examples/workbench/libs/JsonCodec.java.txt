@@ -57,7 +57,19 @@ public final class JsonCodec {
             out.append("null");
         } else if (value instanceof String text) {
             writeString(out, text);
-        } else if (value instanceof Boolean || value instanceof Number) {
+        } else if (value instanceof Boolean) {
+            out.append(value);
+        } else if (value instanceof Double d) {
+            if (!Double.isFinite(d)) {
+                throw new IllegalArgumentException("Cannot serialize non-finite JSON number: " + d);
+            }
+            out.append(d);
+        } else if (value instanceof Float f) {
+            if (!Float.isFinite(f)) {
+                throw new IllegalArgumentException("Cannot serialize non-finite JSON number: " + f);
+            }
+            out.append(f);
+        } else if (value instanceof Number) {
             out.append(value);
         } else if (value instanceof Map<?, ?> map) {
             out.append('{');
@@ -139,8 +151,13 @@ public final class JsonCodec {
         }
 
         void skipWhitespace() {
-            while (pos < src.length() && Character.isWhitespace(src.charAt(pos))) {
-                pos++;
+            while (pos < src.length()) {
+                char ch = src.charAt(pos);
+                if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+                    pos++;
+                } else {
+                    break;
+                }
             }
         }
 
@@ -247,9 +264,17 @@ public final class JsonCodec {
                         if (pos + 4 > src.length()) {
                             throw new IllegalArgumentException("Incomplete unicode escape");
                         }
-                        String hex = src.substring(pos, pos + 4);
+                        int codeUnit = 0;
+                        for (int i = 0; i < 4; i++) {
+                            int digit = hexDigit(src.charAt(pos + i));
+                            if (digit < 0) {
+                                throw new IllegalArgumentException(
+                                        "Invalid unicode escape at offset " + (pos + i));
+                            }
+                            codeUnit = (codeUnit << 4) | digit;
+                        }
                         pos += 4;
-                        out.append((char) Integer.parseInt(hex, 16));
+                        out.append((char) codeUnit);
                     }
                     default -> throw new IllegalArgumentException(
                             "Unsupported escape `\\" + esc + "` at offset " + (pos - 1));
@@ -263,15 +288,33 @@ public final class JsonCodec {
             if (peek('-')) {
                 pos++;
             }
-            boolean isFloat = false;
-            while (pos < src.length() && Character.isDigit(src.charAt(pos))) {
-                pos++;
+            if (pos >= src.length()) {
+                throw new IllegalArgumentException("Invalid JSON number at offset " + start);
             }
+            char first = src.charAt(pos);
+            if (first == '0') {
+                pos++;
+                if (pos < src.length() && isAsciiDigit(src.charAt(pos))) {
+                    throw new IllegalArgumentException("Leading zero in JSON number at offset " + start);
+                }
+            } else if (first >= '1' && first <= '9') {
+                pos++;
+                while (pos < src.length() && isAsciiDigit(src.charAt(pos))) {
+                    pos++;
+                }
+            } else {
+                throw new IllegalArgumentException("Invalid JSON number at offset " + start);
+            }
+            boolean isFloat = false;
             if (peek('.')) {
                 isFloat = true;
                 pos++;
-                while (pos < src.length() && Character.isDigit(src.charAt(pos))) {
+                int fracStart = pos;
+                while (pos < src.length() && isAsciiDigit(src.charAt(pos))) {
                     pos++;
+                }
+                if (pos == fracStart) {
+                    throw new IllegalArgumentException("Missing fractional digits at offset " + pos);
                 }
             }
             if (pos < src.length() && (src.charAt(pos) == 'e' || src.charAt(pos) == 'E')) {
@@ -280,22 +323,46 @@ public final class JsonCodec {
                 if (pos < src.length() && (src.charAt(pos) == '+' || src.charAt(pos) == '-')) {
                     pos++;
                 }
-                while (pos < src.length() && Character.isDigit(src.charAt(pos))) {
+                int expStart = pos;
+                while (pos < src.length() && isAsciiDigit(src.charAt(pos))) {
                     pos++;
+                }
+                if (pos == expStart) {
+                    throw new IllegalArgumentException("Missing exponent digits at offset " + pos);
                 }
             }
             String token = src.substring(start, pos);
-            if (token.isEmpty() || "-".equals(token)) {
-                throw new IllegalArgumentException("Invalid JSON value at offset " + start);
-            }
             if (isFloat) {
-                return Double.parseDouble(token);
+                double d = Double.parseDouble(token);
+                if (!Double.isFinite(d)) {
+                    throw new IllegalArgumentException("JSON number out of range at offset " + start);
+                }
+                return d;
             }
-            long value = Long.parseLong(token);
-            if (value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE) {
-                return (int) value;
+            try {
+                long value = Long.parseLong(token);
+                if (value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE) {
+                    return (int) value;
+                }
+                return value;
+            } catch (NumberFormatException overflow) {
+                double d = Double.parseDouble(token);
+                if (!Double.isFinite(d)) {
+                    throw new IllegalArgumentException("JSON number out of range at offset " + start);
+                }
+                return d;
             }
-            return value;
+        }
+
+        private static boolean isAsciiDigit(char ch) {
+            return ch >= '0' && ch <= '9';
+        }
+
+        private static int hexDigit(char ch) {
+            if (ch >= '0' && ch <= '9') return ch - '0';
+            if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+            if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+            return -1;
         }
 
         private boolean peek(char expected) {

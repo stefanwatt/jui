@@ -738,6 +738,10 @@ impl E2eSession {
         self.dispatch_line("DISPOSE".to_string())
     }
 
+    pub fn pump(&mut self) -> Result<EventOutcome, String> {
+        self.dispatch_line("PUMP".to_string())
+    }
+
     pub fn refresh_registered_count(&mut self) -> Result<usize, String> {
         let (batches, count, _) = self.send_command("COUNT")?;
         if !batches.is_empty() {

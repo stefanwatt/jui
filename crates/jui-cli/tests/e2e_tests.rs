@@ -2106,10 +2106,24 @@ fn workbench_example_full_pipeline_e2e_smoke() {
         app.text_content(app.one_by_class("shortcut-hint")),
         "Focus cycle backward"
     );
+    app.keydown(root_key_cb, "escape").expect("Escape clears search focus when dialog closed");
+    assert!(!app
+        .classes(app.one_by_class("search-input"))
+        .iter()
+        .any(|c| c == "search-focus"));
+    assert_eq!(
+        app.text_content(app.one_by_class("shortcut-hint")),
+        "Search focus cleared (Escape)"
+    );
 
     // ---- Async save/load via {#await CompletableFuture} + external JSON JAR ----
     let save_btn = app.one_by_class("save-btn");
     click_node(&mut app, save_btn);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while app.find_by_class("async-save-result").is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        app.pump().expect("pump async save completion");
+    }
     let save_text = app.text_content(app.one_by_class("async-save-result"));
     assert!(
         save_text.starts_with("Saved 520 tasks (") && save_text.contains("bytes, revision 2"),
@@ -2170,6 +2184,26 @@ fn workbench_example_full_pipeline_e2e_smoke() {
         app.text_content(app.one_descendant_by_class(app.find_by_class("task-row")[0], "task-title")),
         "[ ] Task 521 new"
     );
+
+    // Remove the newly added top task (also verifies selectedId reset when selected task removed).
+    let added_row = app.find_by_class("task-row")[0];
+    let added_remove = app.one_descendant_by_class(added_row, "task-remove");
+    click_node(&mut app, added_remove);
+    assert_eq!(app.find_by_class("task-row").len(), 520);
+    assert_eq!(app.text_content(app.one_by_class("selected-title")), "No task selected");
+
+    // Select a completed task (Task 001 was toggled to done above), then clear all done tasks.
+    let done_row = app.find_by_class("task-row")[0];
+    let done_select = app.one_descendant_by_class(done_row, "task-select");
+    click_node(&mut app, done_select);
+    assert_eq!(app.text_content(app.one_by_class("selected-title")), "Task 001 work");
+    let clear_done = app.one_by_class("clear-done");
+    click_node(&mut app, clear_done);
+    // 130 originally done + Task 001 toggled to done = 131 cleared -> 389 remaining.
+    assert_eq!(app.find_by_class("task-row").len(), 389);
+    assert_eq!(app.text_content(app.one_by_class("visible-count")), "Showing 389 of 389");
+    assert_eq!(app.text_content(app.one_by_class("selected-title")), "No task selected");
+    assert_eq!(app.attr(app.one_by_class("clear-done"), "disabled"), Some("true"));
 
     // ---- Dispose: zero leaked handlers, cleared DOM, onDestroy ran ----
     let dispose = app.dispose().expect("dispose workbench root owner");

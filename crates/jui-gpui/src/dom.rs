@@ -236,24 +236,21 @@ impl DomArena {
     /// Resolves and caches an element's style, recomputing only when the CSS rule
     /// version, focus state or the element's style-dirty flag has changed.
     pub fn resolve_node_style(&mut self, node_id: u32, is_focused: bool) -> ResolvedStyle {
-        let (tag, classes, inline_style, dirty, is_disabled) = match self.nodes.get(&node_id) {
-            Some(DomNode {
-                kind: NodeKind::Element(el),
-                ..
-            }) => (
-                el.tag.clone(),
-                el.classes.clone(),
-                el.attrs.get("style").cloned(),
-                el.style_dirty,
-                el.attrs
-                    .get("disabled")
-                    .is_some_and(|v| !v.eq_ignore_ascii_case("false")),
-            ),
-            _ => return ResolvedStyle::default(),
+        let Some(DomNode {
+            kind: NodeKind::Element(el),
+            ..
+        }) = self.nodes.get_mut(&node_id)
+        else {
+            return ResolvedStyle::default();
         };
 
+        let is_disabled = el
+            .attrs
+            .get("disabled")
+            .is_some_and(|v| !v.eq_ignore_ascii_case("false"));
         let version = self.css_rules_version;
-        if !dirty {
+
+        if !el.style_dirty {
             if let Some(entry) = self.style_cache.get(&node_id) {
                 if entry.css_rules_version == version
                     && entry.is_focused == is_focused
@@ -265,21 +262,15 @@ impl DomArena {
         }
 
         let resolved = crate::style::resolve_element_style_with_state(
-            &tag,
-            &classes,
-            inline_style.as_deref(),
+            &el.tag,
+            &el.classes,
+            el.attrs.get("style").map(String::as_str),
             &self.css_rules,
             is_focused,
             is_disabled,
         );
+        el.style_dirty = false;
         self.style_resolve_count += 1;
-        if let Some(DomNode {
-            kind: NodeKind::Element(el),
-            ..
-        }) = self.nodes.get_mut(&node_id)
-        {
-            el.style_dirty = false;
-        }
         self.style_cache.insert(
             node_id,
             CachedResolvedStyle {
