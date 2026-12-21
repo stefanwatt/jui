@@ -1,0 +1,488 @@
+//! Two-tier diagnostics for `.jui` files:
+//! 1. Instant in-process `jui-compiler` + sibling component prop validation (<2ms).
+//! 2. Background OpenJDK 25 `javac` type-checking mapped back via `// @src <Name>.jui:<line>`.
+
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+use jui_compiler::ast::{ElementNode, MarkupNode};
+use serde_json::{json, Value};
+
+use crate::analysis::{DocumentState, SiblingComponent};
+
+/// Computes instant compiler + sibling component prop diagnostics.
+pub fn compute_fast_diagnostics(
+    doc: &DocumentState,
+    siblings: &[SiblingComponent],
+) -> Vec<Value> {
+    let mut diagnostics = Vec::new();
+
+    if let Err(err) = jui_compiler::compile_component(&doc.component_name, &doc.text) {
+        let line_0 = err.line.unwrap_or(1).saturating_sub(1) as u32;
+        let col_0 = err.column.unwrap_or(1).saturating_sub(1) as u32;
+        diagnostics.push(make_diagnostic(
+            line_0,
+            col_0,
+            line_0,
+            col_0.saturating_add(1),
+            1, // Error
+            "jui-compiler",
+            &err.message,
+        ));
+        return diagnostics;
+    }
+
+    // Validate sibling component props (unknown props & missing required props)
+    if let Some(parsed) = &doc.parsed {
+        let sib_map: HashMap<&str, &SiblingComponent> =
+            siblings.iter().map(|s| (s.name.as_str(), s)).collect();
+        validate_component_props(&parsed.markup, &sib_map, &mut diagnostics);
+    }
+
+    diagnostics
+}
+
+fn validate_component_props(
+    nodes: &[MarkupNode],
+    siblings: &HashMap<&str, &SiblingComponent>,
+    out: &mut Vec<Value>,
+) {
+    for node in nodes {
+        match node {
+            MarkupNode::Element(ElementNode {
+                tag_name,
+                attributes,
+                children,
+                line,
+            }) => {
+                if tag_name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_uppercase())
+                {
+                    if let Some(sib) = siblings.get(tag_name.as_str()) {
+                        let declared: HashSet<&str> =
+                            sib.props.iter().map(|p| p.name.as_str()).collect();
+                        let mut passed: HashSet<&str> = HashSet::new();
+
+                        for attr in attributes {
+                            passed.insert(attr.name.as_str());
+                            if !declared.contains(attr.name.as_str()) {
+                                let l0 = attr.line.saturating_sub(1) as u32;
+                                out.push(make_diagnostic(
+                                    l0,
+                                    0,
+                                    l0,
+                                    120,
+                                    2, // Warning
+                                    "jui-lsp",
+                                    &format!(
+                                        "Unknown prop `{}` on component `<{}>`",
+                                        attr.name, tag_name
+                                    ),
+                                ));
+                            }
+                        }
+
+                        for prop in &sib.props {
+                            if prop.default_expr.is_none() && !passed.contains(prop.name.as_str()) {
+                                let l0 = line.saturating_sub(1) as u32;
+                                out.push(make_diagnostic(
+                                    l0,
+                                    0,
+                                    l0,
+                                    120,
+                                    1, // Error
+                                    "jui-lsp",
+                                    &format!(
+                                        "Missing required prop `{}` ({}) on `<{}>`",
+                                        prop.name, prop.java_type, tag_name
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                validate_component_props(children, siblings, out);
+            }
+            MarkupNode::IfBlock(ifb) => {
+                validate_component_props(&ifb.then_body, siblings, out);
+                for elif in &ifb.else_ifs {
+                    validate_component_props(&elif.body, siblings, out);
+                }
+                if let Some(else_body) = &ifb.else_body {
+                    validate_component_props(else_body, siblings, out);
+                }
+            }
+            MarkupNode::EachBlock(each) => {
+                validate_component_props(&each.body, siblings, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Runs OpenJDK 25 `javac` on the active `.jui` buffer + sibling `.jui` files and maps
+/// Java type/symbol errors back to `.jui` lines via `// @src <Component>.jui:<line>`.
+pub fn compute_javac_diagnostics(
+    doc: &DocumentState,
+    open_docs: &HashMap<String, DocumentState>,
+    generation: u64,
+) -> Vec<Value> {
+    let Ok(compiled_self) = jui_compiler::compile_component(&doc.component_name, &doc.text) else {
+        // Fast diagnostics already reported compiler syntax error.
+        return Vec::new();
+    };
+
+    let Some(runtime_cp) = detect_runtime_cp(doc.path.as_deref()) else {
+        return Vec::new();
+    };
+
+    let javac = find_javac_25();
+
+    // Unique scratch dir per (pid, document, generation) so concurrent runs never race.
+    let hash_seed = doc
+        .path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| doc.uri.clone());
+    let scratch_root = env::temp_dir().join(format!(
+        "jui-lsp-{}-{:016x}-g{}",
+        std::process::id(),
+        fnv1a_64(hash_seed.as_bytes()),
+        generation
+    ));
+    let src_dir = scratch_root.join("src");
+    let classes_dir = scratch_root.join("classes");
+    let _ = fs::remove_dir_all(&scratch_root);
+    if fs::create_dir_all(&src_dir).is_err() || fs::create_dir_all(&classes_dir).is_err() {
+        return Vec::new();
+    }
+
+    let mut java_files: Vec<PathBuf> = Vec::new();
+    let mut generated_lines: HashMap<String, Vec<String>> = HashMap::new();
+
+    // Write current document
+    let self_java = write_compiled_java(&src_dir, &compiled_self);
+    if let Some(p) = self_java {
+        generated_lines.insert(
+            p.to_string_lossy().into_owned(),
+            compiled_self.java_source.lines().map(String::from).collect(),
+        );
+        java_files.push(p);
+    }
+
+    // Write sibling .jui components in the same directory so cross-component Props type-check!
+    if let Some(dir) = doc.path.as_ref().and_then(|p| p.parent()) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("jui") {
+                    continue;
+                }
+                let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if stem == doc.component_name {
+                    continue;
+                }
+                let uri = crate::protocol::path_to_uri(&p);
+                let src = open_docs
+                    .get(&uri)
+                    .map(|d| d.text.clone())
+                    .or_else(|| fs::read_to_string(&p).ok());
+                if let Some(src_text) = src {
+                    if let Ok(out) = jui_compiler::compile_component(stem, &src_text) {
+                        if let Some(jp) = write_compiled_java(&src_dir, &out) {
+                            generated_lines.insert(
+                                jp.to_string_lossy().into_owned(),
+                                out.java_source.lines().map(String::from).collect(),
+                            );
+                            java_files.push(jp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cmd = Command::new(&javac);
+    cmd.arg("-proc:none")
+        .arg("-cp")
+        .arg(&runtime_cp)
+        .arg("-d")
+        .arg(&classes_dir);
+    for f in &java_files {
+        cmd.arg(f);
+    }
+
+    let Ok(output) = cmd.output() else {
+        let _ = fs::remove_dir_all(&scratch_root);
+        return Vec::new();
+    };
+
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let _ = fs::remove_dir_all(&scratch_root);
+
+    if output.status.success() {
+        return Vec::new();
+    }
+
+    let target_jui_filename = format!("{}.jui", doc.component_name);
+    parse_javac_stderr(&stderr, &generated_lines, &target_jui_filename, &doc.text)
+}
+
+fn write_compiled_java(
+    src_dir: &Path,
+    out: &jui_compiler::CompileOutput,
+) -> Option<PathBuf> {
+    let mut dest_dir = src_dir.to_path_buf();
+    if let Some(pkg) = &out.package_name {
+        for seg in pkg.split('.') {
+            dest_dir.push(seg);
+        }
+        fs::create_dir_all(&dest_dir).ok()?;
+    }
+    let path = dest_dir.join(format!("{}.java", out.component_name));
+    fs::write(&path, &out.java_source).ok()?;
+    Some(path)
+}
+
+fn parse_javac_stderr(
+    stderr: &str,
+    generated_lines: &HashMap<String, Vec<String>>,
+    target_jui_filename: &str,
+    doc_text: &str,
+) -> Vec<Value> {
+    let mut diagnostics = Vec::new();
+    let lines: Vec<&str> = stderr.lines().collect();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some((file_path, java_line, severity, headline)) = parse_javac_header(line) {
+            // Collect optional detail lines (`symbol:`, `location:`, `required:`, `found:`)
+            let mut msg = headline.to_string();
+            let mut j = i + 1;
+            while j < lines.len() {
+                let next = lines[j];
+                if parse_javac_header(next).is_some()
+                    || next.ends_with(" error")
+                    || next.ends_with(" errors")
+                    || next.ends_with(" warning")
+                    || next.ends_with(" warnings")
+                {
+                    break;
+                }
+                let trimmed = next.trim();
+                if trimmed.starts_with("symbol:")
+                    || trimmed.starts_with("location:")
+                    || trimmed.starts_with("required:")
+                    || trimmed.starts_with("found:")
+                    || trimmed.starts_with("reason:")
+                {
+                    msg.push_str(" (");
+                    msg.push_str(trimmed);
+                    msg.push(')');
+                }
+                j += 1;
+            }
+            i = j;
+
+            if let Some(src_lines) = generated_lines.get(file_path) {
+                if let Some((src_file, jui_line_1based)) =
+                    find_nearest_src_location(src_lines, java_line)
+                {
+                    if src_file == target_jui_filename {
+                        let l0 = jui_line_1based.saturating_sub(1) as u32;
+                        let line_len = doc_text
+                            .lines()
+                            .nth(l0 as usize)
+                            .map(|l| l.len() as u32)
+                            .unwrap_or(1)
+                            .max(1);
+                        let start_col = doc_text
+                            .lines()
+                            .nth(l0 as usize)
+                            .map(|l| l.bytes().take_while(|b| b.is_ascii_whitespace()).count() as u32)
+                            .unwrap_or(0);
+                        diagnostics.push(make_diagnostic(
+                            l0,
+                            start_col,
+                            l0,
+                            line_len,
+                            severity,
+                            "jui-javac",
+                            &msg,
+                        ));
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    diagnostics
+}
+
+fn parse_javac_header(line: &str) -> Option<(&str, usize, u8, &str)> {
+    let java_idx = line.find(".java:")?;
+    let file_path = &line[..java_idx + ".java".len()];
+    let after_file = &line[java_idx + ".java:".len()..];
+    let colon = after_file.find(':')?;
+    let line_num = after_file[..colon].trim().parse::<usize>().ok()?;
+    let rest = after_file[colon + 1..].trim();
+    if let Some(msg) = rest.strip_prefix("error:") {
+        Some((file_path, line_num, 1, msg.trim()))
+    } else if let Some(msg) = rest.strip_prefix("warning:") {
+        Some((file_path, line_num, 2, msg.trim()))
+    } else {
+        None
+    }
+}
+
+fn find_nearest_src_location(lines: &[String], java_line_1based: usize) -> Option<(String, usize)> {
+    if lines.is_empty() || java_line_1based == 0 {
+        return None;
+    }
+    let idx = (java_line_1based - 1).min(lines.len() - 1);
+    for i in (0..=idx).rev() {
+        let trimmed = lines[i].trim();
+        if let Some(rest) = trimmed.strip_prefix("// @src ") {
+            if let Some((file, num_str)) = rest.trim().rsplit_once(':') {
+                if let Ok(n) = num_str.parse::<usize>() {
+                    return Some((file.to_string(), n));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_runtime_cp(doc_path: Option<&Path>) -> Option<PathBuf> {
+    if let Ok(cp) = env::var("JUI_RUNTIME_CP") {
+        let p = PathBuf::from(cp);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let mut roots = Vec::new();
+    if let Some(p) = doc_path {
+        if let Ok(abs) = p.canonicalize() {
+            roots.push(abs);
+        } else {
+            roots.push(p.to_path_buf());
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        roots.push(cwd);
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Ok(real) = exe.canonicalize() {
+            if let Some(parent) = real.parent() {
+                roots.push(parent.to_path_buf());
+            }
+        }
+    }
+
+    for start in roots {
+        let mut cur: Option<&Path> = Some(start.as_path());
+        while let Some(dir) = cur {
+            let candidate = dir.join("java/jui-runtime/build/classes");
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+            cur = dir.parent();
+        }
+    }
+    None
+}
+
+/// Finds an OpenJDK 25+ `javac` binary once per process (checks `JUI_JAVAC`, `JAVA_HOME`, PATH, and Nix store fallback).
+fn find_javac_25() -> &'static Path {
+    static CACHED: OnceLock<PathBuf> = OnceLock::new();
+    CACHED.get_or_init(|| {
+        if let Ok(explicit) = env::var("JUI_JAVAC") {
+            let p = PathBuf::from(explicit);
+            if p.is_file() {
+                return p;
+            }
+        }
+        if let Ok(java_home) = env::var("JAVA_HOME") {
+            let candidate = PathBuf::from(java_home).join("bin/javac");
+            if candidate.is_file() && javac_major_version(&candidate).is_some_and(|v| v >= 22) {
+                return candidate;
+            }
+        }
+        let path_javac = PathBuf::from("javac");
+        if javac_major_version(&path_javac).is_some_and(|v| v >= 22) {
+            return path_javac;
+        }
+        // NixOS convenience: look for an installed openjdk-25 in /nix/store when Neovim runs outside `nix develop`
+        if let Ok(entries) = fs::read_dir("/nix/store") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                if s.contains("openjdk-25") && !s.ends_with(".drv") {
+                    let candidate = entry.path().join("bin/javac");
+                    if candidate.is_file() {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        path_javac
+    })
+}
+
+fn javac_major_version(javac: &Path) -> Option<u32> {
+    let out = Command::new(javac).arg("-version").output().ok()?;
+    let text = format!(
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // e.g. "javac 25.0.5.1"
+    for tok in text.split_whitespace() {
+        if let Some(first) = tok.split('.').next() {
+            if let Ok(n) = first.parse::<u32>() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+pub fn make_diagnostic(
+    start_line: u32,
+    start_col: u32,
+    end_line: u32,
+    end_col: u32,
+    severity: u8,
+    source: &str,
+    message: &str,
+) -> Value {
+    json!({
+        "range": {
+            "start": { "line": start_line, "character": start_col },
+            "end": { "line": end_line, "character": end_col },
+        },
+        "severity": severity,
+        "source": source,
+        "message": message,
+    })
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}

@@ -1,0 +1,106 @@
+package dev.jui.signal;
+
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+
+/**
+ * Hierarchical ownership scope for automatic disposal of effects, nested scopes, and DOM branches.
+ */
+public final class Owner {
+    private final Owner parent;
+    private final Set<Owner> children = new LinkedHashSet<>();
+    private final List<Runnable> cleanups = new ArrayList<>();
+    private boolean disposed;
+
+    Owner(Owner parent) {
+        this.parent = parent;
+        if (parent != null) {
+            if (parent.disposed) {
+                this.disposed = true;
+            } else {
+                parent.children.add(this);
+            }
+        }
+    }
+
+    /**
+     * Creates a child owner attached to this owner.
+     */
+    public Owner createChild() {
+        return new Owner(this);
+    }
+
+    /**
+     * Runs {@code fn} with this owner set as the active reactive owner.
+     */
+    public void runWith(Runnable fn) {
+        Objects.requireNonNull(fn, "fn");
+        Owner prev = ReactiveRuntime.swapOwner(this);
+        try {
+            fn.run();
+        } finally {
+            ReactiveRuntime.swapOwner(prev);
+        }
+    }
+
+    /**
+     * Registers a cleanup callback to run when this owner is disposed.
+     */
+    public void onCleanup(Runnable fn) {
+        Objects.requireNonNull(fn, "fn");
+        if (disposed) {
+            fn.run();
+            return;
+        }
+        cleanups.add(fn);
+    }
+
+    /**
+     * Returns whether this owner has already been disposed.
+     */
+    public boolean isDisposed() {
+        return disposed;
+    }
+
+    /**
+     * Disposes all child owners and runs all registered cleanup callbacks (in reverse registration order).
+     */
+    public void dispose() {
+        if (disposed) {
+            return;
+        }
+        disposed = true;
+        if (parent != null && !parent.disposed) {
+            parent.children.remove(this);
+        }
+        disposeChildrenAndCleanups();
+    }
+
+    /**
+     * Package-private helper for Effect: disposes everything registered during the previous run
+     * without permanently marking this owner disposed.
+     */
+    void clearChildrenAndCleanups() {
+        disposeChildrenAndCleanups();
+    }
+
+    private void disposeChildrenAndCleanups() {
+        if (!children.isEmpty()) {
+            List<Owner> childSnapshot = new ArrayList<>(children);
+            children.clear();
+            for (int i = childSnapshot.size() - 1; i >= 0; i--) {
+                childSnapshot.get(i).dispose();
+            }
+        }
+        if (!cleanups.isEmpty()) {
+            List<Runnable> cleanupSnapshot = new ArrayList<>(cleanups);
+            cleanups.clear();
+            for (int i = cleanupSnapshot.size() - 1; i >= 0; i--) {
+                cleanupSnapshot.get(i).run();
+            }
+        }
+    }
+}

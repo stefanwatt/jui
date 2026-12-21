@@ -1,0 +1,224 @@
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone)]
+pub struct CompileOutput {
+    pub component_name: String,
+    pub package_name: Option<String>,
+    pub java_source: String,
+    pub scope_class: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileError {
+    pub message: String,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+}
+
+impl CompileError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            line: None,
+            column: None,
+        }
+    }
+
+    pub fn at(line: usize, column: usize, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            line: Some(line),
+            column: Some(column),
+        }
+    }
+}
+
+impl std::fmt::Display for CompileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.line, self.column) {
+            (Some(l), Some(c)) => write!(f, "line {}:{}: {}", l, c, self.message),
+            (Some(l), None) => write!(f, "line {}: {}", l, self.message),
+            _ => write!(f, "{}", self.message),
+        }
+    }
+}
+
+impl std::error::Error for CompileError {}
+
+// ---- Parsed .jui Document IR ----
+
+#[derive(Debug, Clone)]
+pub struct RawBlock {
+    pub text: String,
+    pub start_line: usize, // 1-based line in .jui file
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedDocument {
+    pub script: Option<RawBlock>,
+    pub styles: Vec<RawBlock>,
+    pub markup: Vec<MarkupNode>,
+}
+
+#[derive(Debug, Clone)]
+pub enum MarkupNode {
+    Element(ElementNode),
+    Text {
+        content: String,
+        line: usize,
+    },
+    Interpolation {
+        expr: String,
+        line: usize,
+    },
+    IfBlock(IfBlockNode),
+    EachBlock(EachBlockNode),
+}
+
+#[derive(Debug, Clone)]
+pub struct ElementNode {
+    pub tag_name: String,
+    pub attributes: Vec<AttributeNode>,
+    pub children: Vec<MarkupNode>,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct AttributeNode {
+    pub name: String,
+    pub value: AttrValue,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum AttrValue {
+    BoolTrue,
+    Static(String),
+    Expr(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct IfBlockNode {
+    pub condition: String,
+    pub line: usize,
+    pub then_body: Vec<MarkupNode>,
+    pub else_ifs: Vec<ElseIfBranch>,
+    pub else_body: Option<Vec<MarkupNode>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ElseIfBranch {
+    pub condition: String,
+    pub line: usize,
+    pub body: Vec<MarkupNode>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EachBlockNode {
+    pub iterable: String,
+    pub binding: String,
+    pub index: Option<String>,
+    pub key: Option<String>,
+    pub line: usize,
+    pub body: Vec<MarkupNode>,
+}
+
+// ---- Script IR ----
+
+#[derive(Debug, Clone, Default)]
+pub struct ScriptIr {
+    pub package_name: Option<String>,
+    pub imports: Vec<String>,
+    pub states: Vec<StateField>,
+    pub deriveds: Vec<DerivedField>,
+    pub props: Vec<PropField>,
+    pub effects: Vec<EffectStmt>,
+    pub plain_fields: Vec<PlainMember>,
+    pub methods: Vec<MethodDecl>,
+    pub other_members: Vec<PlainMember>,
+    pub method_names: HashSet<String>,
+    pub prop_types: HashMap<String, String>,
+}
+
+impl ScriptIr {
+    pub fn rewrite_env(&self) -> RewriteEnv {
+        RewriteEnv {
+            state_fields: self.states.iter().map(|s| s.name.clone()).collect(),
+            derived_fields: self.deriveds.iter().map(|d| d.name.clone()).collect(),
+            prop_fields: self.props.iter().map(|p| p.name.clone()).collect(),
+            each_vars: HashMap::new(),
+            plain_renames: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StateField {
+    pub name: String,
+    pub java_type: String,
+    pub boxed_type: String,
+    pub init_expr: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct DerivedField {
+    pub name: String,
+    pub java_type: String,
+    pub boxed_type: String,
+    pub expr: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct PropField {
+    pub name: String,
+    pub java_type: String,
+    pub boxed_type: String,
+    pub default_expr: Option<String>,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct EffectStmt {
+    pub lambda_expr: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct MethodDecl {
+    pub name: String,
+    pub source: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlainMember {
+    pub source: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RewriteEnv {
+    pub state_fields: HashSet<String>,
+    pub derived_fields: HashSet<String>,
+    pub prop_fields: HashSet<String>,
+    /// Active {#each} variables: jui_name -> generated Java Supplier variable name
+    pub each_vars: HashMap<String, String>,
+    /// Temporary plain-value renames (used for {#each} key lambdas where binding is plain T)
+    pub plain_renames: HashMap<String, String>,
+}
+
+// ---- Style IR ----
+
+#[derive(Debug, Clone)]
+pub struct StyleIr {
+    pub scope_class: Option<String>,
+    pub rules: Vec<CssRule>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CssRule {
+    pub selector: String,
+    pub declarations: String,
+}

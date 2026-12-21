@@ -1,0 +1,341 @@
+use std::path::Path;
+
+use jui_compiler::{compile_component, compile_file};
+use jui_compiler::ast::RewriteEnv;
+use jui_compiler::script::{box_java_type, rewrite_expression, rewrite_method};
+use jui_compiler::style::scope_selector;
+
+#[test]
+fn compiles_example_app_jui() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/counter/App.jui");
+    let out = compile_file(&path).expect("App.jui should compile cleanly");
+
+    assert_eq!(out.component_name, "App");
+    assert_eq!(out.package_name, None);
+    let scope = out.scope_class.as_ref().expect("App.jui has <style>");
+    assert!(scope.starts_with("jui-"));
+    assert_eq!(scope.len(), 10);
+
+    let java = &out.java_source;
+    // Class & runtime imports
+    assert!(java.contains("public class App implements Component"));
+    assert!(java.contains("import java.util.List;"));
+    assert!(java.contains("import java.util.ArrayList;"));
+
+    // State & derived fields + constructors
+    assert!(java.contains("private final State<Integer> count;"));
+    assert!(java.contains("private final State<String> draft;"));
+    assert!(java.contains("private final State<List<String>> items;"));
+    assert!(java.contains("private final Derived<Integer> doubled;"));
+    assert!(java.contains("private final Derived<Boolean> isEmpty;"));
+    assert!(java.contains("public App() {"));
+    assert!(java.contains("public App(Props props) {"));
+    assert!(java.contains("this.count = Signal.<Integer>state(0);"));
+    assert!(java.contains("this.doubled = Signal.<Integer>derived(() -> (this.count.get() * 2));"));
+    assert!(java.contains("this.isEmpty = Signal.<Boolean>derived(() -> (this.items.get().isEmpty()));"));
+
+    // Effect in mount
+    assert!(java.contains("Signal.effect(() -> {"));
+    assert!(java.contains("this.count.get()"));
+    assert!(java.contains("this.doubled.get()"));
+
+    // Methods rewritten properly
+    assert!(java.contains("if (this.draft.get() == null || this.draft.get().isBlank()) return;"));
+    assert!(java.contains("var next = new ArrayList<>(this.items.get());"));
+    assert!(java.contains("this.items.set(next);"));
+    assert!(java.contains("this.draft.set(\"\");"));
+    assert!(java.contains("if (index < 0 || index >= this.items.get().size()) return;"));
+    assert!(java.contains("next.remove(index);"));
+
+    // Event handlers
+    assert!(java.contains(".onClick(() -> this.count.update(__v -> __v + 1));"));
+    assert!(java.contains(".onClick(() -> this.count.update(__v -> __v - 1));"));
+    assert!(java.contains(".onClick(() -> this.count.set(0));"));
+    assert!(java.contains(".onClick(this::addItem);"));
+    assert!(java.contains(".onInput((e) -> this.draft.set(e.value()));"));
+
+    // Reactive value attribute and static placeholder
+    assert!(java.contains(".setAttr(\"value\", String.valueOf(this.draft.get()))"));
+    assert!(java.contains(".setAttr(\"placeholder\", \"Type a new task...\");"));
+
+    // Control flow & child component
+    assert!(java.contains("Dom.mountIf("));
+    assert!(java.contains("() -> (this.isEmpty.get()),"));
+    assert!(java.contains("Dom.mountEach("));
+    assert!(java.contains("new TodoRow(new TodoRow.Props()"));
+    assert!(java.contains(".index(() -> (__each_i.get()))"));
+    assert!(java.contains(".label(() -> (__each_item.get()))"));
+    assert!(java.contains(".onRemove(() -> removeItem(__each_i.get()))"));
+
+    // Scoped styles
+    assert!(java.contains("private static boolean __stylesRegistered = false;"));
+    assert!(java.contains(&format!("Dom.registerCssRule(\".app-shell.{scope}\"")));
+    assert!(java.contains(&format!("Dom.registerCssRule(\".btn.{scope}:hover\"")));
+    assert!(java.contains(&format!("Dom.registerCssRule(\".btn-primary.{scope}:hover\"")));
+    assert!(java.contains(&format!("app-shell {scope}")));
+
+    // Source line mapping comments
+    assert!(java.contains("// @src App.jui:"));
+}
+
+#[test]
+fn compiles_example_todo_row_jui() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/counter/TodoRow.jui");
+    let out = compile_file(&path).expect("TodoRow.jui should compile cleanly");
+
+    assert_eq!(out.component_name, "TodoRow");
+    let scope = out.scope_class.as_ref().expect("TodoRow.jui has <style>");
+    let java = &out.java_source;
+
+    // Props builder overloads
+    assert!(java.contains("public Props index(Supplier<Integer> supplier)"));
+    assert!(java.contains("public Props index(Integer value)"));
+    assert!(java.contains("public Props label(Supplier<String> supplier)"));
+    assert!(java.contains("public Props label(String value)"));
+    assert!(java.contains("public Props onRemove(Supplier<Runnable> supplier)"));
+    assert!(java.contains("public Props onRemove(Runnable value)"));
+    assert!(java.contains("public Props children(Slot children)"));
+
+    // Required vs default prop initialization
+    assert!(java.contains("Objects.requireNonNull(__props.index"));
+    assert!(java.contains("Objects.requireNonNull(__props.label"));
+    assert!(java.contains("if (__props.onRemove != null)"));
+    assert!(java.contains("this.onRemove = () -> { return () -> {}; };"));
+
+    // Interpolations and Runnable prop onclick
+    assert!(java.contains("this.index.get() + 1"));
+    assert!(java.contains("this.label.get()"));
+    assert!(java.contains("Runnable __cb = this.onRemove.get(); if (__cb != null) __cb.run();"));
+
+    // Scoped CSS
+    assert!(java.contains(&format!("Dom.registerCssRule(\".remove-btn.{scope}:hover\"")));
+}
+
+#[test]
+fn rewriter_handles_shadowing_and_member_access() {
+    let mut env = RewriteEnv::default();
+    env.state_fields.insert("count".to_string());
+    env.state_fields.insert("items".to_string());
+    env.derived_fields.insert("doubled".to_string());
+    env.prop_fields.insert("index".to_string());
+
+    // Method parameter shadows state field, `this.count` still accesses state field
+    let method = r#"
+void test(int count) {
+    int a = count + 1;
+    int b = this.count + doubled + index;
+    this.count += a;
+    count++;
+    foo.count();
+    int c = obj.count;
+    for (int items = 0; items < 5; items++) {
+        System.out.println(items);
+    }
+    for (String x : items) {
+        System.out.println(x);
+    }
+    try {
+        int local = doubled;
+        int doubled = 99;
+        int after = doubled;
+    } catch (Exception index) {
+        System.out.println(index.getMessage());
+    }
+}
+"#;
+    let rewritten = rewrite_method(method, &env).expect("method rewrite succeeds");
+
+    // Parameter `count` stays unrewritten
+    assert!(rewritten.contains("int a = count + 1;"), "got:\n{rewritten}");
+    assert!(rewritten.contains("count++;"), "got:\n{rewritten}");
+    // Explicit `this.count` IS rewritten
+    assert!(
+        rewritten.contains("int b = this.count.get() + this.doubled.get() + this.index.get();"),
+        "got:\n{rewritten}"
+    );
+    assert!(
+        rewritten.contains("this.count.update(__v -> __v + (a));"),
+        "got:\n{rewritten}"
+    );
+    // Method call name and field access after `.` NOT rewritten
+    assert!(rewritten.contains("foo.count();"), "got:\n{rewritten}");
+    assert!(rewritten.contains("int c = obj.count;"), "got:\n{rewritten}");
+    // for-loop var shadows `items`
+    assert!(rewritten.contains("System.out.println(items);"), "got:\n{rewritten}");
+    // enhanced-for iterable IS rewritten
+    assert!(rewritten.contains("for (String x : this.items.get())"), "got:\n{rewritten}");
+    // local var `doubled` shadows AFTER its own initializer
+    assert!(rewritten.contains("int local = this.doubled.get();"), "got:\n{rewritten}");
+    assert!(rewritten.contains("int after = doubled;"), "got:\n{rewritten}");
+    // catch parameter `index` shadows prop `index`
+    assert!(rewritten.contains("index.getMessage()"), "got:\n{rewritten}");
+}
+
+#[test]
+fn rewriter_handles_lambda_shadowing_and_compound_updates() {
+    let mut env = RewriteEnv::default();
+    env.state_fields.insert("x".to_string());
+    env.state_fields.insert("y".to_string());
+
+    assert_eq!(
+        rewrite_expression("x = y + 1", &env).unwrap(),
+        "this.x.set(this.y.get() + 1)"
+    );
+    assert_eq!(
+        rewrite_expression("++x", &env).unwrap(),
+        "this.x.update(__v -> __v + 1)"
+    );
+    assert_eq!(
+        rewrite_expression("x--", &env).unwrap(),
+        "this.x.update(__v -> __v - 1)"
+    );
+    assert_eq!(
+        rewrite_expression("x *= y + 2", &env).unwrap(),
+        "this.x.update(__v -> __v * (this.y.get() + 2))"
+    );
+    assert_eq!(
+        rewrite_expression("(x) -> x + y", &env).unwrap(),
+        "(x) -> x + this.y.get()"
+    );
+    assert_eq!(
+        rewrite_expression("x -> x + y", &env).unwrap(),
+        "x -> x + this.y.get()"
+    );
+}
+
+#[test]
+fn compiles_if_else_if_else_and_slot_and_nested_each() {
+    let src = r#"
+<script>
+    package demo.ui;
+    import java.util.List;
+
+    int status = $state(0);
+    List<List<String>> grid = $state(List.of());
+</script>
+
+<div class="wrapper">
+    <slot />
+    {#if status == 0}
+        <p>Zero</p>
+    {:else if status == 1}
+        <p>One</p>
+    {:else}
+        <p>Other</p>
+    {/if}
+
+    {#each grid as row, i}
+        <div class="row">
+            {#each row as cell, i (cell)}
+                <span>{i}: {cell}</span>
+            {/each}
+        </div>
+    {/each}
+</div>
+"#;
+
+    let out = compile_component("GridPanel", src).expect("should compile");
+    assert_eq!(out.package_name.as_deref(), Some("demo.ui"));
+    assert!(out.scope_class.is_none());
+
+    let java = &out.java_source;
+    assert!(java.contains("package demo.ui;"));
+    assert!(java.contains("if (this.__children != null) {"));
+    assert!(java.contains("this.__children.mount("));
+    // Nested mountIf for else-if
+    assert_eq!(java.matches("Dom.mountIf(").count(), 2);
+    assert!(java.contains("() -> (this.status.get() == 0),"));
+    assert!(java.contains("() -> (this.status.get() == 1),"));
+    // Nested mountEach uses distinct index parameter names so Java compiles cleanly
+    assert_eq!(java.matches("Dom.mountEach(").count(), 2);
+    assert!(java.contains("__each_row"));
+    assert!(java.contains("__each_i"));
+    assert!(java.contains("__each_cell"));
+    assert!(java.contains("__each_i_"));
+}
+
+#[test]
+fn boxes_primitive_types_correctly() {
+    assert_eq!(box_java_type("int"), "Integer");
+    assert_eq!(box_java_type("boolean"), "Boolean");
+    assert_eq!(box_java_type("double"), "Double");
+    assert_eq!(box_java_type("float"), "Float");
+    assert_eq!(box_java_type("long"), "Long");
+    assert_eq!(box_java_type("char"), "Character");
+    assert_eq!(box_java_type("byte"), "Byte");
+    assert_eq!(box_java_type("short"), "Short");
+    assert_eq!(box_java_type("String"), "String");
+    assert_eq!(box_java_type("int[]"), "int[]");
+    assert_eq!(box_java_type("List<String>"), "List<String>");
+}
+
+#[test]
+fn scopes_css_selectors_accurately() {
+    assert_eq!(scope_selector(".card", "jui-123456"), ".card.jui-123456");
+    assert_eq!(
+        scope_selector(".btn:hover", "jui-123456"),
+        ".btn.jui-123456:hover"
+    );
+    assert_eq!(
+        scope_selector("button:hover", "jui-123456"),
+        "button.jui-123456:hover"
+    );
+    assert_eq!(
+        scope_selector(".card > .title:hover", "jui-123456"),
+        ".card.jui-123456 > .title.jui-123456:hover"
+    );
+}
+
+#[test]
+fn compiles_dynamic_class_onkeydown_bare_onclick_and_component_children() {
+    let src = r#"
+<script>
+    boolean active = $state(false);
+    int clicks = $state(0);
+
+    void onEnter(KeyEvent e) {
+        if ("enter".equals(e.key())) {
+            clicks++;
+        }
+    }
+</script>
+
+<div class={active ? "box active" : "box"}>
+    <input onkeydown={onEnter} />
+    <button onclick={clicks++}>Bump</button>
+    <Card title="Hello">
+        <p>Inside slot: {clicks}</p>
+    </Card>
+</div>
+
+<style>
+    .box { padding: 8px; }
+    .active { color: #fff; }
+</style>
+"#;
+
+    let out = compile_component("Panel", src).expect("should compile");
+    let scope = out.scope_class.as_ref().expect("has style");
+    let java = &out.java_source;
+
+    assert!(java.contains(&format!(
+        "Signal.effect(() -> __el_1.setClass(String.valueOf(this.active.get() ? \"box active\" : \"box\") + \" {scope}\"));"
+    )));
+    assert!(java.contains(".onKeyDown(this::onEnter);"));
+    assert!(java.contains(".onClick(() -> { this.clicks.update(__v -> __v + 1); });"));
+    assert!(java.contains("new Card(new Card.Props()"));
+    assert!(java.contains(".title(\"Hello\")"));
+    assert!(java.contains(".children((__slot_p_"));
+}
+
+#[test]
+fn reports_line_and_column_on_syntax_errors() {
+    let bad_jui = "<div>\n  {#if x\n</div>";
+    let err = compile_component("Broken", bad_jui).expect_err("should fail");
+    assert!(err.line.is_some(), "expected line info in error: {err}");
+    assert!(err.column.is_some(), "expected column info in error: {err}");
+
+    let mismatched = "<div>\n  <span>hi</div>\n</div>";
+    let err2 = compile_component("Mismatch", mismatched).expect_err("should fail");
+    assert!(err2.line.is_some(), "expected line info: {err2}");
+}

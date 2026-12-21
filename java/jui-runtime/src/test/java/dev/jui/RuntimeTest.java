@@ -1,0 +1,1325 @@
+package dev.jui;
+
+import dev.jui.component.Component;
+import dev.jui.component.Slot;
+import dev.jui.dom.Dom;
+import dev.jui.dom.Element;
+import dev.jui.dom.EventRegistry;
+import dev.jui.dom.InputEvent;
+import dev.jui.dom.KeyEvent;
+import dev.jui.dom.Node;
+import dev.jui.dom.TextNode;
+import dev.jui.ffi.CommandBuffer;
+import dev.jui.signal.Derived;
+import dev.jui.signal.Effect;
+import dev.jui.signal.Owner;
+import dev.jui.signal.Signal;
+import dev.jui.signal.State;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
+
+/**
+ * Standalone zero-dependency test suite for {@code dev.jui} runtime.
+ */
+public final class RuntimeTest {
+    private static int passed = 0;
+    private static int failed = 0;
+
+    public static void main(String[] args) {
+        run("testStateAndEqualityCheck", RuntimeTest::testStateAndEqualityCheck);
+        run("testDerivedLazyMemoizedAndDiamondGlitchFree", RuntimeTest::testDerivedLazyMemoizedAndDiamondGlitchFree);
+        run("testDerivedCycleDetection", RuntimeTest::testDerivedCycleDetection);
+        run("testEffectDynamicDepsCleanupAndDispose", RuntimeTest::testEffectDynamicDepsCleanupAndDispose);
+        run("testBatchCoalescingAndSingleDomFlush", RuntimeTest::testBatchCoalescingAndSingleDomFlush);
+        run("testOwnerHierarchyAndUntracked", RuntimeTest::testOwnerHierarchyAndUntracked);
+        run("testCommandBufferExactByteLayoutAllOpcodes", RuntimeTest::testCommandBufferExactByteLayoutAllOpcodes);
+        run("testEventsAndSubtreeCleanup", RuntimeTest::testEventsAndSubtreeCleanup);
+        run("testMountIfTogglingAndDisposal", RuntimeTest::testMountIfTogglingAndDisposal);
+        run("testMountIfFragmentAndNestedSameParent", RuntimeTest::testMountIfFragmentAndNestedSameParent);
+        run("testMountEachKeyedReconciliation", RuntimeTest::testMountEachKeyedReconciliation);
+        run("testMountEachDuplicateKeys", RuntimeTest::testMountEachDuplicateKeys);
+        run("testSlice1CounterAndTodoRowEndToEnd", RuntimeTest::testSlice1CounterAndTodoRowEndToEnd);
+        run("testDevSessionHotReloadAndErrorOverlay", RuntimeTest::testDevSessionHotReloadAndErrorOverlay);
+
+        System.out.println();
+        System.out.println("========================================");
+        System.out.println("JUI Runtime Tests: " + passed + " passed, " + failed + " failed");
+        System.out.println("========================================");
+        if (failed > 0) {
+            System.exit(1);
+        }
+    }
+
+    private static void run(String name, Runnable test) {
+        try {
+            test.run();
+            passed++;
+            System.out.println("  [PASS] " + name);
+        } catch (Throwable t) {
+            failed++;
+            System.err.println("  [FAIL] " + name + ": " + t.getMessage());
+            t.printStackTrace(System.err);
+        }
+    }
+
+    // =========================================================================
+    // 1. Signal Tests
+    // =========================================================================
+
+    private static void testStateAndEqualityCheck() {
+        RecordingSink sink = resetRuntime();
+
+        State<Integer> count = Signal.state(0);
+        AtomicInteger runs = new AtomicInteger();
+        List<Integer> observed = new ArrayList<>();
+
+        Effect eff = Signal.effect(() -> {
+            runs.incrementAndGet();
+            observed.add(count.get());
+        });
+
+        assertEquals(1, runs.get(), "effect runs immediately");
+        assertEquals(List.of(0), observed, "initial value");
+
+        // Setting the same value MUST NOT trigger notifications
+        count.set(0);
+        assertEquals(1, runs.get(), "equal set should not re-run effect");
+
+        // update returns new value and triggers effect
+        int next = count.update(v -> v + 5);
+        assertEquals(5, next, "update return value");
+        assertEquals(2, runs.get(), "effect re-runs on change");
+        assertEquals(List.of(0, 5), observed, "observed values");
+
+        // Null equality check
+        State<String> nullable = Signal.state(null);
+        AtomicInteger nullRuns = new AtomicInteger();
+        Effect eff2 = Signal.effect(() -> {
+            nullable.get();
+            nullRuns.incrementAndGet();
+        });
+        assertEquals(1, nullRuns.get(), "initial null effect run");
+        nullable.set(null);
+        assertEquals(1, nullRuns.get(), "null -> null should not re-run");
+        nullable.set("hello");
+        assertEquals(2, nullRuns.get(), "null -> hello should re-run");
+        nullable.set("hello");
+        assertEquals(2, nullRuns.get(), "hello -> hello should not re-run");
+
+        eff.dispose();
+        eff2.dispose();
+        assertEquals(0, sink.flushCount(), "no DOM commands were emitted");
+    }
+
+    private static void testDerivedLazyMemoizedAndDiamondGlitchFree() {
+        resetRuntime();
+
+        State<Integer> a = Signal.state(1);
+        AtomicInteger bComputes = new AtomicInteger();
+        AtomicInteger cComputes = new AtomicInteger();
+        AtomicInteger dComputes = new AtomicInteger();
+
+        Derived<Integer> b = Signal.derived(() -> {
+            bComputes.incrementAndGet();
+            return a.get() * 2;
+        });
+        Derived<Integer> c = Signal.derived(() -> {
+            cComputes.incrementAndGet();
+            return a.get() * 3;
+        });
+        Derived<Integer> d = Signal.derived(() -> {
+            dComputes.incrementAndGet();
+            return b.get() + c.get();
+        });
+
+        // Lazy: nothing computed before first get()
+        assertEquals(0, bComputes.get(), "b should be lazy");
+        assertEquals(0, cComputes.get(), "c should be lazy");
+        assertEquals(0, dComputes.get(), "d should be lazy");
+
+        assertEquals(5, d.get(), "1*2 + 1*3 == 5");
+        assertEquals(1, bComputes.get(), "b computed once");
+        assertEquals(1, cComputes.get(), "c computed once");
+        assertEquals(1, dComputes.get(), "d computed once");
+
+        // Memoized: repeated get() does not recompute
+        assertEquals(5, d.get(), "memoized value");
+        assertEquals(1, dComputes.get(), "d should not recompute when clean");
+
+        // Diamond with effect: glitch-free!
+        List<Integer> seenByEffect = new ArrayList<>();
+        Effect eff = Signal.effect(() -> seenByEffect.add(d.get()));
+        assertEquals(List.of(5), seenByEffect, "initial effect sees 5");
+        assertEquals(1, dComputes.get(), "effect reading clean derived does not recompute");
+
+        a.set(2);
+        assertEquals(List.of(5, 10), seenByEffect, "diamond updates glitch-free in single run (2*2 + 2*3 = 10)");
+        assertEquals(2, bComputes.get(), "b computed twice");
+        assertEquals(2, cComputes.get(), "c computed twice");
+        assertEquals(2, dComputes.get(), "d computed twice (no glitch intermediate)");
+
+        // Equality cutoff on Derived: downstream derived + effect MUST NOT re-run when intermediate value stays equal
+        State<Integer> num = Signal.state(2);
+        AtomicInteger parityComputes = new AtomicInteger();
+        AtomicInteger labelComputes = new AtomicInteger();
+        AtomicInteger labelEffectRuns = new AtomicInteger();
+
+        Derived<Boolean> isEven = Signal.derived(() -> {
+            parityComputes.incrementAndGet();
+            return num.get() % 2 == 0;
+        });
+        Derived<String> label = Signal.derived(() -> {
+            labelComputes.incrementAndGet();
+            return isEven.get() ? "even" : "odd";
+        });
+        Effect labelEff = Signal.effect(() -> {
+            label.get();
+            labelEffectRuns.incrementAndGet();
+        });
+        assertEquals(1, parityComputes.get(), "parity init");
+        assertEquals(1, labelComputes.get(), "label init");
+        assertEquals(1, labelEffectRuns.get(), "effect init");
+
+        // 2 -> 4: still even!
+        num.set(4);
+        assertEquals(2, parityComputes.get(), "parity recomputes");
+        assertEquals(1, labelComputes.get(), "label skipped because isEven stayed true");
+        assertEquals(1, labelEffectRuns.get(), "effect skipped because label stayed 'even'");
+
+        // 4 -> 5: now odd!
+        num.set(5);
+        assertEquals(3, parityComputes.get(), "parity recomputes");
+        assertEquals(2, labelComputes.get(), "label recomputes");
+        assertEquals(2, labelEffectRuns.get(), "effect runs for odd");
+        assertEquals("odd", label.get(), "label is odd");
+
+        eff.dispose();
+        labelEff.dispose();
+    }
+
+    private static void testDerivedCycleDetection() {
+        resetRuntime();
+        java.util.concurrent.atomic.AtomicReference<Derived<Integer>> ref =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        ref.set(Signal.derived(() -> ref.get().get() + 1));
+
+        boolean threw = false;
+        try {
+            ref.get().get();
+        } catch (IllegalStateException expected) {
+            threw = true;
+        }
+        assertTrue(threw, "circular Derived must throw IllegalStateException");
+    }
+
+    private static void testEffectDynamicDepsCleanupAndDispose() {
+        resetRuntime();
+
+        State<Boolean> useA = Signal.state(true);
+        State<String> a = Signal.state("A1");
+        State<String> b = Signal.state("B1");
+
+        List<String> log = new ArrayList<>();
+        AtomicInteger cleanups = new AtomicInteger();
+
+        Effect eff = Signal.effect(() -> {
+            Owner current = Signal.currentOwner();
+            if (current != null) {
+                current.onCleanup(cleanups::incrementAndGet);
+            }
+            log.add(useA.get() ? a.get() : b.get());
+        });
+
+        assertEquals(List.of("A1"), log, "initial branch A");
+        assertEquals(0, cleanups.get(), "no cleanup yet");
+
+        // Changing b while on branch A should NOT trigger effect
+        b.set("B2");
+        assertEquals(List.of("A1"), log, "b is not tracked on branch A");
+
+        // Switch to branch B -> cleanup runs, tracks b, drops a
+        useA.set(false);
+        assertEquals(List.of("A1", "B2"), log, "switched to branch B");
+        assertEquals(1, cleanups.get(), "previous run cleanup invoked");
+
+        // Changing a now MUST NOT trigger effect!
+        a.set("A2");
+        assertEquals(List.of("A1", "B2"), log, "old dependency a was unsubscribed");
+
+        // Changing b DOES trigger effect
+        b.set("B3");
+        assertEquals(List.of("A1", "B2", "B3"), log, "b is tracked");
+        assertEquals(2, cleanups.get(), "cleanup before each re-run");
+
+        // Dispose stops further runs and triggers final cleanup
+        eff.dispose();
+        assertEquals(3, cleanups.get(), "cleanup invoked on dispose");
+        b.set("B4");
+        assertEquals(List.of("A1", "B2", "B3"), log, "disposed effect does not run");
+    }
+
+    private static void testBatchCoalescingAndSingleDomFlush() {
+        RecordingSink sink = resetRuntime();
+
+        State<Integer> x = Signal.state(1);
+        State<Integer> y = Signal.state(2);
+        TextNode text = Dom.createText("");
+        Dom.root().appendChild(text);
+
+        AtomicInteger runs = new AtomicInteger();
+        Signal.effect(() -> {
+            runs.incrementAndGet();
+            text.setText(x.get() + "+" + y.get() + "=" + (x.get() + y.get()));
+        });
+        Dom.flush();
+        sink.clear();
+        assertEquals(1, runs.get(), "initial run");
+
+        // Multiple writes in nested batch -> 1 effect run + 1 Dom.flush()!
+        Signal.batch(() -> {
+            x.set(10);
+            Signal.batch(() -> {
+                y.set(20);
+                x.set(100);
+            });
+            y.set(200);
+        });
+
+        assertEquals(2, runs.get(), "batched writes trigger exactly ONE effect re-run");
+        assertEquals(1, sink.flushCount(), "batched writes trigger exactly ONE Dom.flush()");
+        List<DecodedCmd> cmds = sink.allCommands();
+        assertEquals(1, cmds.size(), "exactly one SET_TEXT command");
+        assertEquals(CommandBuffer.OP_SET_TEXT, cmds.get(0).opcode(), "opcode SET_TEXT");
+        assertEquals("100+200=300", cmds.get(0).s1(), "final coalesced text");
+    }
+
+    private static void testOwnerHierarchyAndUntracked() {
+        resetRuntime();
+
+        State<Integer> s = Signal.state(0);
+        State<Integer> ignored = Signal.state(100);
+        List<String> events = new ArrayList<>();
+
+        Owner root = Signal.createRoot(r -> {
+            r.onCleanup(() -> events.add("root-cleanup"));
+            Owner child = Signal.createChildOwner();
+            child.onCleanup(() -> events.add("child-cleanup"));
+            child.runWith(() -> {
+                Signal.effect(() -> {
+                    int v = s.get();
+                    int u = Signal.untracked(ignored::get);
+                    events.add("eff:" + v + ":" + u);
+                });
+            });
+        });
+
+        assertEquals(List.of("eff:0:100"), events, "initial effect inside child owner");
+
+        // Changing untracked signal does NOT trigger effect
+        ignored.set(200);
+        assertEquals(List.of("eff:0:100"), events, "untracked read did not subscribe");
+
+        s.set(1);
+        assertEquals(List.of("eff:0:100", "eff:1:200"), events, "tracked write triggers effect");
+
+        // Disposing root disposes child first (LIFO) + stops nested effect
+        root.dispose();
+        assertTrue(root.isDisposed(), "root disposed");
+        assertEquals(
+                List.of("eff:0:100", "eff:1:200", "child-cleanup", "root-cleanup"),
+                events,
+                "hierarchical LIFO cleanup order"
+        );
+
+        s.set(2);
+        assertEquals(4, events.size(), "nested effect stopped after root disposal");
+    }
+
+    // =========================================================================
+    // 2. CommandBuffer Exact Binary Layout Tests (0x01..0x0B)
+    // =========================================================================
+
+    private static void testCommandBufferExactByteLayoutAllOpcodes() {
+        CommandBuffer cb = new CommandBuffer();
+
+        // 0x01 CREATE_ELEMENT: node_id=0x04030201, tag="div" (len=3)
+        cb.createElement(0x04030201, "div");
+        assertBytesEquals(
+                new byte[] {
+                        0x01,
+                        0x01, 0x02, 0x03, 0x04, // u32 LE node_id
+                        0x03, 0x00,             // u16 LE tag_len
+                        'd', 'i', 'v'           // UTF-8
+                },
+                cb.toByteArray(),
+                "0x01 CREATE_ELEMENT"
+        );
+        cb.clear();
+
+        // 0x02 CREATE_TEXT: node_id=2, text="hi—é" (UTF-8: 68 69 e2 80 94 c3 a9 = 7 bytes)
+        String utf8Text = "hi—é";
+        byte[] utf8TextBytes = utf8Text.getBytes(StandardCharsets.UTF_8);
+        assertEquals(7, utf8TextBytes.length, "UTF-8 byte length check");
+        cb.createText(2, utf8Text);
+        assertBytesEquals(
+                concat(new byte[] { 0x02, 0x02, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00 }, utf8TextBytes),
+                cb.toByteArray(),
+                "0x02 CREATE_TEXT"
+        );
+        cb.clear();
+
+        // 0x03 REMOVE_NODE: node_id=0x0000012C (300)
+        cb.removeNode(300);
+        assertBytesEquals(
+                new byte[] { 0x03, 0x2C, 0x01, 0x00, 0x00 },
+                cb.toByteArray(),
+                "0x03 REMOVE_NODE"
+        );
+        cb.clear();
+
+        // 0x04 APPEND_CHILD: parent=0, child=5
+        cb.appendChild(0, 5);
+        assertBytesEquals(
+                new byte[] { 0x04, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00 },
+                cb.toByteArray(),
+                "0x04 APPEND_CHILD"
+        );
+        cb.clear();
+
+        // 0x05 INSERT_BEFORE: parent=1, child=7, anchor=0
+        cb.insertBefore(1, 7, 0);
+        assertBytesEquals(
+                new byte[] { 0x05, 0x01, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
+                cb.toByteArray(),
+                "0x05 INSERT_BEFORE"
+        );
+        cb.clear();
+
+        // 0x06 SET_TEXT: node_id=9, text="ok"
+        cb.setText(9, "ok");
+        assertBytesEquals(
+                new byte[] { 0x06, 0x09, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 'o', 'k' },
+                cb.toByteArray(),
+                "0x06 SET_TEXT"
+        );
+        cb.clear();
+
+        // 0x07 SET_CLASS: node_id=10, class="a b"
+        cb.setClass(10, "a b");
+        assertBytesEquals(
+                new byte[] { 0x07, 0x0A, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 'a', ' ', 'b' },
+                cb.toByteArray(),
+                "0x07 SET_CLASS"
+        );
+        cb.clear();
+
+        // 0x08 SET_ATTR: node_id=11, key="id" (u16), val="x" (u32)
+        cb.setAttr(11, "id", "x");
+        assertBytesEquals(
+                new byte[] {
+                        0x08,
+                        0x0B, 0x00, 0x00, 0x00, // node_id
+                        0x02, 0x00,             // key_len u16
+                        'i', 'd',
+                        0x01, 0x00, 0x00, 0x00, // val_len u32
+                        'x'
+                },
+                cb.toByteArray(),
+                "0x08 SET_ATTR"
+        );
+        cb.clear();
+
+        // 0x09 REGISTER_EVENT: node_id=12, event_type=2 (INPUT), callback_id=0x00010002
+        cb.registerEvent(12, EventRegistry.EVENT_INPUT, 0x00010002);
+        assertBytesEquals(
+                new byte[] {
+                        0x09,
+                        0x0C, 0x00, 0x00, 0x00, // node_id
+                        0x02,                   // event_type u8
+                        0x02, 0x00, 0x01, 0x00  // callback_id u32 LE
+                },
+                cb.toByteArray(),
+                "0x09 REGISTER_EVENT"
+        );
+        cb.clear();
+
+        // 0x0A UNREGISTER_EVENT: node_id=12, event_type=3 (KEYDOWN)
+        cb.unregisterEvent(12, EventRegistry.EVENT_KEYDOWN);
+        assertBytesEquals(
+                new byte[] {
+                        0x0A,
+                        0x0C, 0x00, 0x00, 0x00,
+                        0x03
+                },
+                cb.toByteArray(),
+                "0x0A UNREGISTER_EVENT"
+        );
+        cb.clear();
+
+        // 0x0B REGISTER_CSS_RULE: selector=".btn" (u16), props="color:red;" (u32)
+        cb.registerCssRule(".btn", "color:red;");
+        assertBytesEquals(
+                concat(
+                        new byte[] { 0x0B, 0x04, 0x00, '.', 'b', 't', 'n', 0x0A, 0x00, 0x00, 0x00 },
+                        "color:red;".getBytes(StandardCharsets.UTF_8)
+                ),
+                cb.toByteArray(),
+                "0x0B REGISTER_CSS_RULE"
+        );
+
+        // flushTo clears buffer and is a no-op when empty
+        AtomicInteger flushes = new AtomicInteger();
+        cb.flushTo((bytes, len) -> {
+            flushes.incrementAndGet();
+            assertEquals(bytes.length, len, "flush length matches");
+        });
+        assertEquals(1, flushes.get(), "flushed once");
+        assertTrue(cb.isEmpty(), "buffer cleared after flush");
+        cb.flushTo((bytes, len) -> flushes.incrementAndGet());
+        assertEquals(1, flushes.get(), "empty flushTo is a no-op");
+    }
+
+    // =========================================================================
+    // 3. DOM & EventRegistry Tests
+    // =========================================================================
+
+    private static void testEventsAndSubtreeCleanup() {
+        RecordingSink sink = resetRuntime();
+
+        assertEquals(0, Dom.root().id(), "virtual root id is 0");
+        Element container = Dom.createElement("div");
+        Element btn = Dom.createElement("button");
+        Element input = Dom.createElement("input");
+        container.appendChild(btn).appendChild(input);
+        Dom.root().appendChild(container);
+
+        List<String> events = new ArrayList<>();
+        btn.onClick(() -> events.add("click"));
+        input.onInput(e -> events.add("input:" + e.value()));
+        input.onKeyDown(e -> events.add("key:" + e.key()));
+        Dom.flush();
+
+        assertEquals(3, EventRegistry.registeredCount(), "3 handlers registered");
+
+        List<DecodedCmd> regCmds = sink.commandsOfOpcode(CommandBuffer.OP_REGISTER_EVENT);
+        assertEquals(3, regCmds.size(), "3 REGISTER_EVENT commands");
+        int clickCb = regCmds.get(0).a3();
+        int inputCb = regCmds.get(1).a3();
+        int keyCb = regCmds.get(2).a3();
+
+        EventRegistry.dispatch(clickCb, EventRegistry.EVENT_CLICK, "");
+        EventRegistry.dispatch(inputCb, EventRegistry.EVENT_INPUT, "hello café");
+        EventRegistry.dispatch(keyCb, EventRegistry.EVENT_KEYDOWN, "enter");
+        assertEquals(List.of("click", "input:hello café", "key:enter"), events, "all 3 event types dispatched");
+
+        // Unregister click explicitly
+        sink.clear();
+        btn.onClick(null);
+        Dom.flush();
+        assertEquals(2, EventRegistry.registeredCount(), "click handler unregistered");
+        List<DecodedCmd> unregCmds = sink.commandsOfOpcode(CommandBuffer.OP_UNREGISTER_EVENT);
+        assertEquals(1, unregCmds.size(), "UNREGISTER_EVENT emitted");
+        assertEquals(btn.id(), unregCmds.get(0).a1(), "unregistered node id");
+
+        // Removing parent container cleans up all remaining descendant handlers!
+        sink.clear();
+        container.remove();
+        Dom.flush();
+        assertEquals(0, EventRegistry.registeredCount(), "subtree handlers cleaned up on remove()");
+        List<DecodedCmd> removeCmds = sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE);
+        assertEquals(1, removeCmds.size(), "single REMOVE_NODE for container");
+        assertEquals(container.id(), removeCmds.get(0).a1(), "removed container id");
+
+        // Calling remove() twice is idempotent
+        sink.clear();
+        container.remove();
+        Dom.flush();
+        assertEquals(0, sink.allCommands().size(), "double remove is no-op");
+    }
+
+    // =========================================================================
+    // 4. Dom.mountIf Tests
+    // =========================================================================
+
+    private static void testMountIfTogglingAndDisposal() {
+        RecordingSink sink = resetRuntime();
+
+        State<Boolean> show = Signal.state(true);
+        State<Integer> innerSignal = Signal.state(1);
+        AtomicInteger thenMounts = new AtomicInteger();
+        AtomicInteger elseMounts = new AtomicInteger();
+        AtomicInteger innerEffectRuns = new AtomicInteger();
+        int[] thenElId = new int[1];
+        int[] elseElId = new int[1];
+
+        Element parent = Dom.createElement("div");
+        Dom.root().appendChild(parent);
+        TextNode anchor = Dom.createAnchor();
+        parent.appendChild(anchor);
+
+        Owner root = Signal.createRoot(owner -> Dom.mountIf(
+                parent,
+                anchor,
+                show::get,
+                (p, a) -> {
+                    thenMounts.incrementAndGet();
+                    Element span = Dom.createElement("span");
+                    TextNode t = Dom.createText("");
+                    span.appendChild(t);
+                    span.onClick(() -> {});
+                    Signal.effect(() -> {
+                        innerEffectRuns.incrementAndGet();
+                        t.setText("then:" + innerSignal.get());
+                    });
+                    p.insertBefore(span, a);
+                    thenElId[0] = span.id();
+                },
+                (p, a) -> {
+                    elseMounts.incrementAndGet();
+                    Element em = Dom.createElement("p");
+                    em.appendChild(Dom.createText("else"));
+                    p.insertBefore(em, a);
+                    elseElId[0] = em.id();
+                }
+        ));
+        Dom.flush();
+
+        assertEquals(1, thenMounts.get(), "then branch mounted once");
+        assertEquals(0, elseMounts.get(), "else branch not mounted");
+        assertEquals(1, innerEffectRuns.get(), "inner effect ran once");
+        assertEquals(1, EventRegistry.registeredCount(), "then click handler registered");
+
+        // Updating innerSignal works while then branch is mounted
+        sink.clear();
+        innerSignal.set(2);
+        assertEquals(2, innerEffectRuns.get(), "inner effect reacts while mounted");
+        assertEquals(1, sink.commandsOfOpcode(CommandBuffer.OP_SET_TEXT).size(), "SET_TEXT emitted");
+
+        // Toggle true -> false
+        sink.clear();
+        show.set(false);
+
+        assertEquals(1, thenMounts.get(), "then not remounted");
+        assertEquals(1, elseMounts.get(), "else mounted once");
+        assertEquals(0, EventRegistry.registeredCount(), "then branch click handler cleaned up");
+
+        List<DecodedCmd> removes = sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE);
+        assertEquals(1, removes.size(), "old then element removed");
+        assertEquals(thenElId[0], removes.get(0).a1(), "removed exact then element id");
+
+        List<DecodedCmd> inserts = sink.commandsOfOpcode(CommandBuffer.OP_INSERT_BEFORE);
+        assertEquals(1, inserts.size(), "new else element inserted before anchor");
+        assertEquals(parent.id(), inserts.get(0).a1(), "parent id");
+        assertEquals(elseElId[0], inserts.get(0).a2(), "else element id");
+        assertEquals(anchor.id(), inserts.get(0).a3(), "anchor id");
+
+        // Updating innerSignal now MUST NOT run disposed then-branch effect!
+        sink.clear();
+        innerSignal.set(3);
+        assertEquals(2, innerEffectRuns.get(), "disposed inner effect did NOT run");
+        assertEquals(0, sink.allCommands().size(), "no commands emitted from disposed branch");
+
+        // Disposing root removes else branch too
+        sink.clear();
+        root.dispose();
+        Dom.flush();
+        removes = sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE);
+        assertEquals(1, removes.size(), "else element removed on root dispose");
+        assertEquals(elseElId[0], removes.get(0).a1(), "removed exact else element id");
+    }
+
+    private static void testMountIfFragmentAndNestedSameParent() {
+        RecordingSink sink = resetRuntime();
+
+        State<Boolean> outer = Signal.state(true);
+        State<Boolean> inner = Signal.state(true);
+
+        Element parent = Dom.createElement("div");
+        Dom.root().appendChild(parent);
+        TextNode outerAnchor = Dom.createAnchor();
+        parent.appendChild(outerAnchor);
+
+        List<Integer> outerNodeIds = new ArrayList<>();
+        int[] innerNodeId = new int[1];
+
+        Signal.createRoot(r -> Dom.mountIf(
+                parent,
+                outerAnchor,
+                outer::get,
+                (p, a) -> {
+                    Element h2 = Dom.createElement("h2");
+                    p.insertBefore(h2, a);
+                    outerNodeIds.add(h2.id());
+
+                    TextNode innerAnchor = Dom.createAnchor();
+                    p.insertBefore(innerAnchor, a);
+                    outerNodeIds.add(innerAnchor.id());
+
+                    Dom.mountIf(
+                            p,
+                            innerAnchor,
+                            inner::get,
+                            (p2, a2) -> {
+                                Element span = Dom.createElement("span");
+                                p2.insertBefore(span, a2);
+                                innerNodeId[0] = span.id();
+                            },
+                            null
+                    );
+                },
+                null
+        ));
+        Dom.flush();
+
+        // Toggle inner false -> ONLY span is removed, NOT h2 or innerAnchor
+        sink.clear();
+        inner.set(false);
+        List<DecodedCmd> removes = sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE);
+        assertEquals(1, removes.size(), "only inner node removed");
+        assertEquals(innerNodeId[0], removes.get(0).a1(), "exact inner node id removed");
+
+        // Toggle inner back true, then outer false -> ALL 3 nodes removed (inner span + h2 + innerAnchor)
+        inner.set(true);
+        sink.clear();
+        outer.set(false);
+        removes = sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE);
+        assertEquals(3, removes.size(), "all 3 nodes (inner + fragment siblings) removed");
+        List<Integer> removedIds = removes.stream().map(DecodedCmd::a1).toList();
+        assertTrue(removedIds.contains(innerNodeId[0]), "inner span removed");
+        assertTrue(removedIds.contains(outerNodeIds.get(0)), "h2 removed");
+        assertTrue(removedIds.contains(outerNodeIds.get(1)), "innerAnchor removed");
+    }
+
+    // =========================================================================
+    // 5. Dom.mountEach Keyed Reconciliation Tests
+    // =========================================================================
+
+    private static void testMountEachKeyedReconciliation() {
+        RecordingSink sink = resetRuntime();
+
+        State<List<String>> items = Signal.state(List.of("A", "B", "C"));
+        Element listEl = Dom.createElement("div");
+        Dom.root().appendChild(listEl);
+        TextNode anchor = Dom.createAnchor();
+        listEl.appendChild(anchor);
+
+        Map<String, Integer> mountCounts = new HashMap<>();
+        Map<String, Integer> nodeIds = new HashMap<>();
+        Map<String, Integer> textIds = new HashMap<>();
+
+        Signal.createRoot(r -> Dom.mountEach(
+                listEl,
+                anchor,
+                items::get,
+                item -> item,
+                (p, a, item, index) -> {
+                    String key = item.get();
+                    mountCounts.merge(key, 1, Integer::sum);
+                    Element row = Dom.createElement("div");
+                    TextNode label = Dom.createText("");
+                    row.appendChild(label);
+                    Signal.effect(() -> label.setText(index.get() + ":" + item.get()));
+                    p.insertBefore(row, a);
+                    nodeIds.put(key, row.id());
+                    textIds.put(key, label.id());
+                }
+        ));
+        Dom.flush();
+
+        assertEquals(1, mountCounts.get("A"), "A mounted once");
+        assertEquals(1, mountCounts.get("B"), "B mounted once");
+        assertEquals(1, mountCounts.get("C"), "C mounted once");
+
+        // 1. Append "D" -> existing A, B, C NOT remounted, zero moves!
+        sink.clear();
+        items.set(List.of("A", "B", "C", "D"));
+        assertEquals(1, mountCounts.get("A"), "A not remounted on append");
+        assertEquals(1, mountCounts.get("B"), "B not remounted on append");
+        assertEquals(1, mountCounts.get("C"), "C not remounted on append");
+        assertEquals(1, mountCounts.get("D"), "D mounted once");
+        assertEquals(0, sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE).size(), "no removals");
+        assertEquals(1, sink.commandsOfOpcode(CommandBuffer.OP_INSERT_BEFORE).size(), "only D inserted");
+
+        // 2. Remove "B" -> A, C, D NOT remounted; C & D indices updated via SET_TEXT!
+        sink.clear();
+        items.set(List.of("A", "C", "D"));
+        assertEquals(1, mountCounts.get("A"), "A not remounted");
+        assertEquals(1, mountCounts.get("C"), "C not remounted");
+        assertEquals(1, mountCounts.get("D"), "D not remounted");
+        List<DecodedCmd> removes = sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE);
+        assertEquals(1, removes.size(), "only B removed");
+        assertEquals(nodeIds.get("B"), removes.get(0).a1(), "removed B's node");
+        assertEquals(0, sink.commandsOfOpcode(CommandBuffer.OP_INSERT_BEFORE).size(), "no moves on remove");
+
+        List<DecodedCmd> textUpdates = sink.commandsOfOpcode(CommandBuffer.OP_SET_TEXT);
+        assertEquals(2, textUpdates.size(), "C and D index labels updated");
+        assertEquals("1:C", textUpdates.get(0).s1(), "C updated to index 1");
+        assertEquals("2:D", textUpdates.get(1).s1(), "D updated to index 2");
+
+        // 3. Reorder [A, C, D] -> [D, A, C] -> ZERO remounts, ZERO removes, minimal INSERT_BEFORE + index updates!
+        sink.clear();
+        items.set(List.of("D", "A", "C"));
+        assertEquals(1, mountCounts.get("A"), "A NOT remounted on reorder");
+        assertEquals(1, mountCounts.get("C"), "C NOT remounted on reorder");
+        assertEquals(1, mountCounts.get("D"), "D NOT remounted on reorder");
+        assertEquals(0, sink.commandsOfOpcode(CommandBuffer.OP_CREATE_ELEMENT).size(), "zero elements created");
+        assertEquals(0, sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE).size(), "zero nodes removed");
+
+        List<DecodedCmd> moves = sink.commandsOfOpcode(CommandBuffer.OP_INSERT_BEFORE);
+        assertTrue(!moves.isEmpty(), "INSERT_BEFORE moves emitted for reorder");
+
+        // Verify simulated DOM order after applying all moves: must be [D, A, C, anchor]
+        List<Integer> expectedOrder = List.of(nodeIds.get("D"), nodeIds.get("A"), nodeIds.get("C"), anchor.id());
+        // Check by re-reading text updates for new indices 0:D, 1:A, 2:C
+        Map<Integer, String> updatedTexts = new HashMap<>();
+        for (DecodedCmd cmd : sink.commandsOfOpcode(CommandBuffer.OP_SET_TEXT)) {
+            updatedTexts.put(cmd.a1(), cmd.s1());
+        }
+        assertEquals("0:D", updatedTexts.get(textIds.get("D")), "D now index 0");
+        assertEquals("1:A", updatedTexts.get(textIds.get("A")), "A now index 1");
+        assertEquals("2:C", updatedTexts.get(textIds.get("C")), "C now index 2");
+
+        // Verify no further moves when setting identical order [D, A, C] (new list instance, same contents)
+        sink.clear();
+        items.set(new ArrayList<>(List.of("D", "A", "C")));
+        assertEquals(0, sink.commandsOfOpcode(CommandBuffer.OP_INSERT_BEFORE).size(), "already in order => 0 moves");
+
+        // Also test full reverse [D, A, C] -> [C, A, D] by replaying into a mini DOM simulator
+        List<Integer> simChildren = new ArrayList<>(expectedOrder);
+        sink.clear();
+        items.set(List.of("C", "A", "D"));
+        for (DecodedCmd cmd : sink.commandsOfOpcode(CommandBuffer.OP_INSERT_BEFORE)) {
+            assertEquals(listEl.id(), cmd.a1(), "move in listEl");
+            int childId = cmd.a2();
+            int anchorId = cmd.a3();
+            simChildren.remove(Integer.valueOf(childId));
+            int idx = simChildren.indexOf(anchorId);
+            simChildren.add(idx, childId);
+        }
+        assertEquals(
+                List.of(nodeIds.get("C"), nodeIds.get("A"), nodeIds.get("D"), anchor.id()),
+                simChildren,
+                "exact DOM order after reverse"
+        );
+    }
+
+    private static void testMountEachDuplicateKeys() {
+        RecordingSink sink = resetRuntime();
+
+        State<List<String>> items = Signal.state(List.of("Milk", "Milk"));
+        Element listEl = Dom.createElement("ul");
+        Dom.root().appendChild(listEl);
+        TextNode anchor = Dom.createAnchor();
+        listEl.appendChild(anchor);
+
+        AtomicInteger mounted = new AtomicInteger();
+        Signal.createRoot(r -> Dom.mountEach(
+                listEl,
+                anchor,
+                items::get,
+                item -> item,
+                (p, a, item, index) -> {
+                    mounted.incrementAndGet();
+                    Element li = Dom.createElement("li");
+                    p.insertBefore(li, a);
+                }
+        ));
+        Dom.flush();
+        assertEquals(2, mounted.get(), "both duplicate items mounted cleanly");
+
+        sink.clear();
+        items.set(List.of("Milk"));
+        assertEquals(1, sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE).size(), "removing one duplicate removes 1 node");
+        assertEquals(2, mounted.get(), "remaining duplicate was reused");
+    }
+
+    // =========================================================================
+    // 6. Hand-Written "Slice 1" Counter + TodoRow Component (SPEC Section 6)
+    // =========================================================================
+
+    /**
+     * Hand-written equivalent of compiled {@code examples/counter/TodoRow.jui} using the static {@code Props} builder pattern.
+     */
+    private static final class HandWrittenTodoRow implements Component {
+        private static final String SCOPE = "jui-todorow";
+        private static int totalMounts = 0;
+
+        public static final class Props {
+            private Supplier<Integer> index;
+            private Supplier<String> label;
+            private Supplier<Runnable> onRemove = () -> (() -> {});
+            private Slot children;
+
+            public Props index(Supplier<Integer> s) { this.index = s; return this; }
+            public Props index(Integer v) { return index(() -> v); }
+            public Props label(Supplier<String> s) { this.label = s; return this; }
+            public Props label(String v) { return label(() -> v); }
+            public Props onRemove(Supplier<Runnable> s) { this.onRemove = s; return this; }
+            public Props onRemove(Runnable v) { return onRemove(() -> v); }
+            public Props children(Slot slot) { this.children = slot; return this; }
+
+            public HandWrittenTodoRow build() {
+                return new HandWrittenTodoRow(index, label, onRemove, children);
+            }
+        }
+
+        private final Supplier<Integer> index;
+        private final Supplier<String> label;
+        private final Supplier<Runnable> onRemove;
+        private final Slot children;
+
+        private HandWrittenTodoRow(
+                Supplier<Integer> index,
+                Supplier<String> label,
+                Supplier<Runnable> onRemove,
+                Slot children
+        ) {
+            this.index = Objects.requireNonNull(index, "index");
+            this.label = Objects.requireNonNull(label, "label");
+            this.onRemove = onRemove != null ? onRemove : () -> (() -> {});
+            this.children = children;
+        }
+
+        @Override
+        public void mount(Element parent, Node anchor) {
+            totalMounts++;
+            Element div = Dom.createElement("div")
+                    .setClass("flex flex-row items-center justify-between px-3 py-2 row " + SCOPE);
+            Element span = Dom.createElement("span").setClass("row-text " + SCOPE);
+            TextNode labelText = Dom.createText("");
+            span.appendChild(labelText);
+            Signal.effect(() -> labelText.setText((index.get() + 1) + ". " + label.get()));
+
+            Element removeBtn = Dom.createElement("button")
+                    .setClass("remove-btn " + SCOPE)
+                    .onClick(() -> onRemove.get().run());
+            removeBtn.appendChild(Dom.createText("Remove"));
+
+            div.appendChild(span).appendChild(removeBtn);
+            if (children != null) {
+                children.mount(div, null);
+            }
+            parent.insertBefore(div, anchor);
+        }
+    }
+
+    /**
+     * Hand-written equivalent of compiled {@code examples/counter/App.jui}.
+     */
+    private static final class HandWrittenCounterApp implements Component {
+        private static final String SCOPE = "jui-app";
+
+        final State<Integer> count = Signal.state(0);
+        final State<String> draft = Signal.state("");
+        final State<List<String>> items = Signal.state(new ArrayList<>(List.of(
+                "Build FFM bridge",
+                "Write Tree-sitter grammar",
+                "Compile Java reactivity"
+        )));
+        final Derived<Integer> doubled = Signal.derived(() -> count.get() * 2);
+        final Derived<Boolean> isEmpty = Signal.derived(() -> items.get().isEmpty());
+
+        Element incButton;
+        Element inputEl;
+        Element addButton;
+        TextNode countText;
+
+        void addItem() {
+            String d = draft.get();
+            if (d == null || d.isBlank()) {
+                return;
+            }
+            List<String> next = new ArrayList<>(items.get());
+            next.add(d.trim());
+            items.set(next);
+            draft.set("");
+        }
+
+        void removeItem(int idx) {
+            List<String> current = items.get();
+            if (idx < 0 || idx >= current.size()) {
+                return;
+            }
+            List<String> next = new ArrayList<>(current);
+            next.remove(idx);
+            items.set(next);
+        }
+
+        @Override
+        public void mount(Element parent, Node anchor) {
+            Dom.registerCssRule(".app-shell." + SCOPE, "background-color: #11111b; color: #cdd6f4;");
+            Dom.registerCssRule(".btn." + SCOPE + ":hover", "background-color: #45475a;");
+
+            Element shell = Dom.createElement("div")
+                    .setClass("flex flex-col gap-4 p-6 w-full h-full app-shell " + SCOPE);
+
+            Element counterCard = Dom.createElement("div").setClass("flex flex-col gap-2 p-5 card " + SCOPE);
+            Element p = Dom.createElement("p").setClass("subtitle " + SCOPE);
+            countText = Dom.createText("");
+            p.appendChild(countText);
+            Signal.effect(() -> countText.setText("Count: " + count.get() + " (doubled = " + doubled.get() + ")"));
+
+            incButton = Dom.createElement("button")
+                    .setClass("btn btn-primary " + SCOPE)
+                    .onClick(() -> count.update(c -> c + 1));
+            incButton.appendChild(Dom.createText("+1 Increment"));
+            counterCard.appendChild(p).appendChild(incButton);
+
+            Element todoCard = Dom.createElement("div").setClass("flex flex-col gap-3 p-5 card " + SCOPE);
+            Element inputRow = Dom.createElement("div").setClass("flex flex-row gap-2 " + SCOPE);
+            inputEl = Dom.createElement("input")
+                    .setClass("input " + SCOPE)
+                    .setAttr("placeholder", "Type a new task...")
+                    .onInput(e -> draft.set(e.value()));
+            Signal.effect(() -> inputEl.setAttr("value", draft.get()));
+
+            addButton = Dom.createElement("button")
+                    .setClass("btn btn-primary " + SCOPE)
+                    .onClick(this::addItem);
+            addButton.appendChild(Dom.createText("Add"));
+            inputRow.appendChild(inputEl).appendChild(addButton);
+            todoCard.appendChild(inputRow);
+
+            TextNode ifAnchor = Dom.createAnchor();
+            todoCard.appendChild(ifAnchor);
+            Dom.mountIf(
+                    todoCard,
+                    ifAnchor,
+                    isEmpty::get,
+                    (branchParent, branchAnchor) -> {
+                        Element muted = Dom.createElement("p").setClass("muted " + SCOPE);
+                        muted.appendChild(Dom.createText("No tasks left — add one above!"));
+                        branchParent.insertBefore(muted, branchAnchor);
+                    },
+                    (branchParent, branchAnchor) -> {
+                        Element listDiv = Dom.createElement("div").setClass("flex flex-col gap-2 " + SCOPE);
+                        TextNode eachAnchor = Dom.createAnchor();
+                        listDiv.appendChild(eachAnchor);
+                        Dom.mountEach(
+                                listDiv,
+                                eachAnchor,
+                                items::get,
+                                item -> item,
+                                (eachParent, rowAnchor, item, i) -> new HandWrittenTodoRow.Props()
+                                        .index(i)
+                                        .label(item)
+                                        .onRemove(() -> removeItem(i.get()))
+                                        .build()
+                                        .mount(eachParent, rowAnchor)
+                        );
+                        branchParent.insertBefore(listDiv, branchAnchor);
+                    }
+            );
+
+            shell.appendChild(counterCard).appendChild(todoCard);
+            parent.insertBefore(shell, anchor);
+        }
+    }
+
+    private static void testSlice1CounterAndTodoRowEndToEnd() {
+        RecordingSink sink = resetRuntime();
+        HandWrittenTodoRow.totalMounts = 0;
+
+        HandWrittenCounterApp app = new HandWrittenCounterApp();
+        Owner root = Signal.createRoot(owner -> app.mount(Dom.root()));
+        Dom.flush();
+
+        // Check initial mount emitted CSS rules + 3 TodoRows + initial count text
+        assertEquals(2, sink.commandsOfOpcode(CommandBuffer.OP_REGISTER_CSS_RULE).size(), "2 CSS rules registered");
+        assertEquals(3, HandWrittenTodoRow.totalMounts, "3 TodoRows mounted initially");
+
+        // Locate callback IDs registered during mount
+        Map<Integer, Integer> clickCbByNode = new HashMap<>();
+        int inputCb = 0;
+        List<Integer> removeBtnCbs = new ArrayList<>();
+        for (DecodedCmd cmd : sink.commandsOfOpcode(CommandBuffer.OP_REGISTER_EVENT)) {
+            int nodeId = cmd.a1();
+            int type = cmd.a2();
+            int cbId = cmd.a3();
+            if (type == EventRegistry.EVENT_CLICK) {
+                clickCbByNode.put(nodeId, cbId);
+                if (nodeId != app.incButton.id() && nodeId != app.addButton.id()) {
+                    removeBtnCbs.add(cbId);
+                }
+            } else if (type == EventRegistry.EVENT_INPUT && nodeId == app.inputEl.id()) {
+                inputCb = cbId;
+            }
+        }
+        assertEquals(3, removeBtnCbs.size(), "3 TodoRow remove buttons registered");
+
+        // 1. Click "+1 Increment" -> MUST emit ONLY ONE single SET_TEXT command!
+        sink.clear();
+        EventRegistry.dispatch(clickCbByNode.get(app.incButton.id()), EventRegistry.EVENT_CLICK, "");
+        assertEquals(1, sink.flushCount(), "click triggers 1 flush");
+        assertEquals(1, sink.allCommands().size(), "fine-grained click emits ONLY 1 command!");
+        DecodedCmd countUpdate = sink.allCommands().get(0);
+        assertEquals(CommandBuffer.OP_SET_TEXT, countUpdate.opcode(), "single SET_TEXT");
+        assertEquals(app.countText.id(), countUpdate.a1(), "targets countText node");
+        assertEquals("Count: 1 (doubled = 2)", countUpdate.s1(), "updated text");
+
+        // 2. Type into input and click Add -> appends 4th TodoRow without remounting existing 3!
+        sink.clear();
+        EventRegistry.dispatch(inputCb, EventRegistry.EVENT_INPUT, "Ship JUI v0.1");
+        assertEquals(1, sink.commandsOfOpcode(CommandBuffer.OP_SET_ATTR).size(), "input updates value attr");
+
+        sink.clear();
+        EventRegistry.dispatch(clickCbByNode.get(app.addButton.id()), EventRegistry.EVENT_CLICK, "");
+        assertEquals(4, HandWrittenTodoRow.totalMounts, "only 1 new TodoRow mounted (total 4)");
+        assertEquals(1, sink.commandsOfOpcode(CommandBuffer.OP_INSERT_BEFORE).size(), "new row inserted");
+        assertEquals(0, sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE).size(), "no removals");
+        // Capture 4th row's remove callback
+        for (DecodedCmd cmd : sink.commandsOfOpcode(CommandBuffer.OP_REGISTER_EVENT)) {
+            if (cmd.a2() == EventRegistry.EVENT_CLICK) {
+                removeBtnCbs.add(cmd.a3());
+            }
+        }
+        assertEquals(4, removeBtnCbs.size(), "now 4 remove buttons");
+
+        // 3. Click Remove on first item -> removes ONLY 1 node, updates remaining 3 indices via SET_TEXT!
+        sink.clear();
+        EventRegistry.dispatch(removeBtnCbs.get(0), EventRegistry.EVENT_CLICK, "");
+        assertEquals(4, HandWrittenTodoRow.totalMounts, "ZERO remounts when removing first row");
+        assertEquals(1, sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE).size(), "1 row removed");
+        List<DecodedCmd> reindexed = sink.commandsOfOpcode(CommandBuffer.OP_SET_TEXT);
+        assertEquals(3, reindexed.size(), "remaining 3 rows re-indexed");
+        assertEquals("1. Write Tree-sitter grammar", reindexed.get(0).s1(), "row 0 label");
+        assertEquals("2. Compile Java reactivity", reindexed.get(1).s1(), "row 1 label");
+        assertEquals("3. Ship JUI v0.1", reindexed.get(2).s1(), "row 2 label");
+
+        // 4. Remove all remaining 3 items -> {#if isEmpty} switches to empty message cleanly!
+        EventRegistry.dispatch(removeBtnCbs.get(1), EventRegistry.EVENT_CLICK, "");
+        EventRegistry.dispatch(removeBtnCbs.get(2), EventRegistry.EVENT_CLICK, "");
+        sink.clear();
+        EventRegistry.dispatch(removeBtnCbs.get(3), EventRegistry.EVENT_CLICK, "");
+
+        assertTrue(app.isEmpty.get(), "isEmpty is now true");
+        List<DecodedCmd> emptyTexts = sink.commandsOfOpcode(CommandBuffer.OP_CREATE_TEXT);
+        assertTrue(
+                emptyTexts.stream().anyMatch(c -> "No tasks left — add one above!".equals(c.s1())),
+                "empty message mounted when last item removed"
+        );
+        // Only incButton, inputEl, addButton handlers remain (all 4 TodoRow click handlers were cleaned up!)
+        assertEquals(3, EventRegistry.registeredCount(), "only persistent app handlers remain");
+
+        root.dispose();
+    }
+
+    // =========================================================================
+    // Test Infrastructure: Recording Sink & Little-Endian Binary Command Decoder
+    // =========================================================================
+
+    private static RecordingSink resetRuntime() {
+        RecordingSink sink = new RecordingSink();
+        Dom.resetForTesting(sink);
+        return sink;
+    }
+
+    private record DecodedCmd(byte opcode, int a1, int a2, int a3, String s1, String s2) {}
+
+    private static final class RecordingSink implements dev.jui.ffi.CommandSink {
+        private final List<byte[]> batches = new ArrayList<>();
+
+        @Override
+        public void flush(byte[] bytes, int length) {
+            batches.add(Arrays.copyOf(bytes, length));
+        }
+
+        int flushCount() {
+            return batches.size();
+        }
+
+        void clear() {
+            batches.clear();
+        }
+
+        List<DecodedCmd> allCommands() {
+            List<DecodedCmd> out = new ArrayList<>();
+            for (byte[] batch : batches) {
+                decodeBatch(batch, out);
+            }
+            return out;
+        }
+
+        List<DecodedCmd> commandsOfOpcode(byte opcode) {
+            return allCommands().stream().filter(c -> c.opcode == opcode).toList();
+        }
+
+        private static void decodeBatch(byte[] b, List<DecodedCmd> out) {
+            int p = 0;
+            while (p < b.length) {
+                byte op = b[p++];
+                switch (op) {
+                    case CommandBuffer.OP_CREATE_ELEMENT -> {
+                        int id = readU32(b, p); p += 4;
+                        int len = readU16(b, p); p += 2;
+                        String tag = new String(b, p, len, StandardCharsets.UTF_8); p += len;
+                        out.add(new DecodedCmd(op, id, 0, 0, tag, null));
+                    }
+                    case CommandBuffer.OP_CREATE_TEXT,
+                         CommandBuffer.OP_SET_TEXT,
+                         CommandBuffer.OP_SET_CLASS -> {
+                        int id = readU32(b, p); p += 4;
+                        int len = readU32(b, p); p += 4;
+                        String s = new String(b, p, len, StandardCharsets.UTF_8); p += len;
+                        out.add(new DecodedCmd(op, id, 0, 0, s, null));
+                    }
+                    case CommandBuffer.OP_REMOVE_NODE -> {
+                        int id = readU32(b, p); p += 4;
+                        out.add(new DecodedCmd(op, id, 0, 0, null, null));
+                    }
+                    case CommandBuffer.OP_APPEND_CHILD -> {
+                        int parent = readU32(b, p); p += 4;
+                        int child = readU32(b, p); p += 4;
+                        out.add(new DecodedCmd(op, parent, child, 0, null, null));
+                    }
+                    case CommandBuffer.OP_INSERT_BEFORE -> {
+                        int parent = readU32(b, p); p += 4;
+                        int child = readU32(b, p); p += 4;
+                        int anchor = readU32(b, p); p += 4;
+                        out.add(new DecodedCmd(op, parent, child, anchor, null, null));
+                    }
+                    case CommandBuffer.OP_SET_ATTR -> {
+                        int id = readU32(b, p); p += 4;
+                        int kLen = readU16(b, p); p += 2;
+                        String k = new String(b, p, kLen, StandardCharsets.UTF_8); p += kLen;
+                        int vLen = readU32(b, p); p += 4;
+                        String v = new String(b, p, vLen, StandardCharsets.UTF_8); p += vLen;
+                        out.add(new DecodedCmd(op, id, 0, 0, k, v));
+                    }
+                    case CommandBuffer.OP_REGISTER_EVENT -> {
+                        int id = readU32(b, p); p += 4;
+                        int type = b[p++] & 0xFF;
+                        int cbId = readU32(b, p); p += 4;
+                        out.add(new DecodedCmd(op, id, type, cbId, null, null));
+                    }
+                    case CommandBuffer.OP_UNREGISTER_EVENT -> {
+                        int id = readU32(b, p); p += 4;
+                        int type = b[p++] & 0xFF;
+                        out.add(new DecodedCmd(op, id, type, 0, null, null));
+                    }
+                    case CommandBuffer.OP_REGISTER_CSS_RULE -> {
+                        int sLen = readU16(b, p); p += 2;
+                        String sel = new String(b, p, sLen, StandardCharsets.UTF_8); p += sLen;
+                        int pLen = readU32(b, p); p += 4;
+                        String props = new String(b, p, pLen, StandardCharsets.UTF_8); p += pLen;
+                        out.add(new DecodedCmd(op, 0, 0, 0, sel, props));
+                    }
+                    default -> throw new AssertionError("Unknown opcode: 0x" + Integer.toHexString(op & 0xFF));
+                }
+            }
+        }
+
+        private static int readU16(byte[] b, int p) {
+            return (b[p] & 0xFF) | ((b[p + 1] & 0xFF) << 8);
+        }
+
+        private static int readU32(byte[] b, int p) {
+            return (b[p] & 0xFF)
+                    | ((b[p + 1] & 0xFF) << 8)
+                    | ((b[p + 2] & 0xFF) << 16)
+                    | ((b[p + 3] & 0xFF) << 24);
+        }
+    }
+
+    private static void testDevSessionHotReloadAndErrorOverlay() {
+        RecordingSink sink = resetRuntime();
+
+        DevRunner.DevSession session = new DevRunner.DevSession();
+        session.init(Dom.root(), null);
+
+        State<Integer> v1State = Signal.state(10);
+        AtomicInteger v1Effects = new AtomicInteger(0);
+        int[] v1RootId = new int[1];
+
+        session.mountComponent((parent, anchor) -> {
+            Element root = Dom.createElement("div");
+            root.onClick(() -> v1State.update(v -> v + 1));
+            parent.insertBefore(root, anchor);
+            v1RootId[0] = root.id();
+            TextNode t = Dom.createText("");
+            root.appendChild(t);
+            Signal.effect(() -> {
+                v1Effects.incrementAndGet();
+                t.setText("v1=" + v1State.get());
+            });
+        });
+        Dom.flush();
+
+        assertEquals(1, session.generation(), "gen 1 mounted");
+        assertEquals(1, v1Effects.get(), "v1 effect ran once");
+        assertEquals(1, EventRegistry.registeredCount(), "v1 click handler registered");
+
+        // Show compile error overlay without dropping app
+        sink.clear();
+        session.showError("App.jui:12: error: cannot find symbol\n  symbol: variable foo");
+        Dom.flush();
+        assertTrue(session.hasError(), "error overlay active");
+        assertTrue(sink.commandsOfOpcode(CommandBuffer.OP_CREATE_ELEMENT).size() >= 3, "error banner rendered");
+
+        // Hot-reload v2 component: must remove error overlay AND v1 DOM/effects/listeners cleanly
+        sink.clear();
+        int[] v2RootId = new int[1];
+        session.mountComponent((parent, anchor) -> {
+            Element root = Dom.createElement("div");
+            parent.insertBefore(root, anchor);
+            v2RootId[0] = root.id();
+            root.appendChild(Dom.createText("v2 hello"));
+        });
+        Dom.flush();
+
+        assertEquals(2, session.generation(), "gen 2 mounted");
+        assertTrue(!session.hasError(), "error overlay cleared on reload");
+        assertEquals(0, EventRegistry.registeredCount(), "v1 click handler cleaned up on reload");
+
+        List<Integer> removed = sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE)
+                .stream()
+                .map(DecodedCmd::a1)
+                .toList();
+        assertTrue(removed.contains(v1RootId[0]), "old v1 root DOM node removed");
+
+        // Mutating v1State must NOT trigger disposed v1 effect
+        sink.clear();
+        v1State.set(99);
+        assertEquals(1, v1Effects.get(), "disposed v1 effect did not re-run");
+        assertEquals(0, sink.allCommands().size(), "no DOM commands from disposed v1 component");
+
+        session.disposeAll();
+        Dom.flush();
+        List<Integer> finalRemoved = sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE)
+                .stream()
+                .map(DecodedCmd::a1)
+                .toList();
+        assertTrue(finalRemoved.contains(v2RootId[0]), "v2 root DOM node removed on disposeAll");
+    }
+
+    private static byte[] concat(byte[] a, byte[] b) {
+        byte[] out = Arrays.copyOf(a, a.length + b.length);
+        System.arraycopy(b, 0, out, a.length, b.length);
+        return out;
+    }
+
+    private static void assertTrue(boolean cond, String msg) {
+        if (!cond) {
+            throw new AssertionError(msg);
+        }
+    }
+
+    private static void assertEquals(Object expected, Object actual, String msg) {
+        if (!Objects.equals(expected, actual)) {
+            throw new AssertionError(msg + " — expected: <" + expected + "> but was: <" + actual + ">");
+        }
+    }
+
+    private static void assertBytesEquals(byte[] expected, byte[] actual, String msg) {
+        if (!Arrays.equals(expected, actual)) {
+            throw new AssertionError(msg + " — expected: " + Arrays.toString(expected) + " but was: " + Arrays.toString(actual));
+        }
+    }
+}

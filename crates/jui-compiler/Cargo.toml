@@ -1,0 +1,11 @@
+[package]
+name = "jui-compiler"
+version = "0.1.0"
+edition = "2021"
+description = "Compiler from .jui single-file components to fine-grained reactive Java 25"
+
+[dependencies]
+tree-sitter = "0.25"
+tree-sitter-jui = { path = "../../tree-sitter-jui" }
+tree-sitter-java = "0.23.5"
+tree-sitter-css = "0.25.0"

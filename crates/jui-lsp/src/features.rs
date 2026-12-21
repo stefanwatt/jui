@@ -1,0 +1,606 @@
+//! LSP interactive features: completion, hover, go-to-definition, and document symbols.
+
+use serde_json::{json, Value};
+
+use crate::analysis::{CursorContext, DocumentState, EachVarInfo, SiblingComponent};
+use crate::protocol::{java_ident_at_offset, position_to_byte_offset, word_at_offset};
+
+// LSP CompletionItemKind constants
+const KIND_METHOD: u32 = 2;
+const KIND_FUNCTION: u32 = 3;
+const KIND_FIELD: u32 = 5;
+const KIND_VARIABLE: u32 = 6;
+const KIND_CLASS: u32 = 7;
+const KIND_PROPERTY: u32 = 10;
+const KIND_KEYWORD: u32 = 14;
+const KIND_SNIPPET: u32 = 15;
+const KIND_EVENT: u32 = 23;
+
+// LSP SymbolKind constants
+const SYM_METHOD: u32 = 6;
+const SYM_PROPERTY: u32 = 7;
+const SYM_FIELD: u32 = 8;
+const SYM_FUNCTION: u32 = 12;
+const SYM_VARIABLE: u32 = 13;
+const SYM_STRUCT: u32 = 23;
+
+// InsertTextFormat
+const FORMAT_PLAIN: u32 = 1;
+const FORMAT_SNIPPET: u32 = 2;
+
+const HTML_ELEMENTS: &[(&str, &str)] = &[
+    ("div", "Flex/block container element"),
+    ("span", "Inline text container"),
+    ("p", "Paragraph text element"),
+    ("h1", "Heading level 1 (bold, large)"),
+    ("h2", "Heading level 2"),
+    ("h3", "Heading level 3"),
+    ("button", "Clickable button element"),
+    ("input", "Single-line focusable text input (`value`, `oninput`, `placeholder`)"),
+    ("section", "Semantic section container"),
+    ("header", "Semantic header container"),
+    ("main", "Semantic main content container"),
+    ("footer", "Semantic footer container"),
+    ("label", "Inline label element"),
+    ("slot", "Renders child markup passed into this component"),
+];
+
+const BUILTIN_ATTRS: &[(&str, &str, &str, u32)] = &[
+    ("class", "class=\"$1\"", "Space-separated Tailwind utilities and scoped CSS classes", KIND_PROPERTY),
+    ("style", "style=\"$1\"", "Inline CSS declarations", KIND_PROPERTY),
+    ("onclick", "onclick={() -> $1}", "Click event handler (`Runnable`)", KIND_EVENT),
+    ("oninput", "oninput={(e) -> $1}", "Input change handler (`Consumer<InputEvent>`)", KIND_EVENT),
+    ("onkeydown", "onkeydown={(e) -> $1}", "Key press handler (`Consumer<KeyEvent>`)", KIND_EVENT),
+    ("value", "value={$1}", "Controlled `<input>` value expression", KIND_PROPERTY),
+    ("placeholder", "placeholder=\"$1\"", "Placeholder text shown when `<input>` is empty", KIND_PROPERTY),
+];
+
+const TAILWIND_CLASSES: &[(&str, &str)] = &[
+    ("flex", "display: flex"),
+    ("flex-col", "flex-direction: column"),
+    ("flex-row", "flex-direction: row"),
+    ("items-center", "align-items: center"),
+    ("items-start", "align-items: flex-start"),
+    ("items-end", "align-items: flex-end"),
+    ("justify-between", "justify-content: space-between"),
+    ("justify-center", "justify-content: center"),
+    ("justify-start", "justify-content: flex-start"),
+    ("justify-end", "justify-content: flex-end"),
+    ("gap-1", "gap: 4px"),
+    ("gap-2", "gap: 8px"),
+    ("gap-3", "gap: 12px"),
+    ("gap-4", "gap: 16px"),
+    ("gap-6", "gap: 24px"),
+    ("p-2", "padding: 8px"),
+    ("p-3", "padding: 12px"),
+    ("p-4", "padding: 16px"),
+    ("p-5", "padding: 20px"),
+    ("p-6", "padding: 24px"),
+    ("px-3", "padding-left/right: 12px"),
+    ("px-4", "padding-left/right: 16px"),
+    ("py-2", "padding-top/bottom: 8px"),
+    ("py-3", "padding-top/bottom: 12px"),
+    ("w-full", "width: 100%"),
+    ("h-full", "height: 100%"),
+    ("text-sm", "font-size: 14px"),
+    ("text-base", "font-size: 16px"),
+    ("text-lg", "font-size: 18px"),
+    ("text-xl", "font-size: 20px"),
+    ("text-2xl", "font-size: 24px"),
+    ("font-medium", "font-weight: 500"),
+    ("font-semibold", "font-weight: 600"),
+    ("font-bold", "font-weight: 700"),
+    ("rounded", "border-radius: 4px"),
+    ("rounded-md", "border-radius: 6px"),
+    ("rounded-lg", "border-radius: 8px"),
+    ("rounded-xl", "border-radius: 12px"),
+    ("border", "border-width: 1px"),
+    ("cursor-pointer", "cursor: pointer"),
+];
+
+const CSS_PROPERTIES: &[(&str, &str)] = &[
+    ("background-color", "Element background color (e.g. `#1e1e2e`)"),
+    ("color", "Text foreground color (e.g. `#cdd6f4`)"),
+    ("padding", "Padding (1-value or `vertical horizontal`, e.g. `8px 14px`)"),
+    ("margin", "Outer margin (e.g. `8px`)"),
+    ("border-radius", "Corner radius (e.g. `8px`)"),
+    ("border-color", "Border stroke color (e.g. `#313244`)"),
+    ("border-width", "Border width (e.g. `1px`)"),
+    ("font-size", "Font size in px (e.g. `16px`)"),
+    ("font-weight", "Font weight (`normal`, `medium`, `semibold`, `bold`, or 100–900)"),
+    ("gap", "Flex gap in px (e.g. `12px`)"),
+    ("width", "Element width (e.g. `240px` or `100%`)"),
+    ("height", "Element height (e.g. `40px` or `100%`)"),
+];
+
+pub fn completions(
+    doc: &DocumentState,
+    siblings: &[SiblingComponent],
+    line: u32,
+    character: u32,
+) -> Value {
+    let offset = position_to_byte_offset(&doc.text, line, character);
+    let ctx = doc.cursor_context(offset);
+    let mut items: Vec<Value> = Vec::new();
+
+    match ctx {
+        CursorContext::InScript => {
+            add_rune_completions(&mut items);
+            add_component_symbol_completions(doc, &mut items);
+            items.push(snippet_item(
+                "import List",
+                "import java.util.List;\nimport java.util.ArrayList;",
+                "Java List/ArrayList imports",
+                KIND_SNIPPET,
+            ));
+        }
+        CursorContext::InBlockDirective => {
+            items.push(snippet_item(
+                "#if",
+                "#if ${1:condition}}\n\t$2\n{/if}",
+                "Svelte-style reactive conditional block",
+                KIND_SNIPPET,
+            ));
+            items.push(snippet_item(
+                "#each",
+                "#each ${1:items} as ${2:item}, ${3:i} (${4:item})}\n\t$5\n{/each}",
+                "Keyed reactive list reconciliation block",
+                KIND_SNIPPET,
+            ));
+            items.push(snippet_item(":else", ":else}", "Else branch for {#if}", KIND_KEYWORD));
+            items.push(snippet_item(
+                ":else if",
+                ":else if ${1:condition}}",
+                "Else-if branch for {#if}",
+                KIND_KEYWORD,
+            ));
+        }
+        CursorContext::InExpression { each_vars } => {
+            add_each_var_completions(&each_vars, &mut items);
+            add_component_symbol_completions(doc, &mut items);
+        }
+        CursorContext::InTagName => {
+            for (tag, desc) in HTML_ELEMENTS {
+                items.push(plain_item(tag, desc, KIND_KEYWORD));
+            }
+            for sib in siblings {
+                let prop_snippets: Vec<String> = sib
+                    .props
+                    .iter()
+                    .filter(|p| p.default_expr.is_none())
+                    .enumerate()
+                    .map(|(i, p)| format!("{}={{${}}}", p.name, i + 1))
+                    .collect();
+                let insert = if prop_snippets.is_empty() {
+                    format!("{} />", sib.name)
+                } else {
+                    format!("{} {} />", sib.name, prop_snippets.join(" "))
+                };
+                let detail = format!("JUI Component ({}.jui)", sib.name);
+                items.push(snippet_item(&sib.name, &insert, &detail, KIND_CLASS));
+            }
+        }
+        CursorContext::InAttributeName { tag_name } => {
+            if let Some(sib) = siblings.iter().find(|s| s.name == *tag_name) {
+                for p in &sib.props {
+                    let req = if p.default_expr.is_some() { "optional" } else { "required" };
+                    let detail = format!("$prop ({req}): {}", p.java_type);
+                    let insert = format!("{}={{$1}}", p.name);
+                    items.push(snippet_item(&p.name, &insert, &detail, KIND_PROPERTY));
+                }
+            } else {
+                for (name, snippet, desc, kind) in BUILTIN_ATTRS {
+                    items.push(snippet_item(name, snippet, desc, *kind));
+                }
+            }
+        }
+        CursorContext::InClassValue => {
+            let mut seen = std::collections::HashSet::new();
+            for cls in &doc.style_classes {
+                if seen.insert(cls.name.clone()) {
+                    items.push(plain_item(
+                        &cls.name,
+                        &format!("Scoped CSS: {} {{ {} }}", cls.selector, cls.declarations),
+                        KIND_PROPERTY,
+                    ));
+                }
+            }
+            for (tw, desc) in TAILWIND_CLASSES {
+                if seen.insert((*tw).to_string()) {
+                    items.push(plain_item(tw, &format!("Tailwind: {desc}"), KIND_PROPERTY));
+                }
+            }
+        }
+        CursorContext::InStyle => {
+            for (prop, desc) in CSS_PROPERTIES {
+                items.push(snippet_item(prop, &format!("{prop}: $1;"), desc, KIND_PROPERTY));
+            }
+            items.push(plain_item(":hover", "Hover pseudo-class state in GPUI", KIND_KEYWORD));
+        }
+        CursorContext::InMarkupText => {
+            items.push(snippet_item(
+                "{#if}",
+                "{#if ${1:condition}}\n\t$2\n{/if}",
+                "Reactive conditional block",
+                KIND_SNIPPET,
+            ));
+            items.push(snippet_item(
+                "{#each}",
+                "{#each ${1:items} as ${2:item}, ${3:i} (${4:item})}\n\t$5\n{/each}",
+                "Keyed reactive list block",
+                KIND_SNIPPET,
+            ));
+        }
+    }
+
+    json!({
+        "isIncomplete": false,
+        "items": items,
+    })
+}
+
+pub fn hover(
+    doc: &DocumentState,
+    siblings: &[SiblingComponent],
+    line: u32,
+    character: u32,
+) -> Value {
+    let offset = position_to_byte_offset(&doc.text, line, character);
+    let ctx = doc.cursor_context(offset);
+
+    // 1. CSS class hover inside `class="..."`
+    if let CursorContext::InClassValue = &ctx {
+        if let Some((word, _, _)) = word_at_offset(&doc.text, offset) {
+            let matching: Vec<String> = doc
+                .style_classes
+                .iter()
+                .filter(|c| c.name == word)
+                .map(|c| format!("```css\n{} {{\n  {}\n}}\n```", c.selector, c.declarations))
+                .collect();
+            if !matching.is_empty() {
+                return markdown_hover(&format!(
+                    "**Scoped CSS class `.{word}`**\n\n{}",
+                    matching.join("\n\n")
+                ));
+            }
+            if let Some((_, desc)) = TAILWIND_CLASSES.iter().find(|(tw, _)| *tw == word) {
+                return markdown_hover(&format!("**Tailwind utility `{word}`**\n\n`{desc}`"));
+            }
+        }
+    }
+
+    // 2. Sibling component tag or prop hover
+    if let CursorContext::InTagName = &ctx {
+        if let Some((word, _, _)) = java_ident_at_offset(&doc.text, offset) {
+            if let Some(sib) = siblings.iter().find(|s| s.name == word) {
+                return markdown_hover(&format_component_hover(sib));
+            }
+            if let Some((_, desc)) = HTML_ELEMENTS.iter().find(|(t, _)| *t == word) {
+                return markdown_hover(&format!("**JUI Element `<{word}>`**\n\n{desc}"));
+            }
+        }
+    }
+
+    if let CursorContext::InAttributeName { tag_name } = &ctx {
+        if let Some((word, _, _)) = word_at_offset(&doc.text, offset) {
+            if let Some(sib) = siblings.iter().find(|s| s.name == *tag_name) {
+                if let Some(prop) = sib.props.iter().find(|p| p.name == word) {
+                    let default_info = match &prop.default_expr {
+                        Some(d) => format!(" (default: `{d}`)"),
+                        None => " *(required)*".to_string(),
+                    };
+                    return markdown_hover(&format!(
+                        "**Prop `{}.{}`**{}\n\n```java\n{} {} = $prop({});\n```",
+                        sib.name,
+                        prop.name,
+                        default_info,
+                        prop.java_type,
+                        prop.name,
+                        prop.default_expr.as_deref().unwrap_or("")
+                    ));
+                }
+            }
+            if let Some((_, _, desc, _)) = BUILTIN_ATTRS.iter().find(|(a, _, _, _)| *a == word) {
+                return markdown_hover(&format!("**Attribute `{word}`**\n\n{desc}"));
+            }
+        }
+    }
+
+    // 3. Java identifiers & runes in `<script>` or `{expressions}`
+    let Some((ident, _, _)) = java_ident_at_offset(&doc.text, offset) else {
+        return Value::Null;
+    };
+
+    if let Some(doc_md) = rune_hover_doc(&ident) {
+        return markdown_hover(doc_md);
+    }
+
+    if let CursorContext::InExpression { each_vars } = &ctx {
+        if let Some(ev) = each_vars.iter().find(|v| v.name == ident) {
+            return markdown_hover(&format!(
+                "**`{{#each}}` {} variable `{}`**\n\nFrom iterable `{}` (line {})\n\nBacked by fine-grained reactive `Supplier`.",
+                ev.kind, ev.name, ev.iterable, ev.line
+            ));
+        }
+    }
+
+    if let Some(st) = doc.script_ir.states.iter().find(|s| s.name == ident) {
+        return markdown_hover(&format!(
+            "**`$state` reactive field**\n\n```java\n{} {} = $state({});\n```\n\nCompiled to `State<{}>`. Reads auto-subscribe; mutations trigger fine-grained DOM updates.",
+            st.java_type, st.name, st.init_expr, st.boxed_type
+        ));
+    }
+
+    if let Some(d) = doc.script_ir.deriveds.iter().find(|d| d.name == ident) {
+        return markdown_hover(&format!(
+            "**`$derived` memoized signal**\n\n```java\n{} {} = $derived({});\n```\n\nCompiled to `Derived<{}>` (lazy, glitch-free).",
+            d.java_type, d.name, d.expr, d.boxed_type
+        ));
+    }
+
+    if let Some(p) = doc.script_ir.props.iter().find(|p| p.name == ident) {
+        let def = p.default_expr.as_deref().unwrap_or("");
+        return markdown_hover(&format!(
+            "**`$prop` reactive component prop**\n\n```java\n{} {} = $prop({});\n```\n\nCompiled to `Supplier<{}>` on `{}.Props`.",
+            p.java_type, p.name, def, p.boxed_type, doc.component_name
+        ));
+    }
+
+    if let Some(m) = doc.script_ir.methods.iter().find(|m| m.name == ident) {
+        let sig = m
+            .source
+            .lines()
+            .next()
+            .unwrap_or(&m.name)
+            .trim()
+            .trim_end_matches('{')
+            .trim();
+        return markdown_hover(&format!("**Component method**\n\n```java\n{sig}\n```"));
+    }
+
+    Value::Null
+}
+
+pub fn goto_definition(
+    doc: &DocumentState,
+    siblings: &[SiblingComponent],
+    line: u32,
+    character: u32,
+) -> Value {
+    let offset = position_to_byte_offset(&doc.text, line, character);
+    let ctx = doc.cursor_context(offset);
+
+    // 1. Jump from `class="... card"` -> `.card` in `<style>`
+    if let CursorContext::InClassValue = &ctx {
+        if let Some((word, _, _)) = word_at_offset(&doc.text, offset) {
+            if let Some(cls) = doc.style_classes.iter().find(|c| c.name == word) {
+                return location(&doc.uri, cls.line, cls.col, cls.name.len() as u32 + 1);
+            }
+        }
+    }
+
+    // 2. Jump from `<TodoRow ... />` -> `TodoRow.jui`
+    if let CursorContext::InTagName = &ctx {
+        if let Some((word, _, _)) = java_ident_at_offset(&doc.text, offset) {
+            if let Some(sib) = siblings.iter().find(|s| s.name == word) {
+                return location(&sib.uri, 0, 0, 0);
+            }
+        }
+    }
+
+    // 3. Jump from `<TodoRow label={item} />` prop -> `String label = $prop();` inside `TodoRow.jui`
+    if let CursorContext::InAttributeName { tag_name } = &ctx {
+        if let Some((word, _, _)) = word_at_offset(&doc.text, offset) {
+            if let Some(sib) = siblings.iter().find(|s| s.name == *tag_name) {
+                if let Some(prop) = sib.props.iter().find(|p| p.name == word) {
+                    let l0 = prop.line.saturating_sub(1) as u32;
+                    return location(&sib.uri, l0, 0, prop.name.len() as u32);
+                }
+            }
+        }
+    }
+
+    // 4. Jump from identifier in `<script>` or `{expr}` -> its declaration in `<script>` or `{#each}`
+    let Some((ident, _, _)) = java_ident_at_offset(&doc.text, offset) else {
+        return Value::Null;
+    };
+
+    if let CursorContext::InExpression { each_vars } = &ctx {
+        if let Some(ev) = each_vars.iter().find(|v| v.name == ident) {
+            let (l, c) = doc.find_script_symbol_pos(&ev.name, ev.line);
+            return location(&doc.uri, l, c, ev.name.len() as u32);
+        }
+    }
+
+    if let Some(st) = doc.script_ir.states.iter().find(|s| s.name == ident) {
+        let (l, c) = doc.find_script_symbol_pos(&st.name, st.line);
+        return location(&doc.uri, l, c, st.name.len() as u32);
+    }
+    if let Some(d) = doc.script_ir.deriveds.iter().find(|d| d.name == ident) {
+        let (l, c) = doc.find_script_symbol_pos(&d.name, d.line);
+        return location(&doc.uri, l, c, d.name.len() as u32);
+    }
+    if let Some(p) = doc.script_ir.props.iter().find(|p| p.name == ident) {
+        let (l, c) = doc.find_script_symbol_pos(&p.name, p.line);
+        return location(&doc.uri, l, c, p.name.len() as u32);
+    }
+    if let Some(m) = doc.script_ir.methods.iter().find(|m| m.name == ident) {
+        let (l, c) = doc.find_script_symbol_pos(&m.name, m.line);
+        return location(&doc.uri, l, c, m.name.len() as u32);
+    }
+
+    Value::Null
+}
+
+pub fn document_symbols(doc: &DocumentState) -> Value {
+    let mut symbols = Vec::new();
+
+    for p in &doc.script_ir.props {
+        let (l, c) = doc.find_script_symbol_pos(&p.name, p.line);
+        symbols.push(doc_symbol(&p.name, &format!("$prop {}", p.java_type), SYM_PROPERTY, l, c));
+    }
+    for s in &doc.script_ir.states {
+        let (l, c) = doc.find_script_symbol_pos(&s.name, s.line);
+        symbols.push(doc_symbol(&s.name, &format!("$state {}", s.java_type), SYM_FIELD, l, c));
+    }
+    for d in &doc.script_ir.deriveds {
+        let (l, c) = doc.find_script_symbol_pos(&d.name, d.line);
+        symbols.push(doc_symbol(&d.name, &format!("$derived {}", d.java_type), SYM_VARIABLE, l, c));
+    }
+    for m in &doc.script_ir.methods {
+        let (l, c) = doc.find_script_symbol_pos(&m.name, m.line);
+        symbols.push(doc_symbol(&m.name, "method", SYM_METHOD, l, c));
+    }
+    for (idx, e) in doc.script_ir.effects.iter().enumerate() {
+        let l = e.line.saturating_sub(1) as u32;
+        symbols.push(doc_symbol(&format!("$effect #{}", idx + 1), "reactive effect", SYM_FUNCTION, l, 0));
+    }
+    for cls in &doc.style_classes {
+        symbols.push(doc_symbol(&cls.selector, "scoped CSS rule", SYM_STRUCT, cls.line, cls.col));
+    }
+
+    Value::Array(symbols)
+}
+
+fn add_rune_completions(items: &mut Vec<Value>) {
+    items.push(snippet_item(
+        "$state",
+        "\\$state($1)",
+        "Declare fine-grained reactive state",
+        KIND_FUNCTION,
+    ));
+    items.push(snippet_item(
+        "$derived",
+        "\\$derived($1)",
+        "Declare memoized derived signal",
+        KIND_FUNCTION,
+    ));
+    items.push(snippet_item(
+        "$effect",
+        "\\$effect(() -> {\n\t$1\n});",
+        "Register reactive side effect",
+        KIND_FUNCTION,
+    ));
+    items.push(snippet_item(
+        "$prop",
+        "\\$prop($1)",
+        "Declare reactive component prop",
+        KIND_FUNCTION,
+    ));
+}
+
+fn add_component_symbol_completions(doc: &DocumentState, items: &mut Vec<Value>) {
+    for s in &doc.script_ir.states {
+        items.push(plain_item(&s.name, &format!("$state {}", s.java_type), KIND_FIELD));
+    }
+    for d in &doc.script_ir.deriveds {
+        items.push(plain_item(&d.name, &format!("$derived {}", d.java_type), KIND_VARIABLE));
+    }
+    for p in &doc.script_ir.props {
+        items.push(plain_item(&p.name, &format!("$prop {}", p.java_type), KIND_PROPERTY));
+    }
+    for m in &doc.script_ir.methods {
+        items.push(plain_item(&m.name, "component method", KIND_METHOD));
+    }
+}
+
+fn add_each_var_completions(each_vars: &[EachVarInfo], items: &mut Vec<Value>) {
+    for ev in each_vars {
+        items.push(plain_item(
+            &ev.name,
+            &format!("{{#each}} {} from `{}`", ev.kind, ev.iterable),
+            KIND_VARIABLE,
+        ));
+    }
+}
+
+fn rune_hover_doc(ident: &str) -> Option<&'static str> {
+    match ident {
+        "$state" => Some(
+            "**`$state(initial)`** — JUI reactive state rune\n\n\
+             Compiles to `dev.jui.signal.State<T>`. Direct assignments (`x = v`, `x++`) are rewritten into fine-grained signal updates.",
+        ),
+        "$derived" => Some(
+            "**`$derived(expr)`** — JUI derived signal rune\n\n\
+             Compiles to `dev.jui.signal.Derived<T>`. Lazily recomputed and memoized whenever referenced signals change.",
+        ),
+        "$effect" => Some(
+            "**`$effect(() -> { ... })`** — JUI reactive effect rune\n\n\
+             Runs on component mount and automatically re-runs whenever any tracked signal read inside changes. Disposed on unmount.",
+        ),
+        "$prop" => Some(
+            "**`$prop([default])`** — JUI component prop rune\n\n\
+             Exposes a typed fluent setter on `<Component>.Props` backed by `Supplier<T>` so parent updates stay fine-grained reactive.",
+        ),
+        _ => None,
+    }
+}
+
+fn format_component_hover(sib: &SiblingComponent) -> String {
+    let mut md = format!("**JUI Component `<{}>`** (`{}.jui`)\n\n", sib.name, sib.name);
+    if sib.props.is_empty() {
+        md.push_str("_No declared `$prop()` fields._");
+    } else {
+        md.push_str("```java\n");
+        for p in &sib.props {
+            match &p.default_expr {
+                Some(def) => md.push_str(&format!("{} {} = $prop({}); // optional\n", p.java_type, p.name, def)),
+                None => md.push_str(&format!("{} {} = $prop(); // required\n", p.java_type, p.name)),
+            }
+        }
+        md.push_str("```");
+    }
+    md
+}
+
+fn plain_item(label: &str, detail: &str, kind: u32) -> Value {
+    json!({
+        "label": label,
+        "kind": kind,
+        "detail": detail,
+        "insertTextFormat": FORMAT_PLAIN,
+    })
+}
+
+fn snippet_item(label: &str, insert_text: &str, detail: &str, kind: u32) -> Value {
+    json!({
+        "label": label,
+        "kind": kind,
+        "detail": detail,
+        "insertText": insert_text,
+        "insertTextFormat": FORMAT_SNIPPET,
+    })
+}
+
+fn markdown_hover(md: &str) -> Value {
+    json!({
+        "contents": {
+            "kind": "markdown",
+            "value": md,
+        }
+    })
+}
+
+fn location(uri: &str, line: u32, col: u32, len: u32) -> Value {
+    json!({
+        "uri": uri,
+        "range": {
+            "start": { "line": line, "character": col },
+            "end": { "line": line, "character": col + len },
+        }
+    })
+}
+
+fn doc_symbol(name: &str, detail: &str, kind: u32, line: u32, col: u32) -> Value {
+    let range = json!({
+        "start": { "line": line, "character": col },
+        "end": { "line": line, "character": col + name.len() as u32 },
+    });
+    json!({
+        "name": name,
+        "detail": detail,
+        "kind": kind,
+        "range": range,
+        "selectionRange": range,
+    })
+}

@@ -1,0 +1,441 @@
+use tree_sitter::{Node, Parser};
+
+use crate::ast::{
+    AttrValue, AttributeNode, CompileError, EachBlockNode, ElementNode, ElseIfBranch, IfBlockNode,
+    MarkupNode, ParsedDocument, RawBlock,
+};
+
+pub fn parse_jui(source: &str) -> Result<ParsedDocument, CompileError> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_jui::LANGUAGE.into())
+        .map_err(|e| CompileError::new(format!("Failed to load tree-sitter-jui language: {e}")))?;
+
+    let tree = parser
+        .parse(source, None)
+        .ok_or_else(|| CompileError::new("Failed to parse .jui source"))?;
+
+    let root = tree.root_node();
+    if let Some(err) = find_syntax_error(root, source) {
+        return Err(err);
+    }
+
+    let mut script: Option<RawBlock> = None;
+    let mut styles: Vec<RawBlock> = Vec::new();
+    let mut markup: Vec<MarkupNode> = Vec::new();
+
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        match child.kind() {
+            "script_element" => {
+                if script.is_some() {
+                    let pos = child.start_position();
+                    return Err(CompileError::at(
+                        pos.row + 1,
+                        pos.column + 1,
+                        "Multiple <script> blocks in a single .jui component are not supported",
+                    ));
+                }
+                if let Some(raw) = find_child_by_kind(child, "raw_text") {
+                    script = Some(RawBlock {
+                        text: node_text(raw, source).to_string(),
+                        start_line: raw.start_position().row + 1,
+                    });
+                } else {
+                    script = Some(RawBlock {
+                        text: String::new(),
+                        start_line: child.start_position().row + 1,
+                    });
+                }
+            }
+            "style_element" => {
+                if let Some(raw) = find_child_by_kind(child, "raw_text") {
+                    styles.push(RawBlock {
+                        text: node_text(raw, source).to_string(),
+                        start_line: raw.start_position().row + 1,
+                    });
+                }
+            }
+            _ => {
+                if let Some(node) = lower_markup_node(child, source)? {
+                    markup.push(node);
+                }
+            }
+        }
+    }
+
+    Ok(ParsedDocument {
+        script,
+        styles,
+        markup,
+    })
+}
+
+fn find_syntax_error(node: Node<'_>, source: &str) -> Option<CompileError> {
+    if node.is_error() {
+        let pos = node.start_position();
+        let snippet = node_text(node, source)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim();
+        let msg = if snippet.is_empty() {
+            "Syntax error in .jui template".to_string()
+        } else {
+            format!("Syntax error near `{snippet}`")
+        };
+        return Some(CompileError::at(pos.row + 1, pos.column + 1, msg));
+    }
+    if node.is_missing() {
+        let pos = node.start_position();
+        return Some(CompileError::at(
+            pos.row + 1,
+            pos.column + 1,
+            format!("Missing expected syntax token `{}`", node.kind()),
+        ));
+    }
+
+    if node.has_error() {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if let Some(err) = find_syntax_error(child, source) {
+                return Some(err);
+            }
+        }
+    }
+    None
+}
+
+fn lower_markup_node(node: Node<'_>, source: &str) -> Result<Option<MarkupNode>, CompileError> {
+    match node.kind() {
+        "comment" => Ok(None),
+        "text" => {
+            let raw = node_text(node, source);
+            match normalize_text(raw) {
+                Some(content) => Ok(Some(MarkupNode::Text {
+                    content,
+                    line: node.start_position().row + 1,
+                })),
+                None => Ok(None),
+            }
+        }
+        "interpolation" => {
+            let raw_expr = find_child_by_kind(node, "raw_expression").ok_or_else(|| {
+                let pos = node.start_position();
+                CompileError::at(
+                    pos.row + 1,
+                    pos.column + 1,
+                    "Interpolation is missing an expression",
+                )
+            })?;
+            Ok(Some(MarkupNode::Interpolation {
+                expr: node_text(raw_expr, source).trim().to_string(),
+                line: node.start_position().row + 1,
+            }))
+        }
+        "element" => Ok(Some(MarkupNode::Element(lower_element(node, source)?))),
+        "if_block" => Ok(Some(MarkupNode::IfBlock(lower_if_block(node, source)?))),
+        "each_block" => Ok(Some(MarkupNode::EachBlock(lower_each_block(node, source)?))),
+        "script_element" | "style_element" => {
+            let pos = node.start_position();
+            Err(CompileError::at(
+                pos.row + 1,
+                pos.column + 1,
+                format!("`<{}>` must appear at the top level of a .jui component", node.kind()),
+            ))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn lower_element(node: Node<'_>, source: &str) -> Result<ElementNode, CompileError> {
+    let line = node.start_position().row + 1;
+    let mut cursor = node.walk();
+    let children_nodes: Vec<Node<'_>> = node.children(&mut cursor).collect();
+
+    if let Some(self_closing) = children_nodes.iter().find(|n| n.kind() == "self_closing_tag") {
+        let tag_name = self_closing
+            .child_by_field_name("name")
+            .map(|n| node_text(n, source).to_string())
+            .ok_or_else(|| CompileError::at(line, 1, "Element missing tag name"))?;
+        let attributes = extract_attributes(*self_closing, source)?;
+        return Ok(ElementNode {
+            tag_name,
+            attributes,
+            children: Vec::new(),
+            line,
+        });
+    }
+
+    let start_tag = children_nodes
+        .iter()
+        .find(|n| n.kind() == "start_tag")
+        .copied()
+        .ok_or_else(|| CompileError::at(line, 1, "Element missing start tag"))?;
+
+    let tag_name = start_tag
+        .child_by_field_name("name")
+        .map(|n| node_text(n, source).to_string())
+        .ok_or_else(|| CompileError::at(line, 1, "Element start tag missing name"))?;
+
+    if let Some(end_tag) = children_nodes.iter().find(|n| n.kind() == "end_tag") {
+        if let Some(end_name_node) = end_tag.child_by_field_name("name") {
+            let end_name = node_text(end_name_node, source);
+            if end_name != tag_name {
+                let pos = end_tag.start_position();
+                return Err(CompileError::at(
+                    pos.row + 1,
+                    pos.column + 1,
+                    format!("Mismatched closing tag `</{end_name}>` for `<{tag_name}>`"),
+                ));
+            }
+        }
+    }
+
+    let attributes = extract_attributes(start_tag, source)?;
+    let mut body = Vec::new();
+    for child in children_nodes {
+        if matches!(child.kind(), "start_tag" | "end_tag" | "self_closing_tag") {
+            continue;
+        }
+        if let Some(m) = lower_markup_node(child, source)? {
+            body.push(m);
+        }
+    }
+
+    Ok(ElementNode {
+        tag_name,
+        attributes,
+        children: body,
+        line,
+    })
+}
+
+fn extract_attributes(tag_node: Node<'_>, source: &str) -> Result<Vec<AttributeNode>, CompileError> {
+    let mut attrs = Vec::new();
+    let mut cursor = tag_node.walk();
+    for child in tag_node.children(&mut cursor) {
+        if child.kind() != "attribute" {
+            continue;
+        }
+        let line = child.start_position().row + 1;
+        let name = child
+            .child_by_field_name("name")
+            .map(|n| node_text(n, source).to_string())
+            .ok_or_else(|| CompileError::at(line, 1, "Attribute missing name"))?;
+
+        let value = match child.child_by_field_name("value") {
+            None => AttrValue::BoolTrue,
+            Some(val_node) => match val_node.kind() {
+                "quoted_attribute_value" => {
+                    let text = find_child_by_kind(val_node, "attribute_value")
+                        .map(|n| node_text(n, source).to_string())
+                        .unwrap_or_default();
+                    AttrValue::Static(text)
+                }
+                "expression" => {
+                    let expr = find_child_by_kind(val_node, "raw_expression")
+                        .map(|n| node_text(n, source).trim().to_string())
+                        .unwrap_or_default();
+                    AttrValue::Expr(expr)
+                }
+                other => {
+                    let pos = val_node.start_position();
+                    return Err(CompileError::at(
+                        pos.row + 1,
+                        pos.column + 1,
+                        format!("Unexpected attribute value node `{other}`"),
+                    ));
+                }
+            },
+        };
+
+        attrs.push(AttributeNode { name, value, line });
+    }
+    Ok(attrs)
+}
+
+fn lower_if_block(node: Node<'_>, source: &str) -> Result<IfBlockNode, CompileError> {
+    let line = node.start_position().row + 1;
+    let mut condition = String::new();
+    let mut then_body = Vec::new();
+    let mut else_ifs = Vec::new();
+    let mut else_body = None;
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "if_start" => {
+                let cond_node = child.child_by_field_name("condition").ok_or_else(|| {
+                    CompileError::at(line, 1, "{#if} block missing condition expression")
+                })?;
+                condition = node_text(cond_node, source).trim().to_string();
+            }
+            "else_if_clause" => {
+                let branch_line = child.start_position().row + 1;
+                let cond_node = child.child_by_field_name("condition").ok_or_else(|| {
+                    CompileError::at(branch_line, 1, "{:else if} clause missing condition")
+                })?;
+                let branch_cond = node_text(cond_node, source).trim().to_string();
+                let mut branch_body = Vec::new();
+                let mut c2 = child.walk();
+                for sub in child.children(&mut c2) {
+                    if sub.id() == cond_node.id() {
+                        continue;
+                    }
+                    if let Some(m) = lower_markup_node(sub, source)? {
+                        branch_body.push(m);
+                    }
+                }
+                else_ifs.push(ElseIfBranch {
+                    condition: branch_cond,
+                    line: branch_line,
+                    body: branch_body,
+                });
+            }
+            "else_clause" => {
+                let mut body = Vec::new();
+                let mut c2 = child.walk();
+                for sub in child.children(&mut c2) {
+                    if let Some(m) = lower_markup_node(sub, source)? {
+                        body.push(m);
+                    }
+                }
+                else_body = Some(body);
+            }
+            "if_end" => {}
+            _ => {
+                if let Some(m) = lower_markup_node(child, source)? {
+                    then_body.push(m);
+                }
+            }
+        }
+    }
+
+    Ok(IfBlockNode {
+        condition,
+        line,
+        then_body,
+        else_ifs,
+        else_body,
+    })
+}
+
+fn lower_each_block(node: Node<'_>, source: &str) -> Result<EachBlockNode, CompileError> {
+    let line = node.start_position().row + 1;
+    let mut iterable = String::new();
+    let mut binding = String::new();
+    let mut index = None;
+    let mut key = None;
+    let mut body = Vec::new();
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "each_start" => {
+                iterable = child
+                    .child_by_field_name("iterable")
+                    .map(|n| node_text(n, source).trim().to_string())
+                    .ok_or_else(|| CompileError::at(line, 1, "{#each} missing iterable expression"))?;
+                binding = child
+                    .child_by_field_name("binding")
+                    .map(|n| node_text(n, source).trim().to_string())
+                    .ok_or_else(|| CompileError::at(line, 1, "{#each} missing binding identifier"))?;
+                index = child
+                    .child_by_field_name("index")
+                    .map(|n| node_text(n, source).trim().to_string());
+                key = child
+                    .child_by_field_name("key")
+                    .map(|n| node_text(n, source).trim().to_string());
+            }
+            "each_end" => {}
+            _ => {
+                if let Some(m) = lower_markup_node(child, source)? {
+                    body.push(m);
+                }
+            }
+        }
+    }
+
+    Ok(EachBlockNode {
+        iterable,
+        binding,
+        index,
+        key,
+        line,
+        body,
+    })
+}
+
+fn find_child_by_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
+    let mut cursor = node.walk();
+    let found = node.children(&mut cursor).find(|c| c.kind() == kind);
+    found
+}
+
+fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
+    &source[node.byte_range()]
+}
+
+/// Normalizes template text nodes:
+/// - Pure whitespace containing a newline (formatting/indentation between tags) is dropped.
+/// - Pure horizontal whitespace (e.g. a space between `{a} {b}`) is collapsed to `" "`.
+/// - Non-empty text strips leading/trailing whitespace that includes a newline, while preserving
+///   meaningful spaces adjacent to inline interpolations (e.g. `"Count: "`, `" (doubled = "`, `". "`).
+fn normalize_text(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.trim().is_empty() {
+        if raw.contains('\n') || raw.contains('\r') {
+            return None;
+        }
+        return Some(" ".to_string());
+    }
+
+    // Check leading whitespace: strip only if it contains a newline
+    let lead_len = raw.len() - raw.trim_start().len();
+    let start = if raw[..lead_len].contains('\n') || raw[..lead_len].contains('\r') {
+        lead_len
+    } else {
+        0
+    };
+
+    // Check trailing whitespace: strip only if it contains a newline
+    let trimmed_end = raw.trim_end();
+    let end = if raw[trimmed_end.len()..].contains('\n') || raw[trimmed_end.len()..].contains('\r') {
+        trimmed_end.len()
+    } else {
+        raw.len()
+    };
+
+    if start >= end {
+        return None;
+    }
+
+    let slice = &raw[start..end];
+    if !slice.contains('\n') && !slice.contains('\r') {
+        return Some(slice.to_string());
+    }
+
+    // Collapse internal runs of whitespace containing newlines into a single space
+    let mut out = String::with_capacity(slice.len());
+    let mut chars = slice.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\n' || c == '\r' {
+            while let Some(&next) = chars.peek() {
+                if next.is_whitespace() {
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}

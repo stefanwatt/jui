@@ -1,0 +1,489 @@
+==================
+Script and style elements
+==================
+
+<script>
+    import java.util.List;
+    int count = $state(0);
+    boolean ok = count < 10 && count >= 0;
+</script>
+
+<style>
+    .btn:hover { background-color: #45475a; }
+</style>
+
+---
+
+(document
+  (script_element
+    (start_tag
+      name: (tag_name))
+    (raw_text)
+    (end_tag
+      name: (tag_name)))
+  (style_element
+    (start_tag
+      name: (tag_name))
+    (raw_text)
+    (end_tag
+      name: (tag_name))))
+
+==================
+Empty script and style elements
+==================
+
+<script></script>
+<style></style>
+
+---
+
+(document
+  (script_element
+    (start_tag
+      name: (tag_name))
+    (end_tag
+      name: (tag_name)))
+  (style_element
+    (start_tag
+      name: (tag_name))
+    (end_tag
+      name: (tag_name))))
+
+==================
+Script and style tag name prefix disambiguation
+==================
+
+<scripture style="color:red"><styleSheet /></scripture>
+
+---
+
+(document
+  (element
+    (start_tag
+      name: (tag_name)
+      (attribute
+        name: (attribute_name)
+        value: (quoted_attribute_value
+          (attribute_value))))
+    (element
+      (self_closing_tag
+        name: (tag_name)))
+    (end_tag
+      name: (tag_name))))
+
+==================
+HTML comments
+==================
+
+<!-- top comment -->
+<div>
+    <!-- multi-line
+         comment with -- dashes --->
+    <!---->
+    <p>Hello</p>
+</div>
+
+---
+
+(document
+  (comment)
+  (element
+    (start_tag
+      name: (tag_name))
+    (comment)
+    (comment)
+    (element
+      (start_tag
+        name: (tag_name))
+      (text)
+      (end_tag
+        name: (tag_name)))
+    (end_tag
+      name: (tag_name))))
+
+==================
+Elements, self-closing tags, and attributes
+==================
+
+<div class="card" data-id='42' empty="" disabled>
+    <input class="input" value={draft} oninput={(e) -> draft = e.value()} placeholder="Type..." />
+    <TodoRow index={i} label={item} onRemove={() -> removeItem(i)} />
+    <slot />
+</div>
+
+---
+
+(document
+  (element
+    (start_tag
+      name: (tag_name)
+      (attribute
+        name: (attribute_name)
+        value: (quoted_attribute_value
+          (attribute_value)))
+      (attribute
+        name: (attribute_name)
+        value: (quoted_attribute_value
+          (attribute_value)))
+      (attribute
+        name: (attribute_name)
+        value: (quoted_attribute_value))
+      (attribute
+        name: (attribute_name)))
+    (element
+      (self_closing_tag
+        name: (tag_name)
+        (attribute
+          name: (attribute_name)
+          value: (quoted_attribute_value
+            (attribute_value)))
+        (attribute
+          name: (attribute_name)
+          value: (expression
+            (raw_expression)))
+        (attribute
+          name: (attribute_name)
+          value: (expression
+            (raw_expression)))
+        (attribute
+          name: (attribute_name)
+          value: (quoted_attribute_value
+            (attribute_value)))))
+    (element
+      (self_closing_tag
+        name: (tag_name)
+        (attribute
+          name: (attribute_name)
+          value: (expression
+            (raw_expression)))
+        (attribute
+          name: (attribute_name)
+          value: (expression
+            (raw_expression)))
+        (attribute
+          name: (attribute_name)
+          value: (expression
+            (raw_expression)))))
+    (element
+      (self_closing_tag
+        name: (tag_name)))
+    (end_tag
+      name: (tag_name))))
+
+==================
+Text and interpolations with inline spaces
+==================
+
+<p class="subtitle">Count: {count} (doubled = {doubled})</p>
+<span>{first} {last}</span>
+
+---
+
+(document
+  (element
+    (start_tag
+      name: (tag_name)
+      (attribute
+        name: (attribute_name)
+        value: (quoted_attribute_value
+          (attribute_value))))
+    (text)
+    (interpolation
+      (raw_expression))
+    (text)
+    (interpolation
+      (raw_expression))
+    (text)
+    (end_tag
+      name: (tag_name)))
+  (element
+    (start_tag
+      name: (tag_name))
+    (interpolation
+      (raw_expression))
+    (text)
+    (interpolation
+      (raw_expression))
+    (end_tag
+      name: (tag_name))))
+
+==================
+Balanced braces, strings, chars, text blocks, and comments in expressions
+==================
+
+<button onclick={() -> {
+    String a = "}\"";
+    String b = "";
+    String tb = """
+        hello } "world"
+        """;
+    char c = '}';
+    char q = '\'';
+    // comment with } brace
+    /* block comment with } and { braces */
+    if (count > 0) { count++; }
+}}>Run</button>
+
+---
+
+(document
+  (element
+    (start_tag
+      name: (tag_name)
+      (attribute
+        name: (attribute_name)
+        value: (expression
+          (raw_expression))))
+    (text)
+    (end_tag
+      name: (tag_name))))
+
+==================
+If / else if / else blocks
+==================
+
+{#if count > 10}
+    <p>High</p>
+{:else if count > 5}
+    <p>Medium</p>
+{:else if count > 0}
+    <p>Low</p>
+{:else}
+    <p>Zero or negative</p>
+{/if}
+
+---
+
+(document
+  (if_block
+    (if_start
+      condition: (raw_expression))
+    (element
+      (start_tag
+        name: (tag_name))
+      (text)
+      (end_tag
+        name: (tag_name)))
+    (else_if_clause
+      condition: (raw_expression)
+      (element
+        (start_tag
+          name: (tag_name))
+        (text)
+        (end_tag
+          name: (tag_name))))
+    (else_if_clause
+      condition: (raw_expression)
+      (element
+        (start_tag
+          name: (tag_name))
+        (text)
+        (end_tag
+          name: (tag_name))))
+    (else_clause
+      (element
+        (start_tag
+          name: (tag_name))
+        (text)
+        (end_tag
+          name: (tag_name))))
+    (if_end)))
+
+==================
+Each block variants
+==================
+
+{#each items as item}
+    <li>{item}</li>
+{/each}
+
+{#each items as item, i}
+    <li>{i}: {item}</li>
+{/each}
+
+{#each items as item (item.id())}
+    <li>{item}</li>
+{/each}
+
+{#each items as item, i (computeKey(item, i))}
+    <TodoRow index={i} label={item} />
+{/each}
+
+---
+
+(document
+  (each_block
+    (each_start
+      iterable: (raw_expression)
+      binding: (identifier))
+    (element
+      (start_tag
+        name: (tag_name))
+      (interpolation
+        (raw_expression))
+      (end_tag
+        name: (tag_name)))
+    (each_end))
+  (each_block
+    (each_start
+      iterable: (raw_expression)
+      binding: (identifier)
+      index: (identifier))
+    (element
+      (start_tag
+        name: (tag_name))
+      (interpolation
+        (raw_expression))
+      (text)
+      (interpolation
+        (raw_expression))
+      (end_tag
+        name: (tag_name)))
+    (each_end))
+  (each_block
+    (each_start
+      iterable: (raw_expression)
+      binding: (identifier)
+      key: (raw_expression))
+    (element
+      (start_tag
+        name: (tag_name))
+      (interpolation
+        (raw_expression))
+      (end_tag
+        name: (tag_name)))
+    (each_end))
+  (each_block
+    (each_start
+      iterable: (raw_expression)
+      binding: (identifier)
+      index: (identifier)
+      key: (raw_expression))
+    (element
+      (self_closing_tag
+        name: (tag_name)
+        (attribute
+          name: (attribute_name)
+          value: (expression
+            (raw_expression)))
+        (attribute
+          name: (attribute_name)
+          value: (expression
+            (raw_expression)))))
+    (each_end)))
+
+==================
+Complex each iterables and keys with as keyword disambiguation
+==================
+
+{#each List.of("as", "b") as x (x + ")")}
+    <span>{x}</span>
+{/each}
+
+{#each obj.as as item}
+    <span>{item}</span>
+{/each}
+
+{#each items.stream().filter(x -> { return x.hasAs(); }).toList() as item, idx (item.id())}
+    <span>{idx}</span>
+{/each}
+
+---
+
+(document
+  (each_block
+    (each_start
+      iterable: (raw_expression)
+      binding: (identifier)
+      key: (raw_expression))
+    (element
+      (start_tag
+        name: (tag_name))
+      (interpolation
+        (raw_expression))
+      (end_tag
+        name: (tag_name)))
+    (each_end))
+  (each_block
+    (each_start
+      iterable: (raw_expression)
+      binding: (identifier))
+    (element
+      (start_tag
+        name: (tag_name))
+      (interpolation
+        (raw_expression))
+      (end_tag
+        name: (tag_name)))
+    (each_end))
+  (each_block
+    (each_start
+      iterable: (raw_expression)
+      binding: (identifier)
+      index: (identifier)
+      key: (raw_expression))
+    (element
+      (start_tag
+        name: (tag_name))
+      (interpolation
+        (raw_expression))
+      (end_tag
+        name: (tag_name)))
+    (each_end)))
+
+==================
+Nested control flow blocks
+==================
+
+{#if !isEmpty}
+    <div>
+        {#each items as item, i (item)}
+            {#if i % 2 == 0}
+                <p>Even: {item}</p>
+            {:else}
+                <p>Odd: {item}</p>
+            {/if}
+        {/each}
+    </div>
+{/if}
+
+---
+
+(document
+  (if_block
+    (if_start
+      condition: (raw_expression))
+    (element
+      (start_tag
+        name: (tag_name))
+      (each_block
+        (each_start
+          iterable: (raw_expression)
+          binding: (identifier)
+          index: (identifier)
+          key: (raw_expression))
+        (if_block
+          (if_start
+            condition: (raw_expression))
+          (element
+            (start_tag
+              name: (tag_name))
+            (text)
+            (interpolation
+              (raw_expression))
+            (end_tag
+              name: (tag_name)))
+          (else_clause
+            (element
+              (start_tag
+                name: (tag_name))
+              (text)
+              (interpolation
+                (raw_expression))
+              (end_tag
+                name: (tag_name))))
+          (if_end))
+        (each_end))
+      (end_tag
+        name: (tag_name)))
+    (if_end)))

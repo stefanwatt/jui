@@ -1,0 +1,15 @@
+[package]
+name = "jui-gpui"
+version = "0.1.0"
+edition = "2021"
+description = "GPUI native host, retained DOM, style engine, and C FFI bridge for JUI"
+
+[lib]
+name = "jui_gpui"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+async-channel = "2.5"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+parking_lot = "0.12"

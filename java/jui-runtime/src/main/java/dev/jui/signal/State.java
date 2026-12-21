@@ -1,0 +1,84 @@
+package dev.jui.signal;
+
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+import java.util.function.UnaryOperator;
+
+/**
+ * Mutable reactive signal holding a value of type {@code T}.
+ */
+public final class State<T> implements ReactiveSource {
+    private T value;
+    private long version;
+    private final Set<ReactiveObserver> subscribers = new LinkedHashSet<>();
+
+    State(T initial) {
+        this.value = initial;
+    }
+
+    /**
+     * Reads the current value and subscribes the active observer (if any).
+     */
+    public T get() {
+        ReactiveRuntime.track(this);
+        return value;
+    }
+
+    /**
+     * Updates the value. If {@code Objects.equals(oldValue, newValue)} is true, no notifications are sent.
+     */
+    public void set(T value) {
+        if (Objects.equals(this.value, value)) {
+            return;
+        }
+        this.value = value;
+        this.version++;
+        notifySubscribers();
+    }
+
+    /**
+     * Computes and stores a new value from the current value (without tracking a read dependency).
+     *
+     * @return the resulting value
+     */
+    public T update(UnaryOperator<T> updater) {
+        Objects.requireNonNull(updater, "updater");
+        T next = updater.apply(this.value);
+        set(next);
+        return this.value;
+    }
+
+    @Override
+    public long version() {
+        return version;
+    }
+
+    @Override
+    public void addSubscriber(ReactiveObserver observer) {
+        subscribers.add(observer);
+    }
+
+    @Override
+    public void removeSubscriber(ReactiveObserver observer) {
+        subscribers.remove(observer);
+    }
+
+    @Override
+    public void updateIfNeeded() {
+        // State is always up to date.
+    }
+
+    private void notifySubscribers() {
+        if (subscribers.isEmpty()) {
+            return;
+        }
+        List<ReactiveObserver> snapshot = new ArrayList<>(subscribers);
+        for (ReactiveObserver observer : snapshot) {
+            observer.onDependencyDirty();
+        }
+        ReactiveRuntime.flushIfNeeded();
+    }
+}

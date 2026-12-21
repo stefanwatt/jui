@@ -1,0 +1,16 @@
+[package]
+name = "jui-cli"
+version = "0.1.0"
+edition = "2021"
+description = "CLI tool for compiling and running JUI (.jui) applications"
+
+[[bin]]
+name = "jui"
+path = "src/main.rs"
+
+[dependencies]
+jui-compiler = { path = "../jui-compiler" }
+jui-lsp = { path = "../jui-lsp" }
+
+[dev-dependencies]
+serde_json = "1"
