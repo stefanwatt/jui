@@ -27,7 +27,7 @@ public final class Effect implements ReactiveObserver {
     private final dev.jui.signal.EffectPhase phase;
     private final Runnable fn;
     private final Map<ReactiveSource, Long> dependencies = new LinkedHashMap<>();
-    private final Owner runOwner = new Owner(null);
+    private final Owner runOwner;
     private Set<ReactiveSource> touchedDependencies;
 
     private boolean hasRun;
@@ -39,17 +39,26 @@ public final class Effect implements ReactiveObserver {
     }
 
     Effect(Runnable fn, dev.jui.signal.EffectPhase phase) {
+        this(fn, phase, false);
+    }
+
+    Effect(Runnable fn, dev.jui.signal.EffectPhase phase, boolean deferInitialRun) {
         ReactiveRuntime.checkUiThread();
         this.id = ReactiveRuntime.nextEffectId();
         this.phase = Objects.requireNonNull(phase, "phase");
         this.fn = Objects.requireNonNull(fn, "fn");
 
         Owner current = ReactiveRuntime.currentOwner();
+        this.runOwner = current != null ? new Owner(current) : new Owner(null);
         if (current != null) {
             current.onCleanup(this::dispose);
         }
 
-        execute();
+        if (deferInitialRun) {
+            ReactiveRuntime.enqueueDeferredEffect(this);
+        } else {
+            execute();
+        }
     }
 
     Effect(Supplier<Runnable> fn) {
@@ -57,7 +66,11 @@ public final class Effect implements ReactiveObserver {
     }
 
     Effect(Supplier<Runnable> fn, dev.jui.signal.EffectPhase phase) {
-        this(wrapSupplier(fn), phase);
+        this(wrapSupplier(fn), phase, false);
+    }
+
+    Effect(Supplier<Runnable> fn, dev.jui.signal.EffectPhase phase, boolean deferInitialRun) {
+        this(wrapSupplier(fn), phase, deferInitialRun);
     }
 
     private static Runnable wrapSupplier(Supplier<Runnable> fn) {

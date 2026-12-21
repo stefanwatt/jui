@@ -1,18 +1,24 @@
 package dev.jui.signal;
 
+import dev.jui.component.MountHandle;
+import dev.jui.context.ContextKey;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 /**
  * Hierarchical ownership scope for automatic disposal of effects, nested scopes, and DOM branches.
  */
-public final class Owner implements Runnable {
+public final class Owner implements Runnable, MountHandle {
     private final Owner parent;
     private final Set<Owner> children = new LinkedHashSet<>();
     private final List<Runnable> cleanups = new ArrayList<>();
+    private Map<ContextKey<?>, Object> context;
     private boolean disposed;
 
     Owner(Owner parent) {
@@ -59,6 +65,40 @@ public final class Owner implements Runnable {
     }
 
     /**
+     * Stores a context value directly on this owner. The backing map is allocated lazily on the
+     * first call so components that never provide context pay zero allocation overhead.
+     */
+    public <T> void setContext(ContextKey<T> key, T value) {
+        Objects.requireNonNull(key, "key");
+        Objects.requireNonNull(value, "value");
+        if (context == null) {
+            context = new LinkedHashMap<>();
+        }
+        context.put(key, value);
+    }
+
+    /**
+     * Finds the nearest value for {@code key} on this owner or any ancestor owner.
+     */
+    @SuppressWarnings("unchecked")
+    public <T> Optional<T> findContext(ContextKey<T> key) {
+        Objects.requireNonNull(key, "key");
+        for (Owner current = this; current != null; current = current.parent) {
+            if (current.context != null && current.context.containsKey(key)) {
+                return Optional.ofNullable((T) current.context.get(key));
+            }
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * Returns whether this owner or any ancestor provides {@code key}.
+     */
+    public <T> boolean hasContext(ContextKey<T> key) {
+        return findContext(key).isPresent();
+    }
+
+    /**
      * Returns whether this owner has already been disposed.
      */
     public boolean isDisposed() {
@@ -84,6 +124,14 @@ public final class Owner implements Runnable {
      */
     @Override
     public void run() {
+        dispose();
+    }
+
+    /**
+     * MountHandle disposal alias for {@link #dispose()}.
+     */
+    @Override
+    public void unmount() {
         dispose();
     }
 

@@ -1,10 +1,10 @@
 package dev.jui;
 
 import dev.jui.component.Component;
+import dev.jui.component.MountHandle;
 import dev.jui.dom.Dom;
 import dev.jui.dom.EventRegistry;
 import dev.jui.ffi.CommandSink;
-import dev.jui.signal.Owner;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
@@ -50,7 +50,7 @@ public final class HeadlessDriver {
         System.setOut(System.err);
 
         CapturingSink sink = new CapturingSink();
-        Owner rootOwner;
+        MountHandle rootHandle;
         try {
             if (args.length < 1) {
                 throw new IllegalArgumentException("usage: dev.jui.HeadlessDriver <entry-fqn>");
@@ -62,7 +62,7 @@ public final class HeadlessDriver {
             if (!(instance instanceof Component component)) {
                 throw new IllegalArgumentException(entryFqn + " does not implement dev.jui.component.Component");
             }
-            rootOwner = Dom.mountTracked(Dom.root(), null, (parent, anchor) -> component.mount(parent, anchor));
+            rootHandle = Dom.mountTracked(Dom.root(), null, (parent, anchor) -> component.mount(parent, anchor));
             Dom.flush();
         } catch (Throwable t) {
             t.printStackTrace(System.err);
@@ -89,7 +89,7 @@ public final class HeadlessDriver {
                 }
                 try {
                     if (trimmed.equals("DISPOSE")) {
-                        rootOwner.dispose();
+                        rootHandle.unmount();
                         Dom.flush();
                     } else if (trimmed.equals("COUNT")) {
                         // Query-only command; no DOM mutation.

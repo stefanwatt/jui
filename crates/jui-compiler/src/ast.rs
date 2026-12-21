@@ -133,6 +133,7 @@ pub struct ScriptIr {
     pub deriveds: Vec<DerivedField>,
     pub props: Vec<PropField>,
     pub effects: Vec<EffectStmt>,
+    pub mount_stmts: Vec<MountStmt>,
     pub plain_fields: Vec<PlainMember>,
     pub methods: Vec<MethodDecl>,
     pub other_members: Vec<PlainMember>,
@@ -191,6 +192,24 @@ pub struct EffectStmt {
     pub lambda_expr: String,
     pub line: usize,
     pub kind: EffectKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountStmtKind {
+    Effect,
+    Pre,
+    Root,
+    OnMount,
+    OnDestroy,
+    ContextSet,
+}
+
+#[derive(Debug, Clone)]
+pub struct MountStmt {
+    /// Raw Java call expression (without the trailing semicolon).
+    pub source: String,
+    pub line: usize,
+    pub kind: MountStmtKind,
 }
 
 #[derive(Debug, Clone)]

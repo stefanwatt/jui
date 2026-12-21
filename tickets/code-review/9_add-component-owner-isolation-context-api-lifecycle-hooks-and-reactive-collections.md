@@ -49,3 +49,14 @@ Multi-component desktop apps need three runtime capabilities that v0.1 lacks:
 
 - Depends on #2 (effect phases, `onCleanup`, `Derived` disconnection).
 - Note carefully: `<script>` field initializers run in the component's **constructor** (before `mount()`), whereas `Context.set` / `onMount` must run inside the component's child `Owner` in `mount()`. If a user wants `Theme t = Context.get(THEME);` in `<script>`, verify whether constructor runs inside parent's `Owner` (yes—`new Child(...)` executes inside parent's `mount()`'s `__owner`, so `Context.get` works in BOTH constructor initializers and `mount()`!). Document and test this invariant explicitly.
+
+### Implementation summary (agent)
+
+- Every generated component `mount()` body is wrapped in `Owner __owner = Signal.createChildOwner(); __owner.runWith(() -> { ... });`, giving sibling isolation and automatic child/teardown cleanup.
+- Added `dev.jui.context.Context` / `ContextKey<T>` with lazily allocated `Owner.context` map (`null` until `setContext`) and `Owner` implementing `MountHandle` (`unmount()`).
+- Added `dev.jui.component.Lifecycle` (`onMount`, `onDestroy`), `MountHandle`, and deferred USER-phase effects via `Signal.deferredEffect(...)`; `Lifecycle.onMount` runs once untracked after DOM commit and attaches returned cleanups to the component owner. `Dom.mountTracked` flushes deferred mount effects after initial mount.
+- Compiler `script.rs` / `codegen.rs` and LSP `shadow.rs` / `features.rs` recognize top-level `onMount(...)`, `onDestroy(...)`, `Context.set(...)` (plus `Lifecycle.*` qualified forms), emitting them inside `mount()` in source order before markup, with ergonomic runtime/static imports.
+- Added `ReactiveList`, `ReactiveMap` (per-key signals only for existing keys; missing reads allocate zero signals), and `ReactiveSet` with batching/size/version signals.
+- Constructor-vs-mount invariant verified in E2E: nested `Consumer` reads ancestor context in both constructor field initializer and `onMount`; sibling reads parent context, not provider sibling context.
+- Tests added in `RuntimeTest.java`, `compiler_tests.rs`, `jui-lsp` shadow/diagnostics tests, and `e2e_tests.rs`.
+- Full verification: `./scripts/verify.sh` passed (RuntimeTest 27/27; all Rust/compiler/LSP/E2E tests 0 failures).

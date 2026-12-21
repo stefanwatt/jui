@@ -1,7 +1,11 @@
 package dev.jui;
 
 import dev.jui.component.Component;
+import dev.jui.component.Lifecycle;
+import dev.jui.component.MountHandle;
 import dev.jui.component.Slot;
+import dev.jui.context.Context;
+import dev.jui.context.ContextKey;
 import dev.jui.dom.Dom;
 import dev.jui.dom.AnchorNode;
 import dev.jui.dom.Element;
@@ -13,7 +17,11 @@ import dev.jui.dom.TextNode;
 import dev.jui.ffi.CommandBuffer;
 import dev.jui.signal.Derived;
 import dev.jui.signal.Effect;
+import dev.jui.signal.EffectPhase;
 import dev.jui.signal.Owner;
+import dev.jui.signal.ReactiveList;
+import dev.jui.signal.ReactiveMap;
+import dev.jui.signal.ReactiveSet;
 import dev.jui.signal.Signal;
 import dev.jui.signal.State;
 import java.nio.charset.StandardCharsets;
@@ -46,6 +54,11 @@ public final class RuntimeTest {
         run("testUiThreadConfinementAndEventDispatchUntracked", RuntimeTest::testUiThreadConfinementAndEventDispatchUntracked);
         run("testBatchCoalescingAndSingleDomFlush", RuntimeTest::testBatchCoalescingAndSingleDomFlush);
         run("testOwnerHierarchyAndUntracked", RuntimeTest::testOwnerHierarchyAndUntracked);
+        run("testContextApiOwnerIsolationAndLazyAllocation", RuntimeTest::testContextApiOwnerIsolationAndLazyAllocation);
+        run("testLifecycleOnMountOnDestroyMountHandleAndBranchCleanup", RuntimeTest::testLifecycleOnMountOnDestroyMountHandleAndBranchCleanup);
+        run("testReactiveListFineGrained", RuntimeTest::testReactiveListFineGrained);
+        run("testReactiveMapFineGrainedAndNoMissingKeyAllocation", RuntimeTest::testReactiveMapFineGrainedAndNoMissingKeyAllocation);
+        run("testReactiveSetFineGrainedAndNoMissingKeyAllocation", RuntimeTest::testReactiveSetFineGrainedAndNoMissingKeyAllocation);
         run("testCommandBufferExactByteLayoutAllOpcodes", RuntimeTest::testCommandBufferExactByteLayoutAllOpcodes);
         run("testEventsAndSubtreeCleanup", RuntimeTest::testEventsAndSubtreeCleanup);
         run("testDomDiffCachesAndNewOpcodes", RuntimeTest::testDomDiffCachesAndNewOpcodes);
@@ -741,6 +754,386 @@ public final class RuntimeTest {
 
         s.set(2);
         assertEquals(4, events.size(), "nested effect stopped after root disposal");
+    }
+
+    private static void testContextApiOwnerIsolationAndLazyAllocation() {
+        resetRuntime();
+
+        ContextKey<String> themeKey = Context.create("theme");
+        ContextKey<String> localKey = Context.create("local");
+        ContextKey<Integer> countKey = Context.create();
+
+        IllegalStateException setOutside = assertThrows(
+                IllegalStateException.class,
+                () -> Context.set(themeKey, "dark"),
+                "Context.set outside owner"
+        );
+        assertTrue(setOutside.getMessage().contains("Owner"), "Context.set error is descriptive: " + setOutside.getMessage());
+
+        IllegalStateException getOutside = assertThrows(
+                IllegalStateException.class,
+                () -> Context.get(themeKey),
+                "Context.get outside owner"
+        );
+        assertTrue(getOutside.getMessage().contains("Owner"), "Context.get error is descriptive: " + getOutside.getMessage());
+        assertTrue(Context.find(themeKey).isEmpty(), "Context.find outside owner is empty");
+        assertTrue(!Context.has(themeKey), "Context.has outside owner is false");
+
+        // Owner context map is lazily allocated (null until Context.set).
+        Owner unconfigured = Signal.createChildOwner();
+        assertTrue(readField(unconfigured, "context") == null, "context map lazily null before set");
+        unconfigured.runWith(() -> Context.set(localKey, "provided"));
+        assertTrue(readField(unconfigured, "context") != null, "context map allocated on set");
+
+        List<String> observations = new ArrayList<>();
+        Signal.createRoot(rootOwner -> rootOwner.runWith(() -> {
+            Context.set(themeKey, "dark");
+            Context.set(countKey, 7);
+
+            Owner siblingA = Signal.createChildOwner();
+            Owner siblingB = Signal.createChildOwner();
+
+            siblingA.runWith(() -> {
+                Context.set(localKey, "from-A");
+                Owner grandchild = Signal.createChildOwner();
+                grandchild.runWith(() -> {
+                    observations.add(Context.get(themeKey) + ":" + Context.get(countKey));
+                    observations.add(Context.get(localKey));
+                    observations.add(String.valueOf(Context.find(localKey).isPresent()));
+                    observations.add(String.valueOf(Context.has(themeKey)));
+                });
+            });
+
+            siblingB.runWith(() -> {
+                observations.add("B:" + Context.get(themeKey));
+                observations.add("B-has-local:" + Context.has(localKey));
+                observations.add("B-find-local:" + Context.find(localKey).isEmpty());
+                IllegalStateException missing = assertThrows(
+                        IllegalStateException.class,
+                        () -> Context.get(localKey),
+                        "sibling B must not see sibling A context"
+                );
+                assertTrue(missing.getMessage().contains("local"), "missing context error names key: " + missing.getMessage());
+            });
+        }));
+
+        assertEquals(
+                List.of("dark:7", "from-A", "true", "true", "B:dark", "B-has-local:false", "B-find-local:true"),
+                observations,
+                "ancestor context resolves through parent chain; siblings stay isolated"
+        );
+    }
+
+    private static void testLifecycleOnMountOnDestroyMountHandleAndBranchCleanup() {
+        RecordingSink sink = resetRuntime();
+
+        // Lifecycle hooks require an active owner.
+        assertThrows(
+                IllegalStateException.class,
+                () -> Lifecycle.onMount(() -> {}),
+                "onMount outside owner"
+        );
+        assertThrows(
+                IllegalStateException.class,
+                () -> Lifecycle.onDestroy(() -> {}),
+                "onDestroy outside owner"
+        );
+
+        State<Integer> value = Signal.state(0);
+        List<String> log = new ArrayList<>();
+        List<Integer> onMountSeen = new ArrayList<>();
+
+        MountHandle handle = Dom.mountTracked(Dom.root(), null, (parent, anchor) -> {
+            log.add("mount-body");
+            Element card = Dom.createElement("div");
+            parent.insertBefore(card, anchor);
+            TextNode text = Dom.createText("");
+            card.appendChild(text);
+            Signal.renderEffect(() -> text.setText("v" + value.get()));
+
+            Effect mountEffect = Lifecycle.onMount(() -> {
+                log.add("onMount");
+                assertTrue(!sink.allCommands().isEmpty(), "initial DOM commands committed before onMount");
+                onMountSeen.add(value.get());
+                return () -> log.add("onMount-cleanup");
+            });
+            assertEquals(EffectPhase.USER, mountEffect.phase(), "onMount registers USER phase effect");
+            Lifecycle.onDestroy(() -> log.add("onDestroy"));
+
+            // Plain void block lambda selects onMount(Runnable) overload.
+            Lifecycle.onMount(() -> log.add("onMount-runnable"));
+        });
+
+        assertEquals(List.of("mount-body", "onMount", "onMount-runnable"), log,
+                "onMount runs after mount body and after initial DOM commit");
+        assertTrue(!sink.commandsOfOpcode(CommandBuffer.OP_SET_TEXT).isEmpty(), "initial render effect emitted text");
+
+        sink.clear();
+        value.set(1);
+        assertEquals(1, onMountSeen.size(), "untracked onMount body did not subscribe to reactive state");
+        assertEquals("v1", lastSetText(sink), "render effect tracked state normally");
+        assertEquals(3, log.size(), "changing state did not re-run onMount");
+
+        // MountHandle.unmount() disposes effects, runs onDestroy + returned cleanup, removes DOM.
+        sink.clear();
+        handle.unmount();
+        Dom.flush();
+        assertEquals(
+                List.of("mount-body", "onMount", "onMount-runnable", "onMount-cleanup", "onDestroy"),
+                log,
+                "onMount returned cleanup + onDestroy run on unmount"
+        );
+        assertTrue(!sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE).isEmpty(),
+                "unmount removed tracked DOM nodes");
+
+        // Branch unmount ({#if}) disposes branch owner and runs onMount cleanup + onDestroy.
+        RecordingSink sink2 = resetRuntime();
+        State<Boolean> show = Signal.state(true);
+        List<String> branchLog = new ArrayList<>();
+        Owner branchRoot = Signal.createRoot(root -> {
+            Dom.mountIf(
+                    Dom.root(),
+                    null,
+                    show::get,
+                    (p, a) -> {
+                        Element row = Dom.createElement("p");
+                        p.insertBefore(row, a);
+                        Lifecycle.onMount(() -> {
+                            branchLog.add("branch-mount");
+                            return () -> branchLog.add("branch-cleanup");
+                        });
+                        Lifecycle.onDestroy(() -> branchLog.add("branch-destroy"));
+                    },
+                    null
+            );
+        });
+        Signal.flushPendingEffects();
+        Dom.flush();
+        assertEquals(List.of("branch-mount"), branchLog, "branch onMount ran once after mount commits");
+
+        sink2.clear();
+        show.set(false);
+        Dom.flush();
+        assertEquals(
+                List.of("branch-mount", "branch-cleanup", "branch-destroy"),
+                branchLog,
+                "branch unmount runs onMount cleanup and onDestroy"
+        );
+        assertTrue(!sink2.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE).isEmpty(),
+                "branch DOM removed on unmount");
+        branchRoot.dispose();
+    }
+
+    private static void testReactiveListFineGrained() {
+        resetRuntime();
+
+        ReactiveList<String> list = new ReactiveList<>();
+        AtomicInteger sizeRuns = new AtomicInteger();
+        AtomicInteger versionRuns = new AtomicInteger();
+        AtomicInteger listRuns = new AtomicInteger();
+
+        Signal.effect(() -> {
+            list.size();
+            sizeRuns.incrementAndGet();
+        });
+        Signal.effect(() -> {
+            list.contains("missing");
+            versionRuns.incrementAndGet();
+        });
+        Signal.effect(() -> {
+            list.isEmpty();
+            listRuns.incrementAndGet();
+        });
+
+        assertEquals(1, sizeRuns.get(), "size effect initial");
+        assertEquals(1, versionRuns.get(), "version effect initial");
+        assertEquals(1, listRuns.get(), "list effect initial");
+
+        list.add("a");
+        assertEquals(2, sizeRuns.get(), "add invalidates size effect");
+        assertEquals(2, versionRuns.get(), "add invalidates version effect");
+        assertEquals(2, listRuns.get(), "add invalidates isEmpty effect");
+        assertEquals(List.of("a"), list, "list content");
+
+        // set does NOT change length: version invalidated, size effect NOT invalidated.
+        list.set(0, "b");
+        assertEquals(2, sizeRuns.get(), "set does not invalidate size effect");
+        assertEquals(3, versionRuns.get(), "set invalidates version effect");
+        assertEquals(2, listRuns.get(), "set does not invalidate isEmpty effect");
+
+        Derived<Boolean> empty = Signal.derived(list::isEmpty);
+        assertEquals(false, empty.get(), "derived sees non-empty list");
+
+        AtomicInteger eachRuns = new AtomicInteger();
+        List<String> seen = new ArrayList<>();
+        Signal.effect(() -> {
+            eachRuns.incrementAndGet();
+            seen.clear();
+            for (String s : list) {
+                seen.add(s);
+            }
+        });
+        assertEquals(List.of("b"), seen, "iteration initial content");
+        int runsBefore = eachRuns.get();
+
+        // Mutate inside a batch: add + removeIf coalesce into one effect run.
+        list.add("c");
+        list.add("d");
+        list.removeIf(s -> s.equals("c"));
+        assertTrue(eachRuns.get() > runsBefore, "list mutations invalidate iterator effect");
+
+        Signal.batch(() -> {
+            list.add("e");
+            list.replaceAll(s -> s.toUpperCase());
+            list.sort(null);
+        });
+        assertTrue(list.contains("E"), "replaceAll/sort applied");
+        int snapshotRuns = eachRuns.get();
+        Signal.batch(() -> {
+            list.add("x");
+            list.remove("x");
+        });
+        assertEquals(snapshotRuns + 1, eachRuns.get(), "batched mutations trigger exactly one effect run");
+
+        list.clear();
+        assertEquals(true, empty.get(), "derived isEmpty becomes true after clear");
+        assertTrue(list.isEmpty(), "list cleared");
+    }
+
+    private static void testReactiveMapFineGrainedAndNoMissingKeyAllocation() {
+        resetRuntime();
+
+        ReactiveMap<String, Integer> map = new ReactiveMap<>();
+
+        // Reading 10,000 missing keys must allocate ZERO per-key signals.
+        for (int i = 0; i < 10_000; i++) {
+            assertEquals(null, map.get("missing-" + i), "missing key returns null");
+            assertTrue(!map.containsKey("missing-" + i), "missing key containsKey false");
+        }
+        assertEquals(0, mapSizeField(map, "keySignals"), "missing-key reads allocate zero per-key signals");
+
+        map.put("a", 1);
+        map.put("b", 2);
+        assertEquals(2, mapSizeField(map, "keySignals"), "one per-key signal per existing key");
+
+        AtomicInteger aRuns = new AtomicInteger();
+        AtomicInteger bRuns = new AtomicInteger();
+        AtomicInteger iterRuns = new AtomicInteger();
+        List<Integer> seen = new ArrayList<>();
+
+        Signal.effect(() -> {
+            aRuns.incrementAndGet();
+            map.get("a");
+        });
+        Signal.effect(() -> {
+            bRuns.incrementAndGet();
+            map.get("b");
+        });
+        Signal.effect(() -> {
+            iterRuns.incrementAndGet();
+            seen.clear();
+            for (Map.Entry<String, Integer> e : map.entrySet()) {
+                seen.add(e.getValue());
+            }
+        });
+
+        assertEquals(1, aRuns.get(), "a effect initial");
+        assertEquals(1, bRuns.get(), "b effect initial");
+        assertEquals(1, iterRuns.get(), "iteration effect initial");
+
+        // Updating "a" invalidates only observers reading "a" (plus coarse iteration), NOT "b".
+        map.put("a", 10);
+        assertEquals(2, aRuns.get(), "put(a) invalidates observer reading a");
+        assertEquals(1, bRuns.get(), "put(a) does NOT invalidate observer reading b");
+        assertEquals(2, iterRuns.get(), "put(a) invalidates coarse iteration observer");
+        assertTrue(seen.contains(10) && seen.contains(2), "iteration sees updated value");
+
+        // Removing an existing key notifies its key observer via per-key signal.
+        map.remove("b");
+        assertEquals(2, aRuns.get(), "remove(b) does NOT invalidate observer reading a");
+        assertEquals(2, bRuns.get(), "remove(b) invalidates observer reading b");
+        assertEquals(3, iterRuns.get(), "remove(b) invalidates iteration");
+        assertEquals(1, mapSizeField(map, "keySignals"), "removed key signal cleaned up");
+
+        // Re-adding a previously removed key notifies observers whose missing read tracked version.
+        map.put("b", 20);
+        assertEquals(3, bRuns.get(), "re-add(b) invalidates missing-key observer");
+        assertEquals(2, mapSizeField(map, "keySignals"), "re-added key gets fresh signal");
+
+        assertTrue(map.containsKey("a"), "containsKey existing tracks per-key signal");
+        map.clear();
+        assertTrue(map.isEmpty(), "map cleared");
+        assertEquals(0, mapSizeField(map, "keySignals"), "clear removes all key signals");
+        assertEquals(3, aRuns.get(), "clear invalidates observer reading a");
+    }
+
+    private static void testReactiveSetFineGrainedAndNoMissingKeyAllocation() {
+        resetRuntime();
+
+        ReactiveSet<String> set = new ReactiveSet<>();
+        for (int i = 0; i < 10_000; i++) {
+            assertTrue(!set.contains("missing-" + i), "missing element contains false");
+        }
+        assertEquals(0, mapSizeField(set, "presence"), "missing-element checks allocate zero per-element signals");
+
+        set.add("a");
+        set.add("b");
+        assertEquals(2, mapSizeField(set, "presence"), "presence signal per existing element");
+
+        AtomicInteger aRuns = new AtomicInteger();
+        AtomicInteger bRuns = new AtomicInteger();
+        AtomicInteger sizeRuns = new AtomicInteger();
+        Signal.effect(() -> {
+            aRuns.incrementAndGet();
+            set.contains("a");
+        });
+        Signal.effect(() -> {
+            bRuns.incrementAndGet();
+            set.contains("b");
+        });
+        Signal.effect(() -> {
+            sizeRuns.incrementAndGet();
+            set.size();
+        });
+
+        assertEquals(1, aRuns.get(), "set a effect initial");
+        assertEquals(1, bRuns.get(), "set b effect initial");
+        assertEquals(1, sizeRuns.get(), "set size effect initial");
+
+        set.add("c");
+        assertEquals(1, aRuns.get(), "adding c does not invalidate existing a observer");
+        assertEquals(1, bRuns.get(), "adding c does not invalidate existing b observer");
+        assertEquals(2, sizeRuns.get(), "adding c invalidates size observer");
+
+        set.remove("a");
+        assertEquals(2, aRuns.get(), "removing a invalidates a observer");
+        assertEquals(1, bRuns.get(), "removing a does not invalidate b observer");
+        assertEquals(3, sizeRuns.get(), "removing a invalidates size observer");
+        assertEquals(2, mapSizeField(set, "presence"), "removed element presence cleared");
+
+        set.addAll(List.of("a", "d"));
+        assertEquals(3, aRuns.get(), "re-adding a invalidates observer");
+        assertTrue(set.containsAll(List.of("a", "b", "c", "d")), "addAll applied");
+        set.removeIf(s -> s.startsWith("c") || s.startsWith("d"));
+        assertTrue(!set.contains("c") && !set.contains("d"), "removeIf applied");
+        set.clear();
+        assertTrue(set.isEmpty(), "set cleared");
+        assertEquals(0, mapSizeField(set, "presence"), "clear removes all presence signals");
+    }
+
+    private static Object readField(Object target, String fieldName) {
+        try {
+            java.lang.reflect.Field field = target.getClass().getDeclaredField(fieldName);
+            field.setAccessible(true);
+            return field.get(target);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError("failed reading field " + fieldName, e);
+        }
+    }
+
+    private static int mapSizeField(Object target, String fieldName) {
+        Object map = readField(target, fieldName);
+        return ((Map<?, ?>) map).size();
     }
 
     // =========================================================================

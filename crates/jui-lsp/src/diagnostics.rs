@@ -557,4 +557,41 @@ mod tests {
 
         let _ = fs::remove_dir_all(&proj);
     }
+
+    #[test]
+    fn javac_diagnostics_accept_top_level_lifecycle_and_context_statements() {
+        let runtime_cp = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../java/jui-runtime/build/classes");
+        if !runtime_cp.is_dir() {
+            return;
+        }
+
+        let proj = env::temp_dir().join(format!("jui-lsp-lifecycle-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&proj);
+        fs::create_dir_all(proj.join(".git")).unwrap();
+
+        let app_jui = proj.join("App.jui");
+        let app_ok = r#"<script>
+package demo;
+ContextKey<String> theme = Context.create("theme");
+ReactiveList<String> items = $state(new ReactiveList<>());
+int count = $state(0);
+Context.set(theme, "dark");
+onMount(() -> {
+    count++;
+    return () -> System.out.println(Context.get(theme));
+});
+onDestroy(() -> System.out.println("bye " + count));
+</script>
+<div>{Context.get(theme)} {items.size()} {count}</div>
+"#;
+        fs::write(&app_jui, app_ok).unwrap();
+
+        let doc = DocumentState::new(path_to_uri(&app_jui), Some(app_jui.clone()), app_ok.to_string(), 1);
+        let open_docs = HashMap::new();
+        let diags = compute_javac_diagnostics(&doc, &open_docs, 1);
+        assert!(diags.is_empty(), "expected no javac errors, got: {diags:?}");
+
+        let _ = fs::remove_dir_all(&proj);
+    }
 }

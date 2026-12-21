@@ -418,6 +418,81 @@ fn compiles_effect_pre_and_root_and_render_effects() {
 }
 
 #[test]
+fn compiles_owner_isolation_context_lifecycle_and_reactive_collections() {
+    let src = r#"
+<script>
+    package demo;
+    import java.util.List;
+
+    ContextKey<String> theme = Context.create("theme");
+    String inherited = Context.get(theme);
+    ReactiveList<String> items = $state(new ReactiveList<>(List.of("a")));
+    int clicks = $state(0);
+
+    onMount(() -> {
+        clicks++;
+        return () -> System.out.println("cleanup " + clicks);
+    });
+
+    Context.set(theme, "dark");
+
+    onDestroy(() -> System.out.println("destroy " + inherited));
+
+    $effect(() -> System.out.println("effect " + clicks));
+
+    void addItem() {
+        items.add("b");
+    }
+</script>
+
+<div>
+    <p>{inherited} {items.size()} {clicks}</p>
+</div>
+"#;
+
+    let out = compile_component("Isolated", src).expect("lifecycle/context script should compile");
+    let java = &out.java_source;
+
+    // Runtime ergonomic imports.
+    assert!(java.contains("import dev.jui.context.Context;"));
+    assert!(java.contains("import dev.jui.context.ContextKey;"));
+    assert!(java.contains("import dev.jui.component.Lifecycle;"));
+    assert!(java.contains("import static dev.jui.component.Lifecycle.onMount;"));
+    assert!(java.contains("import static dev.jui.component.Lifecycle.onDestroy;"));
+    assert!(java.contains("import dev.jui.signal.Owner;"));
+    assert!(java.contains("import dev.jui.signal.ReactiveList;"));
+    assert!(java.contains("import dev.jui.signal.ReactiveMap;"));
+    assert!(java.contains("import dev.jui.signal.ReactiveSet;"));
+
+    // Component mount body wrapped in a dedicated child owner.
+    assert!(java.contains("Owner __owner = Signal.createChildOwner();"), "missing child owner:\n{java}");
+    assert!(java.contains("__owner.runWith(() -> {"), "missing runWith wrapper:\n{java}");
+
+    // Top-level lifecycle/context statements emitted inside mount before markup, in source order.
+    let pos = |needle: &str| {
+        java.find(needle)
+            .unwrap_or_else(|| panic!("missing `{needle}` in:\n{java}"))
+    };
+    let on_mount_pos = pos("onMount(() -> {");
+    let context_set_pos = pos("Context.set(theme, \"dark\");");
+    let on_destroy_pos = pos("onDestroy(() -> System.out.println(\"destroy \" + inherited));");
+    let effect_pos = pos("Signal.effect(() -> System.out.println(\"effect \" + this.clicks.get()));");
+    let markup_pos = pos("Dom.createElement(\"div\")");
+    assert!(
+        on_mount_pos < context_set_pos
+            && context_set_pos < on_destroy_pos
+            && on_destroy_pos < effect_pos
+            && effect_pos < markup_pos,
+        "expected source-order mount statements before markup:\n{java}"
+    );
+
+    // Reactive reads/writes inside lifecycle lambdas are rewritten.
+    assert!(java.contains("this.clicks.update(__v -> __v + 1)"), "missing rewritten onMount update:\n{java}");
+    assert!(java.contains("System.out.println(\"cleanup \" + this.clicks.get())"), "missing rewritten cleanup read:\n{java}");
+    assert!(java.contains("this.items.get().add(\"b\")"), "missing reactive list mutation:\n{java}");
+}
+
+#[test]
 fn reports_line_and_column_on_syntax_errors() {
     let bad_jui = "<div>\n  {#if x\n</div>";
     let err = compile_component("Broken", bad_jui).expect_err("should fail");

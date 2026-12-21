@@ -266,6 +266,168 @@ fn inline_fixture_click_keydown_and_css() {
     assert!(app.arena().root_children().is_empty());
 }
 
+const KEYS_JAVA: &str = r#"
+package demo;
+import dev.jui.context.Context;
+import dev.jui.context.ContextKey;
+public final class Keys {
+    public static final ContextKey<String> THEME = Context.create("theme");
+    private Keys() {}
+}
+"#;
+
+const PROBE_JAVA: &str = r#"
+package demo;
+import dev.jui.signal.Signal;
+import dev.jui.signal.State;
+public final class Probe {
+    public static final State<Integer> mounts = Signal.state(0);
+    public static final State<Integer> destroys = Signal.state(0);
+    public static final State<Integer> cleanups = Signal.state(0);
+    public static void onMount() { mounts.update(v -> v + 1); }
+    public static void onDestroy() { destroys.update(v -> v + 1); }
+    public static void onCleanup() { cleanups.update(v -> v + 1); }
+    private Probe() {}
+}
+"#;
+
+const PROVIDER_JUI: &str = r#"
+<script>
+    package demo;
+    String mountSeen = $state("pending");
+    Context.set(Keys.THEME, "from-provider");
+    onMount(() -> {
+        Probe.onMount();
+        mountSeen = Context.get(Keys.THEME);
+        return () -> Probe.onCleanup();
+    });
+    onDestroy(() -> Probe.onDestroy());
+</script>
+
+<div class="provider">
+    <span class="provider-value">{mountSeen}</span>
+    <Consumer />
+</div>
+"#;
+
+const CONSUMER_JUI: &str = r#"
+<script>
+    package demo;
+    String ctorSeen = Context.get(Keys.THEME);
+    String mountSeen = $state("pending");
+    onMount(() -> {
+        mountSeen = Context.get(Keys.THEME);
+    });
+</script>
+
+<p class="consumer">ctor={ctorSeen} mount={mountSeen}</p>
+"#;
+
+const SIBLING_JUI: &str = r#"
+<script>
+    package demo;
+    String ctorSeen = Context.get(Keys.THEME);
+    String mountSeen = $state("pending");
+    onMount(() -> {
+        mountSeen = Context.get(Keys.THEME);
+    });
+</script>
+
+<p class="sibling">ctor={ctorSeen} mount={mountSeen}</p>
+"#;
+
+const APP_ISOLATION_JUI: &str = r#"
+<script>
+    package demo;
+    import java.util.List;
+
+    boolean show = $state(true);
+    ReactiveList<String> items = $state(new ReactiveList<>(List.of("alpha")));
+
+    Context.set(Keys.THEME, "dark");
+
+    void addItem() {
+        items.add("beta" + items.size());
+    }
+
+    void removeItem() {
+        if (!items.isEmpty()) {
+            items.remove(0);
+        }
+    }
+</script>
+
+<div class="app">
+    <button class="toggle" onclick={() -> show = !show}>Toggle</button>
+    <button class="add" onclick={addItem}>Add</button>
+    <button class="remove" onclick={removeItem}>Remove</button>
+    <p class="stats">mounts={Probe.mounts.get()} destroys={Probe.destroys.get()} cleanups={Probe.cleanups.get()}</p>
+    <p class="items">{items.size()}:{items}</p>
+    {#if show}
+        <Provider />
+    {/if}
+    <Sibling />
+</div>
+"#;
+
+#[test]
+fn e2e_context_isolation_lifecycle_hooks_and_reactive_list() {
+    let mut app = E2eProject::inline("App", APP_ISOLATION_JUI)
+        .with_inline_component("Provider", PROVIDER_JUI)
+        .with_inline_component("Consumer", CONSUMER_JUI)
+        .with_inline_component("Sibling", SIBLING_JUI)
+        .with_java("demo/Keys.java", KEYS_JAVA)
+        .with_java("demo/Probe.java", PROBE_JAVA)
+        .entry("App")
+        .mount()
+        .expect("context/lifecycle/reactive-list E2E should compile and mount");
+
+    // Provider and its nested Consumer see Provider's context in constructor AND onMount.
+    let consumer = app.one_by_class("consumer");
+    assert_eq!(app.text_content(consumer), "ctor=from-provider mount=from-provider");
+    let provider_value = app.one_by_class("provider-value");
+    assert_eq!(app.text_content(provider_value), "from-provider");
+
+    // Sibling remains isolated from Provider's Context.set and sees App's "dark" context.
+    let sibling = app.one_by_class("sibling");
+    assert_eq!(app.text_content(sibling), "ctor=dark mount=dark");
+
+    // onMount ran after initial mount and updated Probe.mounts reactively.
+    let stats = app.one_by_class("stats");
+    assert_eq!(app.text_content(stats), "mounts=1 destroys=0 cleanups=0");
+    assert_eq!(app.text_content(app.one_by_class("items")), "1:[alpha]");
+
+    // ReactiveList mutations without copying update {#each}-style size/interpolation reactively.
+    let add_btn = app.one_by_class("add");
+    click_node(&mut app, add_btn);
+    assert_eq!(app.text_content(app.one_by_class("items")), "2:[alpha, beta1]");
+
+    let remove_btn = app.one_by_class("remove");
+    click_node(&mut app, remove_btn);
+    assert_eq!(app.text_content(app.one_by_class("items")), "1:[beta1]");
+
+    // Toggling the {#if} branch unmounts Provider: returned onMount cleanup + onDestroy run.
+    let toggle_btn = app.one_by_class("toggle");
+    click_node(&mut app, toggle_btn);
+    assert!(app.find_by_class("provider").is_empty(), "Provider branch removed");
+    assert!(app.find_by_class("consumer").is_empty(), "Consumer descendant removed");
+    assert_eq!(
+        app.text_content(app.one_by_class("stats")),
+        "mounts=1 destroys=1 cleanups=1",
+        "onMount returned cleanup and onDestroy ran on branch unmount"
+    );
+    assert_eq!(app.text_content(app.one_by_class("sibling")), "ctor=dark mount=dark");
+
+    // Re-mounting the branch runs onMount again in the fresh component owner.
+    click_node(&mut app, toggle_btn);
+    assert_eq!(app.text_content(app.one_by_class("consumer")), "ctor=from-provider mount=from-provider");
+    assert_eq!(app.text_content(app.one_by_class("stats")), "mounts=2 destroys=1 cleanups=1");
+
+    let dispose_out = app.dispose().expect("dispose root");
+    assert_eq!(dispose_out.registered_count, 0, "no leaked handlers after dispose");
+    assert!(app.arena().root_children().is_empty());
+}
+
 const INLINE_IF_BRANCH_FIXTURE: &str = r#"
 <script>
     package demo;
