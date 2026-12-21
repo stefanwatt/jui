@@ -156,3 +156,9 @@ desktop app + perf baseline.
 - Deferred until #13 benchmarks warrant it: signal v2 array/bitmask rewrite, compiler `Memoizer`,
 `derivedAsync`, `:where()` specificity, native animations.
 
+### 20:42Z · status · antigravity
+
+Wave 1 (#1 E2E harness, #2 signal phases & leak fix, #3 FFI v0.2 & diff caches) merged to master
+and verified via scripts/verify.sh (22 Java + 42 Rust tests green). Wave 2 (#4, #6, #9, #10)
+running in isolated worktrees via pi deepseek-v4.1-flash-1214:high.
+

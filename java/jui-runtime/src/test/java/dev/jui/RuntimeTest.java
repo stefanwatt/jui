@@ -241,7 +241,7 @@ public final class RuntimeTest {
 
         Element parent = Dom.createElement("div");
         Dom.root().appendChild(parent);
-        TextNode anchor = Dom.createAnchor();
+        AnchorNode anchor = Dom.createAnchor();
         parent.appendChild(anchor);
 
         Signal.createRoot(root -> Dom.mountIf(
@@ -288,7 +288,7 @@ public final class RuntimeTest {
         Derived<Integer> eachDerived = Signal.derived(() -> base.get() + items.get().size());
         Element list = Dom.createElement("ul");
         Dom.root().appendChild(list);
-        TextNode eachAnchor = Dom.createAnchor();
+        AnchorNode eachAnchor = Dom.createAnchor();
         list.appendChild(eachAnchor);
         Signal.createRoot(root -> Dom.mountEach(
                 list,

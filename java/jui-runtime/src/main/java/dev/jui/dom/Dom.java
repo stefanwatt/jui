@@ -78,6 +78,7 @@ public final class Dom {
      * Creates a non-text structural anchor node used for {@code #if} and {@code #each}.
      */
     public static AnchorNode createAnchor() {
+        Signal.checkUiThread();
         int id = nextNodeId++;
         commandBuffer.createAnchor(id);
         return new AnchorNode(id);
@@ -95,6 +96,7 @@ public final class Dom {
      * Clears all registered CSS rules on the native host (used by hot reload).
      */
     public static void clearCssRules() {
+        Signal.checkUiThread();
         commandBuffer.clearCssRules();
     }
 
@@ -450,6 +452,7 @@ public final class Dom {
     }
 
     static void emitRemoveAttr(int nodeId, String key) {
+        Signal.checkUiThread();
         commandBuffer.removeAttr(nodeId, key);
     }
 
