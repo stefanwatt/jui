@@ -36,3 +36,12 @@ Cleanly consolidate branch management and eliminate $O(n^2)$ Java DOM sibling lo
 
 - Depends on #3 (`AnchorNode`, `OP_CLEAR_CHILDREN`) and #6 (`#key`, `#each}{:else}`).
 - Keep the design simple and clean—do NOT add transition `pauseEffect`/`resumeEffect` hooks unless transitions are actively being built.
+
+### Implementation (code-review)
+
+- Refactored `dev.jui.dom` to intrusive doubly-linked sibling pointers on `Node` (`parent`, `prevSibling`, `nextSibling`) and `Element` (`firstChild`, `lastChild`); `appendChild`, `insertBefore`, `moveBefore`, `remove`, and `isImmediatelyBefore` are pointer-only `O(1)` updates with no `ArrayList.indexOf`, preserving `Element.markRemovedAndCleanupSubtree()` recursive event/subtree cleanup.
+- Added unified `dev.jui.dom.BranchManager<K>` with stable internal `(startAnchor, endAnchor)` ranges and contiguous `clearRangeContent`/`moveRangeBefore` walks. `Dom.mountIf`, `Dom.mountKey`, and `{#each}{:else}` now use it. `MountRegion` is reduced to root `mountTracked` only (no `collectLiveNodes`). (`mountAwait`/`mountRender` are not present in the runtime yet; they arrive with #11/#8 and can use `BranchManager` directly.)
+- `Dom.mountEach` now stores per-entry `(startAnchor, endAnchor)` ranges and doubly-linked entry order, mounts new entries forward, and reconciles with the forward `matched`/`stashed` run-length heuristic moving the shorter contiguous block. Sole-child empty-list transitions use `OP_CLEAR_CHILDREN` + trailing-anchor recreation; other cases do clean range removal.
+- Tests: `RuntimeTest` 1,000-item reverse/shuffle/insert/delete stress test (zero remounts, exact command counts, native-order replay, handler cleanup), sole-child `CLEAR_CHILDREN` coverage, and `BranchManager` range move/dispose test; Rust E2E 1,000-item `#each` stress verifying exact `jui_gpui::dom::DomArena` order and minimal `INSERT_BEFORE` counts; Rust `DomArena` 1,000-item reorder benchmark.
+- Benchmark (`cargo test --release -p jui-gpui dom_arena_1000_item_reorder_and_benchmark -- --nocapture`): 999 `InsertBefore` commands on a 1,000-child `Vec<u32>` = 378 µs (reverse pass) / 406 µs (restore pass), already sub-millisecond; debug build ~7.6 ms/pass. No Rust-side indexing optimization needed at 1,000 items (`Vec` scan/insert remains `O(n)` per command, acceptable at this scale).
+- Verification: `./scripts/verify.sh` passed with 0 failures (RuntimeTest 34/34; all Rust workspace/compiler/LSP/E2E suites passed).
