@@ -6,6 +6,7 @@
 //! - [`jui_dispatch_main`]
 //! - [`jui_quit`]
 
+pub mod assets;
 pub mod dom;
 pub mod protocol;
 pub mod render;

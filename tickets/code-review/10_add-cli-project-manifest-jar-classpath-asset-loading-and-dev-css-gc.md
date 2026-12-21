@@ -41,3 +41,15 @@ Right now `crates/jui-cli/src/main.rs` shells out to `javac` with only `--runtim
 
 - Depends on #3 (`OP_CLEAR_CSS_RULES`).
 - Unblocks #13 (dogfood desktop app with real Java library dependency + icons/images).
+
+### Implementation (code-review)
+
+- Added shared `jui.toml` manifest parsing + classpath glob expansion + asset-root resolution in `crates/jui-lsp/src/manifest.rs` (used by both CLI and LSP):
+  - `[app]` `name`, `entry`, `width`, `height`, `assets`; `[java]` `classpath` (supports `*`/`?` globs such as `libs/*.jar`).
+  - Optional manifest keeps zero-config `examples/counter` unchanged.
+- CLI (`crates/jui-cli/src/main.rs`): added `--cp <PATH[:PATH...]>` (repeatable, path-separator-delimited, glob-aware) and `--assets <DIR>` to `compile`, `run`, and `dev`; CLI flags extend/override manifest values; classpath passed to `javac`, `java`, and the DevRunner parent classpath; `JUI_ASSETS_DIR` passed to both `run` and `dev`.
+- LSP classpath parity (`crates/jui-lsp`): `diagnostics.rs` background `javac` and `jdtls.rs` `.classpath` now include manifest JAR entries; `analysis.rs` recognizes `jui.toml` project roots.
+- Static assets (`crates/jui-gpui/src/assets.rs`): added `assets_root()`, `resolve_asset_path()`, `resolve_asset_path_with_root()` reading `JUI_ASSETS_DIR`.
+- Dev CSS GC (`DevRunner.java`): `DevSession.reload()` and `mountComponent()` emit `Dom.clearCssRules()` after disposing the old tree and before mounting the new generation; error overlay inline styles are unaffected.
+- Tests: manifest parsing/glob expansion, CLI manifest JAR dev-generation build, zero-config counter compile, LSP jar diagnostics + `.classpath` XML, `resolve_asset_path`, `DomArena` 20-generation CSS rule bound, and 20x `DevSession.reload` `OP_CLEAR_CSS_RULES` ordering/bounded CSS rules.
+- Verification: Java runtime build + `dev.jui.RuntimeTest` = 17 passed, 0 failed; `cargo test --offline` = all workspace suites passed, 0 failed.

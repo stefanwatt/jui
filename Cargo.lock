@@ -2663,6 +2663,7 @@ version = "0.1.0"
 dependencies = [
  "jui-compiler",
  "serde_json",
+ "toml 0.8.23",
  "tree-sitter",
  "tree-sitter-jui",
 ]

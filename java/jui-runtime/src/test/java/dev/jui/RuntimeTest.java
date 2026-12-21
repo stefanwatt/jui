@@ -17,6 +17,7 @@ import dev.jui.signal.Owner;
 import dev.jui.signal.Signal;
 import dev.jui.signal.State;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -50,6 +51,7 @@ public final class RuntimeTest {
         run("testMountEachDuplicateKeys", RuntimeTest::testMountEachDuplicateKeys);
         run("testSlice1CounterAndTodoRowEndToEnd", RuntimeTest::testSlice1CounterAndTodoRowEndToEnd);
         run("testDevSessionHotReloadAndErrorOverlay", RuntimeTest::testDevSessionHotReloadAndErrorOverlay);
+        run("testDevSessionReloadClearsCssRulesAcross20Generations", RuntimeTest::testDevSessionReloadClearsCssRulesAcross20Generations);
 
         System.out.println();
         System.out.println("========================================");
@@ -1493,6 +1495,10 @@ public final class RuntimeTest {
         Dom.flush();
         assertTrue(session.hasError(), "error overlay active");
         assertTrue(sink.commandsOfOpcode(CommandBuffer.OP_CREATE_ELEMENT).size() >= 3, "error banner rendered");
+        assertTrue(
+                sink.commandsOfOpcode(CommandBuffer.OP_SET_ATTR).stream().anyMatch(c -> "style".equals(c.s1())),
+                "error overlay uses inline style attributes (preserved across CSS clear)"
+        );
 
         // Hot-reload v2 component: must remove error overlay AND v1 DOM/effects/listeners cleanly
         sink.clear();
@@ -1528,6 +1534,87 @@ public final class RuntimeTest {
                 .map(DecodedCmd::a1)
                 .toList();
         assertTrue(finalRemoved.contains(v2RootId[0]), "v2 root DOM node removed on disposeAll");
+    }
+
+    private static void testDevSessionReloadClearsCssRulesAcross20Generations() {
+        RecordingSink sink = resetRuntime();
+        ReloadStyleComponent.GENERATION.set(0);
+
+        DevRunner.DevSession session = new DevRunner.DevSession();
+        session.init(Dom.root(), null);
+
+        Path classesDir;
+        try {
+            classesDir = Path.of(
+                    RuntimeTest.class.getProtectionDomain().getCodeSource().getLocation().toURI()
+            );
+        } catch (Exception e) {
+            throw new AssertionError("Could not locate test classes directory: " + e);
+        }
+
+        Map<String, String> activeRules = new HashMap<>();
+        for (int gen = 1; gen <= 20; gen++) {
+            sink.clear();
+            session.reload(classesDir, "dev.jui.RuntimeTest$ReloadStyleComponent");
+            Dom.flush();
+
+            List<DecodedCmd> cmds = sink.allCommands();
+            int removeIdx = -1;
+            int clearIdx = -1;
+            int registerIdx = -1;
+            for (int i = 0; i < cmds.size(); i++) {
+                DecodedCmd cmd = cmds.get(i);
+                byte op = cmd.opcode();
+                if (op == CommandBuffer.OP_REMOVE_NODE && removeIdx < 0) {
+                    removeIdx = i;
+                } else if (op == CommandBuffer.OP_CLEAR_CSS_RULES) {
+                    if (clearIdx < 0) {
+                        clearIdx = i;
+                    }
+                    activeRules.clear();
+                } else if (op == CommandBuffer.OP_REGISTER_CSS_RULE) {
+                    if (registerIdx < 0) {
+                        registerIdx = i;
+                    }
+                    activeRules.put(cmd.s1(), cmd.s2());
+                }
+            }
+
+            assertEquals(1, sink.commandsOfOpcode(CommandBuffer.OP_CLEAR_CSS_RULES).size(),
+                    "gen #" + gen + " emits exactly one CLEAR_CSS_RULES");
+            assertTrue(clearIdx >= 0, "gen #" + gen + " clear index present");
+            if (gen > 1) {
+                assertTrue(removeIdx >= 0 && removeIdx < clearIdx,
+                        "gen #" + gen + " disposes old tree before clearing CSS rules");
+            }
+            assertTrue(registerIdx > clearIdx,
+                    "gen #" + gen + " registers new scoped rules after CLEAR_CSS_RULES");
+            assertEquals(2, activeRules.size(),
+                    "gen #" + gen + " css rule set stays bounded to current generation");
+            assertEquals(gen, session.generation(), "generation counter");
+            assertTrue(!session.hasError(), "gen #" + gen + " mounted without error");
+        }
+
+        assertEquals(20, ReloadStyleComponent.GENERATION.get(), "component mounted 20 times");
+        session.disposeAll();
+        Dom.flush();
+    }
+
+    /** Test component loaded via {@link DevRunner.DevSession#reload} for CSS GC verification. */
+    public static final class ReloadStyleComponent implements Component {
+        static final AtomicInteger GENERATION = new AtomicInteger();
+
+        @Override
+        public void mount(Element parent, Node anchor) {
+            int gen = GENERATION.incrementAndGet();
+            String scope = "jui-h" + gen;
+            Dom.registerCssRule(".card." + scope, "background-color: #181825;");
+            Dom.registerCssRule(".card." + scope + ":hover", "background-color: #313244;");
+            Element root = Dom.createElement("div");
+            root.setClass("card " + scope);
+            root.appendChild(Dom.createText("gen " + gen));
+            parent.insertBefore(root, anchor);
+        }
     }
 
     private static byte[] concat(byte[] a, byte[] b) {

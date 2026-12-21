@@ -159,9 +159,12 @@ public final class DevRunner {
                 return;
             }
 
-            // Swap cleanly: clear any previous error overlay and old component tree.
+            // Swap cleanly: clear any previous error overlay and old component tree,
+            // then drop stale scoped CSS rules before the new generation registers its own.
+            // Error overlay styles are inline attributes and are unaffected.
             clearError();
             disposeApp();
+            Dom.clearCssRules();
 
             this.activeClassLoader = nextLoader;
             this.generation++;
@@ -182,6 +185,7 @@ public final class DevRunner {
             Objects.requireNonNull(component, "component");
             clearError();
             disposeApp();
+            Dom.clearCssRules();
             this.generation++;
             this.appOwner = Dom.mountTracked(hostParent, appAnchor, (p, a) -> component.mount(p, a));
         }

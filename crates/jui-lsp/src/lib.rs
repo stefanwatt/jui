@@ -5,6 +5,7 @@ mod analysis;
 mod diagnostics;
 mod features;
 mod jdtls;
+pub mod manifest;
 mod protocol;
 mod shadow;
 

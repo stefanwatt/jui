@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use crate::analysis::{
     collect_project_files, find_project_root, DocumentState, SiblingComponent,
 };
+use crate::manifest::{join_classpath_with_runtime, load_manifest, resolve_classpath};
 
 /// Computes instant compiler + sibling component prop diagnostics.
 pub fn compute_fast_diagnostics(
@@ -185,6 +186,13 @@ pub fn compute_javac_diagnostics(
     // all plain .java files in the project so cross-package types and Props type-check.
     let project_root = find_project_root(doc.path.as_deref())
         .or_else(|| doc.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)));
+    let project_classpath = project_root
+        .as_deref()
+        .and_then(|root| load_manifest(root).ok().flatten().map(|m| (root, m)))
+        .and_then(|(root, manifest)| {
+            resolve_classpath(root, Some(&manifest), &[]).ok()
+        })
+        .unwrap_or_default();
     if let Some(root) = project_root {
         let (jui_files, plain_java_files) = collect_project_files(&root);
         for p in jui_files {
@@ -219,10 +227,12 @@ pub fn compute_javac_diagnostics(
         java_files.extend(plain_java_files);
     }
 
+    let javac_cp = join_classpath_with_runtime(&runtime_cp, &project_classpath)
+        .unwrap_or_else(|_| runtime_cp.as_os_str().to_os_string());
     let mut cmd = Command::new(&javac);
     cmd.arg("-proc:none")
         .arg("-cp")
-        .arg(&runtime_cp)
+        .arg(&javac_cp)
         .arg("-d")
         .arg(&classes_dir);
     for f in &java_files {
@@ -554,6 +564,80 @@ mod tests {
         let doc_bad = DocumentState::new(path_to_uri(&app_jui), Some(app_jui), app_bad.to_string(), 2);
         let diags_bad = compute_javac_diagnostics(&doc_bad, &open_docs, 2);
         assert!(!diags_bad.is_empty(), "expected javac type error for Task(123)");
+
+        let _ = fs::remove_dir_all(&proj);
+    }
+
+    #[test]
+    fn javac_diagnostics_resolve_jars_from_manifest_classpath_glob() {
+        let runtime_cp = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../java/jui-runtime/build/classes");
+        if !runtime_cp.is_dir() {
+            // Skip if runtime classes haven't been built in this environment.
+            return;
+        }
+
+        let proj = env::temp_dir().join(format!("jui-lsp-jar-diag-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&proj);
+        fs::create_dir_all(proj.join(".git")).unwrap();
+        fs::create_dir_all(proj.join("libs")).unwrap();
+        fs::create_dir_all(proj.join("ext-src/extlib")).unwrap();
+        fs::create_dir_all(proj.join("ext-classes")).unwrap();
+
+        let ext_src = proj.join("ext-src/extlib/Greeter.java");
+        fs::write(
+            &ext_src,
+            "package extlib;\npublic final class Greeter {\n    public static String greet() { return \"hi\"; }\n}\n",
+        )
+        .unwrap();
+        let javac = find_javac_25();
+        let compiled = Command::new(javac)
+            .arg("-d")
+            .arg(proj.join("ext-classes"))
+            .arg(&ext_src)
+            .output();
+        let jar_bin = javac.parent().map(|p| p.join("jar"));
+        let mut have_jar = false;
+        if compiled.as_ref().is_ok_and(|o| o.status.success()) {
+            if let Some(jar_bin) = jar_bin.filter(|p| p.is_file()) {
+                let out = Command::new(jar_bin)
+                    .arg("--create")
+                    .arg("--file")
+                    .arg(proj.join("libs/greeter.jar"))
+                    .arg("-C")
+                    .arg(proj.join("ext-classes"))
+                    .arg(".")
+                    .output();
+                have_jar = out.is_ok_and(|o| o.status.success());
+            }
+        }
+        if !have_jar {
+            let _ = fs::remove_dir_all(&proj);
+            return;
+        }
+
+        fs::write(
+            proj.join("jui.toml"),
+            "[java]\nclasspath = [\"libs/*.jar\"]\n",
+        )
+        .unwrap();
+
+        let app_jui = proj.join("App.jui");
+        let app_src = "<script>\npackage extapp;\nimport extlib.Greeter;\nString msg = $state(Greeter.greet());\n</script>\n<div>{msg}</div>\n";
+        fs::write(&app_jui, app_src).unwrap();
+
+        let doc = DocumentState::new(
+            path_to_uri(&app_jui),
+            Some(app_jui.clone()),
+            app_src.to_string(),
+            1,
+        );
+        let open_docs = HashMap::new();
+        let diags = compute_javac_diagnostics(&doc, &open_docs, 1);
+        assert!(
+            diags.is_empty(),
+            "expected jar import to resolve cleanly, got: {diags:?}"
+        );
 
         let _ = fs::remove_dir_all(&proj);
     }

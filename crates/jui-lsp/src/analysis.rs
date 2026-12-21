@@ -276,15 +276,17 @@ pub fn find_project_root(doc_path: Option<&Path>) -> Option<PathBuf> {
 
     let mut cur = doc_dir.parent();
     while let Some(dir) = cur {
+        let has_manifest = dir.join(crate::manifest::MANIFEST_FILE).is_file();
         if repo_boundary.as_deref() == Some(dir) {
-            if dir_has_jui_or_java(dir) {
+            if dir_has_jui_or_java(dir) || has_manifest {
                 project_root = dir.to_path_buf();
             }
             break;
         }
-        if dir_has_jui_or_java(dir) {
+        if dir_has_jui_or_java(dir) || has_manifest {
             project_root = dir.to_path_buf();
-        } else if repo_boundary.is_none() {
+        }
+        if has_manifest || repo_boundary.is_none() {
             break;
         }
         cur = dir.parent();
