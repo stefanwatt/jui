@@ -104,7 +104,8 @@ public final class Element extends Node {
     }
 
     private boolean isDisabledAttr() {
-        return lastAttrs.containsKey("disabled");
+        String val = lastAttrs.get("disabled");
+        return val != null && !"false".equalsIgnoreCase(val);
     }
 
     public Element onClick(Runnable handler) {

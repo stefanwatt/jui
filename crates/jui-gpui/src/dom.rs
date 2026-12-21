@@ -123,11 +123,13 @@ impl DomArena {
         self.style_resolve_count
     }
 
-    /// Returns `true` if the node is an element carrying a `disabled` attribute.
+    /// Returns `true` if the node is an element carrying a truthy `disabled` attribute
+    /// (present and not `"false"`).
     pub fn is_disabled(&self, node_id: u32) -> bool {
         matches!(
             self.nodes.get(&node_id).map(|n| &n.kind),
-            Some(NodeKind::Element(el)) if el.attrs.contains_key("disabled")
+            Some(NodeKind::Element(el))
+                if el.attrs.get("disabled").is_some_and(|v| !v.eq_ignore_ascii_case("false"))
         )
     }
 
@@ -143,7 +145,7 @@ impl DomArena {
         else {
             return false;
         };
-        if el.attrs.contains_key("disabled") {
+        if el.attrs.get("disabled").is_some_and(|v| !v.eq_ignore_ascii_case("false")) {
             return false;
         }
         if matches!(
@@ -253,7 +255,9 @@ impl DomArena {
                 el.classes.clone(),
                 el.attrs.get("style").cloned(),
                 el.style_dirty,
-                el.attrs.contains_key("disabled"),
+                el.attrs
+                    .get("disabled")
+                    .is_some_and(|v| !v.eq_ignore_ascii_case("false")),
             ),
             _ => return ResolvedStyle::default(),
         };
