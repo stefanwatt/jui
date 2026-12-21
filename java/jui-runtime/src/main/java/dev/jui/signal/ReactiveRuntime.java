@@ -6,7 +6,7 @@ import java.util.PriorityQueue;
 /**
  * Package-private scheduler and tracking context for JUI's fine-grained reactive graph.
  */
-final class ReactiveRuntime {
+public final class ReactiveRuntime {
     private static final int MAX_FLUSH_ITERATIONS = 10_000;
 
     private static ReactiveObserver currentObserver;
@@ -15,15 +15,22 @@ final class ReactiveRuntime {
     private static boolean flushing;
     private static long nextEffectId = 1;
 
-    private static final PriorityQueue<Effect> pendingEffects =
+    private static final PriorityQueue<Effect> pendingRenderEffects =
+            new PriorityQueue<>(Comparator.comparingLong(Effect::id));
+    private static final PriorityQueue<Effect> pendingUserEffects =
             new PriorityQueue<>(Comparator.comparingLong(Effect::id));
 
     private static volatile Runnable postFlushHook;
+    private static volatile Thread uiThread;
 
     private ReactiveRuntime() {}
 
     static ReactiveObserver currentObserver() {
         return currentObserver;
+    }
+
+    static boolean isTracking() {
+        return currentObserver != null;
     }
 
     static ReactiveObserver swapObserver(ReactiveObserver next) {
@@ -62,7 +69,11 @@ final class ReactiveRuntime {
             return;
         }
         if (effect.markPending()) {
-            pendingEffects.add(effect);
+            if (effect.phase() == EffectPhase.RENDER) {
+                pendingRenderEffects.add(effect);
+            } else {
+                pendingUserEffects.add(effect);
+            }
         }
     }
 
@@ -83,20 +94,42 @@ final class ReactiveRuntime {
         if (batchDepth > 0 || flushing) {
             return;
         }
-        if (pendingEffects.isEmpty()) {
+        if (pendingRenderEffects.isEmpty() && pendingUserEffects.isEmpty()) {
             return;
         }
         flushing = true;
         boolean ranAny = false;
+        boolean needDomCommit = true;
         try {
             int iterations = 0;
-            while (!pendingEffects.isEmpty()) {
+            while (!pendingRenderEffects.isEmpty() || !pendingUserEffects.isEmpty()) {
                 if (++iterations > MAX_FLUSH_ITERATIONS) {
-                    pendingEffects.clear();
+                    pendingRenderEffects.clear();
+                    pendingUserEffects.clear();
                     throw new IllegalStateException(
                             "Infinite reactive loop detected (exceeded " + MAX_FLUSH_ITERATIONS + " effect runs)");
                 }
-                Effect effect = pendingEffects.poll();
+                // Render-phase effects always drain before any user effect runs.
+                if (!pendingRenderEffects.isEmpty()) {
+                    Effect effect = pendingRenderEffects.poll();
+                    if (effect == null || effect.isDisposed()) {
+                        continue;
+                    }
+                    if (effect.flush()) {
+                        ranAny = true;
+                        needDomCommit = true;
+                    }
+                    continue;
+                }
+
+                // Commit pending DOM commands (from render effects or prior DOM mutations)
+                // before user effects run, so user effects can observe updated DOM state.
+                if (needDomCommit) {
+                    runPostFlushHook();
+                    needDomCommit = false;
+                }
+
+                Effect effect = pendingUserEffects.poll();
                 if (effect == null || effect.isDisposed()) {
                     continue;
                 }
@@ -108,10 +141,65 @@ final class ReactiveRuntime {
             flushing = false;
         }
         if (ranAny) {
-            Runnable hook = postFlushHook;
-            if (hook != null) {
-                hook.run();
-            }
+            // Flush DOM commands produced by user effects (no-op if nothing was queued).
+            runPostFlushHook();
+        }
+    }
+
+    /**
+     * Forces any pending effects and DOM commands to flush immediately, even inside an active batch.
+     */
+    static void flushSync() {
+        if (flushing) {
+            return;
+        }
+        int savedDepth = batchDepth;
+        batchDepth = 0;
+        try {
+            flushIfNeeded();
+        } finally {
+            batchDepth = savedDepth;
+        }
+        runPostFlushHook();
+    }
+
+    private static void runPostFlushHook() {
+        Runnable hook = postFlushHook;
+        if (hook != null) {
+            hook.run();
+        }
+    }
+
+    /**
+     * Binds UI-thread confinement to the current thread (called by {@code App.run} on the GPUI UI thread).
+     */
+    public static void bindUiThread() {
+        uiThread = Thread.currentThread();
+    }
+
+    /**
+     * Binds UI-thread confinement to a specific thread (useful for tests and custom hosts).
+     */
+    public static void bindUiThread(Thread thread) {
+        uiThread = thread;
+    }
+
+    /**
+     * Clears UI-thread confinement.
+     */
+    public static void unbindUiThread() {
+        uiThread = null;
+    }
+
+    /**
+     * Throws {@link IllegalStateException} if a UI thread has been bound and the current thread is not it.
+     */
+    public static void checkUiThread() {
+        Thread bound = uiThread;
+        if (bound != null && Thread.currentThread() != bound) {
+            throw new IllegalStateException(
+                    "JUI reactive signal and DOM mutations must run on the UI thread; "
+                            + "use App.dispatch(...) to schedule work from background threads");
         }
     }
 
@@ -121,6 +209,8 @@ final class ReactiveRuntime {
         batchDepth = 0;
         flushing = false;
         nextEffectId = 1;
-        pendingEffects.clear();
+        pendingRenderEffects.clear();
+        pendingUserEffects.clear();
+        uiThread = null;
     }
 }

@@ -1,25 +1,47 @@
 package dev.jui.signal;
 
+import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * Reactive side effect that executes immediately, dynamically re-tracks dependencies on every run,
  * cleans up prior subscriptions/cleanups before re-running, and auto-registers with the current {@link Owner}.
  */
 public final class Effect implements ReactiveObserver {
+    /**
+     * Compatibility holder exposing the phase constants under {@code Effect.EffectPhase}.
+     */
+    public static final class EffectPhase {
+        public static final dev.jui.signal.EffectPhase RENDER = dev.jui.signal.EffectPhase.RENDER;
+        public static final dev.jui.signal.EffectPhase USER = dev.jui.signal.EffectPhase.USER;
+
+        private EffectPhase() {}
+    }
+
     private final long id;
+    private final dev.jui.signal.EffectPhase phase;
     private final Runnable fn;
     private final Map<ReactiveSource, Long> dependencies = new LinkedHashMap<>();
     private final Owner runOwner = new Owner(null);
+    private Set<ReactiveSource> touchedDependencies;
 
     private boolean hasRun;
     private boolean pending;
     private boolean disposed;
 
     Effect(Runnable fn) {
+        this(fn, dev.jui.signal.EffectPhase.USER);
+    }
+
+    Effect(Runnable fn, dev.jui.signal.EffectPhase phase) {
+        ReactiveRuntime.checkUiThread();
         this.id = ReactiveRuntime.nextEffectId();
+        this.phase = Objects.requireNonNull(phase, "phase");
         this.fn = Objects.requireNonNull(fn, "fn");
 
         Owner current = ReactiveRuntime.currentOwner();
@@ -30,8 +52,35 @@ public final class Effect implements ReactiveObserver {
         execute();
     }
 
+    Effect(Supplier<Runnable> fn) {
+        this(fn, dev.jui.signal.EffectPhase.USER);
+    }
+
+    Effect(Supplier<Runnable> fn, dev.jui.signal.EffectPhase phase) {
+        this(wrapSupplier(fn), phase);
+    }
+
+    private static Runnable wrapSupplier(Supplier<Runnable> fn) {
+        Objects.requireNonNull(fn, "fn");
+        return () -> {
+            Runnable cleanup = fn.get();
+            if (cleanup != null) {
+                Owner owner = ReactiveRuntime.currentOwner();
+                if (owner != null) {
+                    owner.onCleanup(cleanup);
+                } else {
+                    cleanup.run();
+                }
+            }
+        };
+    }
+
     long id() {
         return id;
+    }
+
+    public dev.jui.signal.EffectPhase phase() {
+        return phase;
     }
 
     boolean isDisposed() {
@@ -67,17 +116,21 @@ public final class Effect implements ReactiveObserver {
         if (disposed) {
             return;
         }
+        ReactiveRuntime.checkUiThread();
         runOwner.clearChildrenAndCleanups();
-        clearDependencies();
 
+        Set<ReactiveSource> touched = new LinkedHashSet<>();
+        this.touchedDependencies = touched;
         ReactiveObserver prevObserver = ReactiveRuntime.swapObserver(this);
         Owner prevOwner = ReactiveRuntime.swapOwner(runOwner);
         try {
             fn.run();
         } finally {
+            this.touchedDependencies = null;
             ReactiveRuntime.swapOwner(prevOwner);
             ReactiveRuntime.swapObserver(prevObserver);
         }
+        pruneUntouchedDependencies(touched);
         hasRun = true;
     }
 
@@ -85,6 +138,9 @@ public final class Effect implements ReactiveObserver {
     public void track(ReactiveSource source) {
         if (disposed) {
             return;
+        }
+        if (touchedDependencies != null) {
+            touchedDependencies.add(source);
         }
         if (!dependencies.containsKey(source)) {
             source.addSubscriber(this);
@@ -106,6 +162,7 @@ public final class Effect implements ReactiveObserver {
      * Permanently stops this effect, removes all signal subscriptions, and runs any registered cleanups.
      */
     public void dispose() {
+        ReactiveRuntime.checkUiThread();
         if (disposed) {
             return;
         }
@@ -124,6 +181,20 @@ public final class Effect implements ReactiveObserver {
             }
         }
         return false;
+    }
+
+    private void pruneUntouchedDependencies(Set<ReactiveSource> touched) {
+        if (dependencies.isEmpty()) {
+            return;
+        }
+        Iterator<Map.Entry<ReactiveSource, Long>> it = dependencies.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<ReactiveSource, Long> entry = it.next();
+            if (!touched.contains(entry.getKey())) {
+                entry.getKey().removeSubscriber(this);
+                it.remove();
+            }
+        }
     }
 
     private void clearDependencies() {

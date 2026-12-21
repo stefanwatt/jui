@@ -5,6 +5,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BiPredicate;
 import java.util.function.UnaryOperator;
 
 /**
@@ -13,10 +14,16 @@ import java.util.function.UnaryOperator;
 public final class State<T> implements ReactiveSource {
     private T value;
     private long version;
+    private final BiPredicate<T, T> equalsFn;
     private final Set<ReactiveObserver> subscribers = new LinkedHashSet<>();
 
     State(T initial) {
+        this(initial, Objects::equals);
+    }
+
+    State(T initial, BiPredicate<T, T> equals) {
         this.value = initial;
+        this.equalsFn = Objects.requireNonNull(equals, "equals");
     }
 
     /**
@@ -28,10 +35,12 @@ public final class State<T> implements ReactiveSource {
     }
 
     /**
-     * Updates the value. If {@code Objects.equals(oldValue, newValue)} is true, no notifications are sent.
+     * Updates the value. If the configured equality predicate considers old and new values equal,
+     * no notifications are sent.
      */
     public void set(T value) {
-        if (Objects.equals(this.value, value)) {
+        ReactiveRuntime.checkUiThread();
+        if (equalsFn.test(this.value, value)) {
             return;
         }
         this.value = value;
@@ -45,6 +54,7 @@ public final class State<T> implements ReactiveSource {
      * @return the resulting value
      */
     public T update(UnaryOperator<T> updater) {
+        ReactiveRuntime.checkUiThread();
         Objects.requireNonNull(updater, "updater");
         T next = updater.apply(this.value);
         set(next);

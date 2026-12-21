@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use jui_compiler::ast::EffectKind;
 use serde_json::{json, Value};
 
 use crate::analysis::{CursorContext, DocumentState, EachVarInfo, SiblingComponent};
@@ -528,7 +529,12 @@ pub fn document_symbols(doc: &DocumentState) -> Value {
     }
     for (idx, e) in doc.script_ir.effects.iter().enumerate() {
         let l = e.line.saturating_sub(1) as u32;
-        symbols.push(doc_symbol(&format!("$effect #{}", idx + 1), "reactive effect", SYM_FUNCTION, l, 0));
+        let rune = match e.kind {
+            EffectKind::Effect => "$effect",
+            EffectKind::Pre => "$effect.pre",
+            EffectKind::Root => "$effect.root",
+        };
+        symbols.push(doc_symbol(&format!("{rune} #{}", idx + 1), "reactive effect", SYM_FUNCTION, l, 0));
     }
     for cls in &doc.style_classes {
         symbols.push(doc_symbol(&cls.selector, "scoped CSS rule", SYM_STRUCT, cls.line, cls.col));
@@ -554,6 +560,18 @@ fn add_rune_completions(items: &mut Vec<Value>) {
         "$effect",
         "\\$effect(() -> {\n\t$1\n});",
         "Register reactive side effect",
+        KIND_FUNCTION,
+    ));
+    items.push(snippet_item(
+        "$effect.pre",
+        "\\$effect.pre(() -> {\n\t$1\n});",
+        "Register render-phase reactive effect (runs before DOM updates flush)",
+        KIND_FUNCTION,
+    ));
+    items.push(snippet_item(
+        "$effect.root",
+        "\\$effect.root(() -> {\n\t$1\n});",
+        "Register detached effect root scope",
         KIND_FUNCTION,
     ));
     items.push(snippet_item(
@@ -602,6 +620,14 @@ fn rune_hover_doc(ident: &str) -> Option<&'static str> {
         "$effect" => Some(
             "**`$effect(() -> { ... })`** — JUI reactive effect rune\n\n\
              Runs on component mount and automatically re-runs whenever any tracked signal read inside changes. Disposed on unmount.",
+        ),
+        "$effect.pre" => Some(
+            "**`$effect.pre(() -> { ... })`** — JUI render-phase effect rune\n\n\
+             Compiles to `Signal.effectPre(...)` and always runs before user effects during DOM updates.",
+        ),
+        "$effect.root" => Some(
+            "**`$effect.root(() -> { ... })`** — JUI detached effect root rune\n\n\
+             Compiles to `Signal.effectRoot(...)` and creates a detached effect scope with an explicit disposal handle.",
         ),
         "$prop" => Some(
             "**`$prop([default])`** — JUI component prop rune\n\n\

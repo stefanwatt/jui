@@ -179,10 +179,18 @@ pub struct PropField {
     pub line: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectKind {
+    Effect,
+    Pre,
+    Root,
+}
+
 #[derive(Debug, Clone)]
 pub struct EffectStmt {
     pub lambda_expr: String,
     pub line: usize,
+    pub kind: EffectKind,
 }
 
 #[derive(Debug, Clone)]

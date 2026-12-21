@@ -28,6 +28,7 @@ public final class App {
      */
     public static void run(String title, int width, int height, Supplier<Component> rootFactory) {
         Objects.requireNonNull(rootFactory, "rootFactory");
+        Signal.bindUiThread();
         Dom.setCommandSink(NativeHost::flushCommands);
 
         try {
@@ -60,6 +61,7 @@ public final class App {
                 owner.dispose();
             }
             DISPATCH_TASKS.clear();
+            Signal.unbindUiThread();
         }
     }
 

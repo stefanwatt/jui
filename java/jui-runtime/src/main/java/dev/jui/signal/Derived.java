@@ -2,6 +2,7 @@ package dev.jui.signal;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -26,7 +27,9 @@ public final class Derived<T> implements ReactiveSource, ReactiveObserver {
     private Status status = Status.DIRTY;
     private boolean initialized;
     private boolean computing;
+    private Set<ReactiveSource> touchedDependencies;
     private T value;
+    private Throwable error;
     private long version;
 
     Derived(Supplier<T> compute) {
@@ -43,6 +46,10 @@ public final class Derived<T> implements ReactiveSource, ReactiveObserver {
         }
         updateIfNeeded();
         ReactiveRuntime.track(this);
+        Throwable failure = error;
+        if (failure != null) {
+            throwUnchecked(failure);
+        }
         return value;
     }
 
@@ -59,10 +66,20 @@ public final class Derived<T> implements ReactiveSource, ReactiveObserver {
     @Override
     public void removeSubscriber(ReactiveObserver observer) {
         subscribers.remove(observer);
+        if (subscribers.isEmpty()) {
+            // This derived is no longer observed by anything: disconnect from upstream sources so
+            // disposed {#if}/{#each} subtrees do not leak subscriptions into ancestor State nodes.
+            clearDependencies();
+            status = Status.DIRTY;
+            error = null;
+        }
     }
 
     @Override
     public void track(ReactiveSource source) {
+        if (touchedDependencies != null) {
+            touchedDependencies.add(source);
+        }
         if (!dependencies.containsKey(source)) {
             source.addSubscriber(this);
         }
@@ -104,22 +121,53 @@ public final class Derived<T> implements ReactiveSource, ReactiveObserver {
     }
 
     private void recompute() {
-        clearDependencies();
+        Set<ReactiveSource> touched = new LinkedHashSet<>();
+        this.touchedDependencies = touched;
         ReactiveObserver prevObserver = ReactiveRuntime.swapObserver(this);
         computing = true;
-        T next;
+        T next = null;
+        Throwable failure = null;
         try {
             next = compute.get();
+        } catch (Throwable t) {
+            failure = t;
         } finally {
             computing = false;
+            this.touchedDependencies = null;
             ReactiveRuntime.swapObserver(prevObserver);
         }
-        if (!initialized || !Objects.equals(this.value, next)) {
+
+        // Keep existing subscriptions alive during recompute (avoiding transient disconnects) and
+        // only remove dependencies that were not read this time.
+        pruneUntouchedDependencies(touched);
+
+        if (failure != null) {
+            // Keep any dependencies tracked before the failure so a future dependency change retries,
+            // and cache the failure while dependencies remain unchanged.
+            this.error = failure;
+            this.version++;
+            this.status = Status.CLEAN;
+            return;
+        }
+
+        boolean hadError = this.error != null;
+        this.error = null;
+        if (!initialized || hadError || !Objects.equals(this.value, next)) {
             this.value = next;
             this.initialized = true;
             this.version++;
         }
         this.status = Status.CLEAN;
+    }
+
+    private static void throwUnchecked(Throwable failure) {
+        if (failure instanceof Error e) {
+            throw e;
+        }
+        if (failure instanceof RuntimeException re) {
+            throw re;
+        }
+        throw new RuntimeException(failure);
     }
 
     private boolean anyDependencyChanged() {
@@ -131,6 +179,20 @@ public final class Derived<T> implements ReactiveSource, ReactiveObserver {
             }
         }
         return false;
+    }
+
+    private void pruneUntouchedDependencies(Set<ReactiveSource> touched) {
+        if (dependencies.isEmpty()) {
+            return;
+        }
+        Iterator<Map.Entry<ReactiveSource, Long>> it = dependencies.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<ReactiveSource, Long> entry = it.next();
+            if (!touched.contains(entry.getKey())) {
+                entry.getKey().removeSubscriber(this);
+                it.remove();
+            }
+        }
     }
 
     private void clearDependencies() {

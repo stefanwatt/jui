@@ -57,6 +57,7 @@ public final class Dom {
      * Creates a new element node with a monotonically increasing {@code u32} ID starting at 1.
      */
     public static Element createElement(String tag) {
+        Signal.checkUiThread();
         Objects.requireNonNull(tag, "tag");
         int id = nextNodeId++;
         commandBuffer.createElement(id, tag);
@@ -67,6 +68,7 @@ public final class Dom {
      * Creates a new text node with the given initial text.
      */
     public static TextNode createText(String text) {
+        Signal.checkUiThread();
         int id = nextNodeId++;
         commandBuffer.createText(id, text);
         return new TextNode(id);
@@ -85,6 +87,7 @@ public final class Dom {
      * Registers a scoped CSS rule with the native style engine.
      */
     public static void registerCssRule(String selector, String declarations) {
+        Signal.checkUiThread();
         commandBuffer.registerCssRule(selector, declarations);
     }
 
@@ -99,6 +102,7 @@ public final class Dom {
      * Flushes all buffered DOM commands to the configured {@link CommandSink} (no-op if empty).
      */
     public static void flush() {
+        Signal.checkUiThread();
         commandBuffer.flushTo(commandSink);
     }
 
@@ -169,7 +173,7 @@ public final class Dom {
         final Owner[] branchOwnerRef = new Owner[1];
         final Boolean[] currentBranchRef = new Boolean[1];
 
-        hostOwner.runWith(() -> Signal.effect(() -> {
+        hostOwner.runWith(() -> Signal.renderEffect(() -> {
             boolean next = Boolean.TRUE.equals(condition.get());
             Boolean prev = currentBranchRef[0];
             if (prev != null && prev.booleanValue() == next) {
@@ -232,7 +236,7 @@ public final class Dom {
             return regions;
         });
 
-        hostOwner.runWith(() -> Signal.effect(() -> {
+        hostOwner.runWith(() -> Signal.renderEffect(() -> {
             Iterable<T> iterable = items.get();
             List<T> nextItems = new ArrayList<>();
             if (iterable != null) {
@@ -323,6 +327,7 @@ public final class Dom {
     // ---- Package-private DOM mutation & emission helpers ----
 
     static void appendChild(Element parent, Node child) {
+        Signal.checkUiThread();
         Objects.requireNonNull(parent, "parent");
         Objects.requireNonNull(child, "child");
         if (child.parent != null) {
@@ -335,6 +340,7 @@ public final class Dom {
     }
 
     static void insertBefore(Element parent, Node child, Node anchor) {
+        Signal.checkUiThread();
         Objects.requireNonNull(parent, "parent");
         Objects.requireNonNull(child, "child");
         if (child == anchor) {
@@ -346,6 +352,7 @@ public final class Dom {
     }
 
     private static void moveBefore(Element parent, Node child, Node anchor) {
+        Signal.checkUiThread();
         if (child == anchor) {
             return;
         }
@@ -423,18 +430,22 @@ public final class Dom {
     }
 
     static void emitRemoveNode(int nodeId) {
+        Signal.checkUiThread();
         commandBuffer.removeNode(nodeId);
     }
 
     static void emitSetText(int nodeId, String text) {
+        Signal.checkUiThread();
         commandBuffer.setText(nodeId, text);
     }
 
     static void emitSetClass(int nodeId, String className) {
+        Signal.checkUiThread();
         commandBuffer.setClass(nodeId, className);
     }
 
     static void emitSetAttr(int nodeId, String key, String value) {
+        Signal.checkUiThread();
         commandBuffer.setAttr(nodeId, key, value);
     }
 
@@ -443,10 +454,12 @@ public final class Dom {
     }
 
     static void emitRegisterEvent(int nodeId, byte eventType, int callbackId) {
+        Signal.checkUiThread();
         commandBuffer.registerEvent(nodeId, eventType, callbackId);
     }
 
     static void emitUnregisterEvent(int nodeId, byte eventType) {
+        Signal.checkUiThread();
         commandBuffer.unregisterEvent(nodeId, eventType);
     }
 

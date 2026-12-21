@@ -37,7 +37,13 @@ public final class RuntimeTest {
         run("testStateAndEqualityCheck", RuntimeTest::testStateAndEqualityCheck);
         run("testDerivedLazyMemoizedAndDiamondGlitchFree", RuntimeTest::testDerivedLazyMemoizedAndDiamondGlitchFree);
         run("testDerivedCycleDetection", RuntimeTest::testDerivedCycleDetection);
+        run("testDerivedDisconnectsFromUpstreamWhenUnobserved", RuntimeTest::testDerivedDisconnectsFromUpstreamWhenUnobserved);
+        run("testDerivedExceptionCachingAndRecovery", RuntimeTest::testDerivedExceptionCachingAndRecovery);
         run("testEffectDynamicDepsCleanupAndDispose", RuntimeTest::testEffectDynamicDepsCleanupAndDispose);
+        run("testEffectCleanupSupplierAndOnCleanup", RuntimeTest::testEffectCleanupSupplierAndOnCleanup);
+        run("testEffectPhaseOrderingAndDomCommitBeforeUserEffects", RuntimeTest::testEffectPhaseOrderingAndDomCommitBeforeUserEffects);
+        run("testEffectRootFlushSyncTrackingAndCustomEquality", RuntimeTest::testEffectRootFlushSyncTrackingAndCustomEquality);
+        run("testUiThreadConfinementAndEventDispatchUntracked", RuntimeTest::testUiThreadConfinementAndEventDispatchUntracked);
         run("testBatchCoalescingAndSingleDomFlush", RuntimeTest::testBatchCoalescingAndSingleDomFlush);
         run("testOwnerHierarchyAndUntracked", RuntimeTest::testOwnerHierarchyAndUntracked);
         run("testCommandBufferExactByteLayoutAllOpcodes", RuntimeTest::testCommandBufferExactByteLayoutAllOpcodes);
@@ -220,6 +226,398 @@ public final class RuntimeTest {
             threw = true;
         }
         assertTrue(threw, "circular Derived must throw IllegalStateException");
+    }
+
+    private static void testDerivedDisconnectsFromUpstreamWhenUnobserved() {
+        resetRuntime();
+
+        State<Integer> base = Signal.state(1);
+        State<Boolean> show = Signal.state(true);
+        AtomicInteger baseComputes = new AtomicInteger();
+        Derived<Integer> doubled = Signal.derived(() -> {
+            baseComputes.incrementAndGet();
+            return base.get() * 2;
+        });
+
+        Element parent = Dom.createElement("div");
+        Dom.root().appendChild(parent);
+        TextNode anchor = Dom.createAnchor();
+        parent.appendChild(anchor);
+
+        Signal.createRoot(root -> Dom.mountIf(
+                parent,
+                anchor,
+                show::get,
+                (p, a) -> {
+                    Element span = Dom.createElement("span");
+                    TextNode text = Dom.createText("");
+                    span.appendChild(text);
+                    Signal.renderEffect(() -> text.setText("d=" + doubled.get()));
+                    p.insertBefore(span, a);
+                },
+                null
+        ));
+        Dom.flush();
+
+        assertEquals(1, baseComputes.get(), "derived computed once while branch mounted");
+        assertEquals(1, subscriberCount(base), "base has the derived as subscriber while mounted");
+
+        // Disposing the {#if} branch must cascade-disconnect Derived from parent State.
+        show.set(false);
+        assertEquals(0, subscriberCount(doubled), "derived has no subscribers after branch disposal");
+        assertEquals(0, subscriberCount(base), "parent State has 0 subscribers after branch disposal");
+
+        // Re-reading a disconnected Derived recomputes cleanly.
+        base.set(2);
+        assertEquals(4, doubled.get(), "disconnected derived recomputes from current base");
+        assertEquals(2, baseComputes.get(), "derived recomputed after reconnection read");
+        assertEquals(1, subscriberCount(base), "upstream resubscribed on direct derived read");
+
+        // Reading inside an active observer subscribes that observer; disposing it releases upstream again.
+        AtomicInteger observed = new AtomicInteger();
+        Effect eff = Signal.effect(() -> observed.set(doubled.get()));
+        assertEquals(4, observed.get(), "effect observes derived");
+        base.set(5);
+        assertEquals(10, observed.get(), "base update propagates through derived");
+        eff.dispose();
+        assertEquals(0, subscriberCount(doubled), "derived detached after effect dispose");
+        assertEquals(0, subscriberCount(base), "parent State has 0 subscribers after effect dispose");
+
+        // {#each} keyed branches reading a Derived also cleanly detach on item removal.
+        State<List<String>> items = Signal.state(List.of("A", "B"));
+        Derived<Integer> eachDerived = Signal.derived(() -> base.get() + items.get().size());
+        Element list = Dom.createElement("ul");
+        Dom.root().appendChild(list);
+        TextNode eachAnchor = Dom.createAnchor();
+        list.appendChild(eachAnchor);
+        Signal.createRoot(root -> Dom.mountEach(
+                list,
+                eachAnchor,
+                items::get,
+                item -> item,
+                (p, a, item, index) -> {
+                    Element li = Dom.createElement("li");
+                    TextNode text = Dom.createText("");
+                    li.appendChild(text);
+                    Signal.renderEffect(() -> text.setText(item.get() + ":" + eachDerived.get()));
+                    p.insertBefore(li, a);
+                }
+        ));
+        Dom.flush();
+        assertEquals(1, subscriberCount(base), "base subscribed by each derived");
+        items.set(List.of());
+        assertEquals(0, subscriberCount(eachDerived), "each derived unsubscribed after all rows removed");
+        assertEquals(0, subscriberCount(base), "base has 0 subscribers after each branch disposal");
+    }
+
+    private static void testDerivedExceptionCachingAndRecovery() {
+        resetRuntime();
+
+        State<Boolean> fail = Signal.state(true);
+        State<Integer> source = Signal.state(10);
+        AtomicInteger computes = new AtomicInteger();
+        Derived<Integer> risky = Signal.derived(() -> {
+            computes.incrementAndGet();
+            if (fail.get()) {
+                throw new IllegalStateException("boom");
+            }
+            return source.get() * 2;
+        });
+
+        IllegalStateException first = assertThrows(IllegalStateException.class, risky::get, "first failure");
+        assertEquals("boom", first.getMessage(), "original exception message preserved");
+        assertEquals(1, computes.get(), "computed once on first failure");
+
+        IllegalStateException second = assertThrows(IllegalStateException.class, risky::get, "cached failure");
+        assertTrue(first == second, "cached exception instance is rethrown consistently");
+        assertEquals(1, computes.get(), "cached failure does not recompute or leave computing=true");
+
+        fail.set(false);
+        assertEquals(20, risky.get(), "derived recovers after dependency changes");
+        assertEquals(2, computes.get(), "recomputed once after recovery");
+        assertEquals(20, risky.get(), "subsequent get is clean");
+        assertEquals(2, computes.get(), "clean derived does not recompute");
+
+        // A second failure mode: failure left computing=false even when thrown during an effect.
+        State<Integer> divisor = Signal.state(0);
+        AtomicInteger attempts = new AtomicInteger();
+        Derived<Integer> ratio = Signal.derived(() -> {
+            attempts.incrementAndGet();
+            return 100 / divisor.get();
+        });
+        assertThrows(ArithmeticException.class, ratio::get, "divide by zero cached");
+        assertThrows(ArithmeticException.class, ratio::get, "divide by zero still cached");
+        assertEquals(1, attempts.get(), "no recompute while cached arithmetic failure");
+        divisor.set(2);
+        assertEquals(50, ratio.get(), "recovers from arithmetic exception");
+        assertEquals(2, attempts.get(), "retried after divisor update");
+    }
+
+    private static void testEffectCleanupSupplierAndOnCleanup() {
+        resetRuntime();
+
+        IllegalStateException outside = assertThrows(
+                IllegalStateException.class,
+                () -> Signal.onCleanup(() -> {}),
+                "onCleanup outside owner"
+        );
+        assertTrue(outside.getMessage().contains("Owner"), "onCleanup error is descriptive: " + outside.getMessage());
+
+        State<Integer> count = Signal.state(0);
+        List<String> log = new ArrayList<>();
+        AtomicInteger runs = new AtomicInteger();
+
+        // Block lambda returning Runnable selects effect(Supplier<Runnable>).
+        Effect eff = Signal.effect(() -> {
+            runs.incrementAndGet();
+            int v = count.get();
+            log.add("run:" + v);
+            Signal.onCleanup(() -> log.add("onCleanup:" + v));
+            return () -> log.add("returnedCleanup:" + v);
+        });
+
+        assertEquals(1, runs.get(), "cleanup effect runs immediately");
+        assertEquals(List.of("run:0"), log, "no cleanup before first re-run");
+
+        count.set(1);
+        assertEquals(2, runs.get(), "cleanup effect re-runs");
+        assertEquals(
+                List.of("run:0", "returnedCleanup:0", "onCleanup:0", "run:1"),
+                log,
+                "both cleanups run before the next re-run (LIFO)"
+        );
+
+        eff.dispose();
+        assertEquals(
+                List.of("run:0", "returnedCleanup:0", "onCleanup:0", "run:1", "returnedCleanup:1", "onCleanup:1"),
+                log,
+                "cleanups run on dispose"
+        );
+        count.set(2);
+        assertEquals(2, runs.get(), "disposed cleanup effect does not re-run");
+
+        // Plain void block lambda still selects effect(Runnable) unambiguously.
+        AtomicInteger plainRuns = new AtomicInteger();
+        Effect plain = Signal.effect(() -> plainRuns.incrementAndGet());
+        assertEquals(1, plainRuns.get(), "void lambda selects Runnable overload");
+        plain.dispose();
+    }
+
+    private static void testEffectPhaseOrderingAndDomCommitBeforeUserEffects() {
+        RecordingSink sink = resetRuntime();
+
+        State<Integer> count = Signal.state(0);
+        TextNode text = Dom.createText("");
+        Dom.root().appendChild(text);
+        Dom.flush();
+        sink.clear();
+
+        List<String> order = new ArrayList<>();
+
+        // Simulates a <script> $effect declared ABOVE markup: its creation ID is lower than
+        // render effects, yet RENDER must flush before USER.
+        Signal.effect(() -> {
+            int c = count.get();
+            order.add("user:" + c + ":" + lastSetText(sink));
+        });
+        Signal.renderEffect(() -> {
+            order.add("render:" + count.get());
+            text.setText("v" + count.get());
+        });
+        Dom.flush();
+        sink.clear();
+        order.clear();
+
+        count.set(1);
+        assertEquals(
+                List.of("render:1", "user:1:v1"),
+                order,
+                "RENDER effect queues+commits DOM before USER effect runs"
+        );
+        List<DecodedCmd> texts = sink.commandsOfOpcode(CommandBuffer.OP_SET_TEXT);
+        assertTrue(!texts.isEmpty(), "render effect emitted SET_TEXT");
+        assertEquals("v1", texts.get(texts.size() - 1).s1(), "latest DOM text is v1");
+
+        // A USER effect writing state that dirties a RENDER effect flushes RENDER before the next USER effect.
+        State<Integer> a = Signal.state(0);
+        State<Integer> b = Signal.state(0);
+        TextNode bText = Dom.createText("");
+        Dom.root().appendChild(bText);
+        Dom.flush();
+        sink.clear();
+        List<String> log = new ArrayList<>();
+
+        Signal.effect(() -> {
+            int v = a.get();
+            if (v > 0) {
+                b.set(v * 10);
+            }
+            log.add("u1:" + v);
+        });
+        Signal.effect(() -> log.add("u2:" + b.get() + ":" + lastSetText(sink)));
+        Signal.renderEffect(() -> bText.setText("b=" + b.get()));
+        Dom.flush();
+        sink.clear();
+        log.clear();
+
+        a.set(1);
+        assertEquals(
+                List.of("u1:1", "u2:10:b=10"),
+                log,
+                "user write dirtying render flushes revisit RENDER before continuing USER"
+        );
+        assertEquals("b=10", lastSetText(sink), "render reset DOM after user write");
+    }
+
+    private static void testEffectRootFlushSyncTrackingAndCustomEquality() {
+        resetRuntime();
+
+        // effectRoot creates detached scope with explicit disposal handle.
+        State<Integer> rootState = Signal.state(0);
+        List<Integer> rootSeen = new ArrayList<>();
+        Runnable disposeRoot = Signal.effectRoot(dispose -> {
+            Signal.effect(() -> rootSeen.add(rootState.get()));
+        });
+        assertEquals(List.of(0), rootSeen, "effect root initial effect ran");
+        rootState.set(1);
+        assertEquals(List.of(0, 1), rootSeen, "effect root tracks updates");
+        disposeRoot.run();
+        rootState.set(2);
+        assertEquals(List.of(0, 1), rootSeen, "effect root disposed cleanly");
+
+        // No-arg lambda overload works too.
+        AtomicInteger noArgRuns = new AtomicInteger();
+        Runnable disposeNoArg = Signal.effectRoot(() -> {
+            Signal.effect(() -> {
+                rootState.get();
+                noArgRuns.incrementAndGet();
+            });
+        });
+        assertEquals(1, noArgRuns.get(), "no-arg effect root ran");
+        disposeNoArg.run();
+        rootState.set(3);
+        assertEquals(1, noArgRuns.get(), "no-arg effect root disposed");
+
+        // flushSync forces pending effects to run inside a batch; flushSync(Runnable) also works.
+        State<Integer> syncState = Signal.state(0);
+        AtomicInteger syncRuns = new AtomicInteger();
+        Signal.effect(() -> {
+            syncState.get();
+            syncRuns.incrementAndGet();
+        });
+        assertEquals(1, syncRuns.get(), "flushSync effect initial run");
+        Signal.batch(() -> {
+            syncState.set(1);
+            assertEquals(1, syncRuns.get(), "batched write defers effect");
+            Signal.flushSync();
+            assertEquals(2, syncRuns.get(), "flushSync forces immediate effect run");
+        });
+        Signal.batch(() -> {
+            Signal.flushSync(() -> syncState.set(2));
+            assertEquals(3, syncRuns.get(), "flushSync(Runnable) flushed before returning");
+        });
+
+        // tracking() reports whether an observer is actively tracking reads.
+        assertTrue(!Signal.tracking(), "outside observers tracking() is false");
+        AtomicInteger trackingRuns = new AtomicInteger();
+        Effect trackingEff = Signal.effect(() -> {
+            assertTrue(Signal.tracking(), "inside effect tracking() is true");
+            Signal.untracked(() -> {
+                assertTrue(!Signal.tracking(), "inside untracked tracking() is false");
+                return null;
+            });
+            trackingRuns.incrementAndGet();
+        });
+        assertEquals(1, trackingRuns.get(), "tracking assertions ran");
+        trackingEff.dispose();
+        assertTrue(!Signal.tracking(), "outside after dispose tracking() is false");
+
+        // Custom equality predicate on state.
+        State<String> ci = Signal.state("Alpha", (x, y) -> x == null ? y == null : x.equalsIgnoreCase(y));
+        AtomicInteger ciRuns = new AtomicInteger();
+        List<String> ciValues = new ArrayList<>();
+        Effect ciEff = Signal.effect(() -> {
+            ciRuns.incrementAndGet();
+            ciValues.add(ci.get());
+        });
+        assertEquals(1, ciRuns.get(), "custom equality effect initial");
+        ci.set("alpha");
+        assertEquals(1, ciRuns.get(), "custom equality suppresses equal-ignoring-case update");
+        ci.set("Beta");
+        assertEquals(2, ciRuns.get(), "custom equality allows non-equal update");
+        assertEquals(List.of("Alpha", "Beta"), ciValues, "observed custom equality values");
+        ciEff.dispose();
+    }
+
+    private static void testUiThreadConfinementAndEventDispatchUntracked() {
+        RecordingSink sink = resetRuntime();
+
+        Signal.bindUiThread();
+        State<Integer> uiState = Signal.state(0);
+        Element uiEl = Dom.createElement("div");
+        TextNode uiText = Dom.createText("ui");
+        uiEl.appendChild(uiText);
+
+        List<String> bgErrors = new ArrayList<>();
+        Thread bg = new Thread(() -> {
+            captureError(bgErrors, "state.set", () -> uiState.set(1));
+            captureError(bgErrors, "effect", () -> Signal.effect(() -> {}));
+            captureError(bgErrors, "text.setText", () -> uiText.setText("bg"));
+            captureError(bgErrors, "createElement", () -> Dom.createElement("span"));
+        }, "jui-bg-test");
+        bg.start();
+        try {
+            bg.join(5000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("interrupted joining background thread", e);
+        }
+        assertTrue(!bg.isAlive(), "background thread finished");
+        assertEquals(4, bgErrors.size(), "all 4 background mutations rejected: " + bgErrors);
+        assertTrue(
+                bgErrors.stream().allMatch(m -> m.contains("App.dispatch(...)")),
+                "errors point to App.dispatch(...): " + bgErrors
+        );
+        assertEquals(0, uiState.get(), "background state mutation did not apply");
+
+        // resetForTesting clears UI-thread confinement so unbound threads are allowed.
+        resetRuntime();
+        State<Integer> unbound = Signal.state(0);
+        Thread bgAllowed = new Thread(() -> unbound.set(7), "jui-bg-unbound");
+        bgAllowed.start();
+        try {
+            bgAllowed.join(5000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("interrupted joining unbound background thread", e);
+        }
+        assertEquals(7, unbound.get(), "unbound background writes allowed");
+
+        // EventRegistry.dispatch executes handlers inside batch + untracked.
+        RecordingSink dispatchSink = resetRuntime();
+        State<Integer> trigger = Signal.state(0);
+        State<Integer> handlerRead = Signal.state(0);
+        AtomicInteger handlerValues = new AtomicInteger(-1);
+        Element btn = Dom.createElement("button");
+        Dom.root().appendChild(btn);
+        int cb = EventRegistry.registerClick(() -> handlerValues.set(handlerRead.get()));
+        AtomicInteger effectRuns = new AtomicInteger();
+        Effect eff = Signal.effect(() -> {
+            effectRuns.incrementAndGet();
+            trigger.get();
+            EventRegistry.dispatch(cb, EventRegistry.EVENT_CLICK, "");
+        });
+        Dom.flush();
+        assertEquals(1, effectRuns.get(), "dispatch effect ran once");
+        assertEquals(0, handlerValues.get(), "handler executed inside dispatch");
+        handlerRead.set(99);
+        assertEquals(1, effectRuns.get(), "handler read was untracked and did not subscribe enclosing effect");
+        assertEquals(0, handlerValues.get(), "handler not re-run by untracked state change");
+        trigger.set(1);
+        assertEquals(2, effectRuns.get(), "tracked trigger still re-runs effect");
+        assertEquals(99, handlerValues.get(), "handler sees updated untracked state on next dispatch");
+        eff.dispose();
+        assertEquals(0, subscriberCount(trigger), "disposed dispatch effect detached from trigger");
     }
 
     private static void testEffectDynamicDepsCleanupAndDispose() {
@@ -1534,6 +1932,45 @@ public final class RuntimeTest {
         byte[] out = Arrays.copyOf(a, a.length + b.length);
         System.arraycopy(b, 0, out, a.length, b.length);
         return out;
+    }
+
+    private static void captureError(List<String> errors, String label, Runnable action) {
+        try {
+            action.run();
+        } catch (Throwable t) {
+            errors.add(label + ":" + t.getClass().getSimpleName() + ":" + t.getMessage());
+        }
+    }
+
+    private static String lastSetText(RecordingSink sink) {
+        List<DecodedCmd> texts = sink.commandsOfOpcode(CommandBuffer.OP_SET_TEXT);
+        return texts.isEmpty() ? null : texts.get(texts.size() - 1).s1();
+    }
+
+    private static int subscriberCount(Object source) {
+        try {
+            java.lang.reflect.Field field = source.getClass().getDeclaredField("subscribers");
+            field.setAccessible(true);
+            return ((java.util.Set<?>) field.get(source)).size();
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError("failed reading subscribers", e);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> T assertThrows(Class<T> type, Runnable action, String msg) {
+        try {
+            action.run();
+        } catch (Throwable t) {
+            if (type.isInstance(t)) {
+                return (T) t;
+            }
+            throw new AssertionError(
+                    msg + " — expected " + type.getSimpleName() + " but got " + t.getClass().getSimpleName() + ": " + t.getMessage(),
+                    t
+            );
+        }
+        throw new AssertionError(msg + " — expected " + type.getSimpleName() + " but nothing was thrown");
     }
 
     private static void assertTrue(boolean cond, String msg) {

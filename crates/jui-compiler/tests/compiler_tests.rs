@@ -342,7 +342,7 @@ fn compiles_dynamic_class_onkeydown_event_handlers_and_component_children() {
     let java = &out.java_source;
 
     assert!(java.contains(&format!(
-        "Signal.effect(() -> __el_1.setClass(String.valueOf(this.active.get() ? \"box active\" : \"box\") + \" {scope}\"));"
+        "Signal.renderEffect(() -> __el_1.setClass(String.valueOf(this.active.get() ? \"box active\" : \"box\") + \" {scope}\"));"
     )));
     assert!(java.contains(".onKeyDown(this::onEnter);"));
     assert!(java.contains(".onClick(handler);"));
@@ -351,6 +351,70 @@ fn compiles_dynamic_class_onkeydown_event_handlers_and_component_children() {
     assert!(java.contains("new Card(new Card.Props()"));
     assert!(java.contains(".title(\"Hello\")"));
     assert!(java.contains(".children((__slot_p_"));
+}
+
+#[test]
+fn compiles_effect_pre_and_root_and_render_effects() {
+    let src = r#"
+<script>
+    int count = $state(0);
+
+    $effect(() -> {
+        System.out.println("user:" + count);
+    });
+
+    $effect.pre(() -> {
+        System.out.println("pre:" + count);
+    });
+
+    $effect.root(() -> {
+        $effect(() -> System.out.println("rooted:" + count));
+    });
+
+    void helper() {
+        $effect.pre(() -> System.out.println("nested pre:" + count));
+        $effect.root((dispose) -> {
+            $effect(() -> System.out.println("nested root:" + count));
+        });
+    }
+</script>
+
+<div class={count > 0 ? "active" : "idle"} title={count}>
+    <span>{count}</span>
+</div>
+"#;
+
+    let out = compile_component("EffectPhases", src).expect("effect phases should compile");
+    let java = &out.java_source;
+
+    // Top-level script effects map to the correct runtime APIs.
+    assert!(java.contains("Signal.effect(() -> {"), "missing user effect:\n{java}");
+    assert!(java.contains("Signal.effectPre(() -> {"), "missing pre effect:\n{java}");
+    assert!(java.contains("Signal.effectRoot(() -> {"), "missing root effect:\n{java}");
+    assert!(java.contains("Signal.effectRoot((dispose) -> {"), "missing consumer root effect:\n{java}");
+    assert!(!java.contains("$effect.pre"), "raw $effect.pre leaked into Java");
+    assert!(!java.contains("$effect.root"), "raw $effect.root leaked into Java");
+
+    // Nested method calls are rewritten too, with tracked state reads inside lambdas.
+    assert!(
+        java.contains("Signal.effectPre(() -> System.out.println(\"nested pre:\" + this.count.get()));"),
+        "nested pre rewrite:\n{java}"
+    );
+    assert!(
+        java.contains("Signal.effect(() -> System.out.println(\"nested root:\" + this.count.get()));"),
+        "nested root inner effect rewrite:\n{java}"
+    );
+
+    // Template interpolations, dynamic attributes, and dynamic classes use RENDER phase.
+    assert_eq!(
+        java.matches("Signal.renderEffect(() -> ").count(),
+        3,
+        "expected 3 render effects (class, title, text):\n{java}"
+    );
+    assert!(java.contains(".setClass(String.valueOf("), "missing dynamic class binding:\n{java}");
+    assert!(java.contains("\"active\" : \"idle\""), "missing dynamic class expression:\n{java}");
+    assert!(java.contains(".setAttr(\"title\", String.valueOf("), "missing dynamic attr binding:\n{java}");
+    assert!(java.contains(".setText(String.valueOf("), "missing interpolation binding:\n{java}");
 }
 
 #[test]

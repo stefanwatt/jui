@@ -166,6 +166,12 @@ pub fn build_shadow_java(component_name: &str, jui_source: &str) -> ShadowDoc {
     builder.push_synthetic_line("    private static <T> T $prop() { return null; }");
     builder.push_synthetic_line("    private static <T> T $prop(T defaultValue) { return defaultValue; }");
     builder.push_synthetic_line("    private static void $effect(Runnable fn) {}");
+    builder.push_synthetic_line("    private static void $effect(java.util.function.Supplier<Runnable> fn) {}");
+    builder.push_synthetic_line("    private static void $effect_pre(Runnable fn) {}");
+    builder.push_synthetic_line("    private static void $effect_pre(java.util.function.Supplier<Runnable> fn) {}");
+    builder.push_synthetic_line("    private static void $effect_root(Runnable fn) {}");
+    builder.push_synthetic_line("    private static void $effect_root(java.util.function.Supplier<Runnable> fn) {}");
+    builder.push_synthetic_line("    private static void $effect_root(java.util.function.Consumer<Runnable> fn) {}");
     builder.push_synthetic_line("}");
 
     ShadowDoc {
@@ -240,10 +246,21 @@ impl ShadowBuilder {
     }
 
     fn push_mapped_line(&mut self, sl: &ScriptLine<'_>, prefix: &str, suffix: &str) {
+        self.push_mapped_line_with_text(sl, sl.text, prefix, suffix);
+    }
+
+    fn push_mapped_line_with_text(
+        &mut self,
+        sl: &ScriptLine<'_>,
+        line_text: &str,
+        prefix: &str,
+        suffix: &str,
+    ) {
         let shadow_col = utf16_len(prefix);
+        // Alias rewrites keep identical char length, so original JUI columns align exactly.
         let len = utf16_len(sl.text);
         self.out.push_str(prefix);
-        self.out.push_str(sl.text);
+        self.out.push_str(line_text);
         self.out.push_str(suffix);
         self.out.push('\n');
         self.spans.push(SpanMap {
@@ -442,7 +459,10 @@ fn emit_script_body(builder: &mut ShadowBuilder, lines: &[ScriptLine<'_>]) {
             ""
         };
 
-        builder.push_mapped_line(sl, prefix, suffix);
+        // `$effect.pre(...)` and `$effect.root(...)` are rewritten to same-length stub method
+        // names so they resolve cleanly in the shadow Java projection without shifting columns.
+        let rewritten = rewrite_effect_rune_aliases(sl.text);
+        builder.push_mapped_line_with_text(sl, &rewritten, prefix, suffix);
     }
 
     // If user is mid-typing an unclosed `$effect(...)`, close the initializer block cleanly.
@@ -451,12 +471,30 @@ fn emit_script_body(builder: &mut ShadowBuilder, lines: &[ScriptLine<'_>]) {
     }
 }
 
+fn rewrite_effect_rune_aliases(line: &str) -> String {
+    line.replace("$effect.pre", "$effect_pre")
+        .replace("$effect.root", "$effect_root")
+}
+
 fn is_effect_call_start(trimmed: &str) -> bool {
     let Some(rest) = trimmed.strip_prefix("$effect") else {
         return false;
     };
     let rest = rest.trim_start();
-    rest.starts_with('(')
+    if rest.starts_with('(') {
+        return true;
+    }
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let after_dot = after_dot.trim_start();
+        for alias in ["pre", "root"] {
+            if let Some(after_alias) = after_dot.strip_prefix(alias) {
+                if after_alias.trim_start().starts_with('(') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Scans a Java line updating `brace_depth`, `in_block_comment`, and `$effect` nesting state,
@@ -1008,6 +1046,59 @@ mod tests {
         );
         assert_eq!(doc.shadow_to_jui(sl8, sc8), Some((8, item_col)));
         assert_eq!(char_at(&doc.java_source, sl8, sc8), Some('i'));
+    }
+
+    #[test]
+    fn maps_effect_pre_and_root_aliases_without_errors() {
+        let src = r#"<script>
+    int count = $state(0);
+    $effect.pre(() -> {
+        System.out.println(count);
+    });
+    $effect.root(() -> {
+        $effect(() -> System.out.println(count));
+    });
+    void helper() {
+        $effect.pre(() -> System.out.println(count));
+    }
+</script>
+<div>{count}</div>
+"#;
+        let doc = build_shadow_java("Phases", src);
+
+        // Shadow stubs exist for all effect rune variants.
+        assert!(doc.java_source.contains("$effect_pre(Runnable fn)"));
+        assert!(doc.java_source.contains("$effect_root(Runnable fn)"));
+        assert!(doc.java_source.contains("$effect_root(java.util.function.Consumer<Runnable> fn)"));
+        assert!(doc.java_source.contains("$effect(java.util.function.Supplier<Runnable> fn)"));
+
+        // Raw dotted runes are rewritten to same-length stub method names.
+        assert!(!doc.java_source.contains("$effect.pre"));
+        assert!(!doc.java_source.contains("$effect.root"));
+
+        // Mapping remains 1:1 including the `{ ` initializer prefix for top-level runes.
+        let (sl_pre, sc_pre) = doc.jui_to_shadow(2, 4).expect("pre rune should map");
+        assert_eq!(slice_at(&doc.java_source, sl_pre, sc_pre, 11), "$effect_pre");
+        assert_eq!(doc.shadow_to_jui(sl_pre, sc_pre), Some((2, 4)));
+        let pre_line = doc.java_source.lines().nth(sl_pre as usize).unwrap();
+        assert!(pre_line.starts_with("{ "));
+        let (sl_pre_close, _) = doc.jui_to_shadow(4, 4).expect("pre rune close should map");
+        let pre_close_line = doc.java_source.lines().nth(sl_pre_close as usize).unwrap();
+        assert!(pre_close_line.ends_with(" }"));
+
+        let (sl_root, sc_root) = doc.jui_to_shadow(5, 4).expect("root rune should map");
+        assert_eq!(slice_at(&doc.java_source, sl_root, sc_root, 12), "$effect_root");
+        assert_eq!(doc.shadow_to_jui(sl_root, sc_root), Some((5, 4)));
+        let root_line = doc.java_source.lines().nth(sl_root as usize).unwrap();
+        assert!(root_line.starts_with("{ "));
+        let (sl_root_close, _) = doc.jui_to_shadow(7, 4).expect("root rune close should map");
+        let root_close_line = doc.java_source.lines().nth(sl_root_close as usize).unwrap();
+        assert!(root_close_line.ends_with(" }"));
+
+        // Nested method rune alias also maps cleanly.
+        let (sl_nested, sc_nested) = doc.jui_to_shadow(9, 8).expect("nested pre rune should map");
+        assert_eq!(slice_at(&doc.java_source, sl_nested, sc_nested, 11), "$effect_pre");
+        assert_eq!(doc.shadow_to_jui(sl_nested, sc_nested), Some((9, 8)));
     }
 
     #[test]
