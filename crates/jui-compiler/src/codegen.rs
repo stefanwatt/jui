@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use crate::ast::{
-    AttrValue, CompileError, EachBlockNode, EffectKind, ElementNode, IfBlockNode, MarkupNode,
-    RewriteEnv, ScriptIr, StyleIr,
+    AttrValue, CompileError, EachBlockNode, EffectKind, ElementNode, IfBlockNode, KeyBlockNode,
+    MarkupNode, RewriteEnv, ScriptIr, StyleIr,
 };
 use crate::script::{is_lambda_or_method_ref, rewrite_expression, rewrite_method};
 
@@ -38,6 +38,8 @@ pub fn generate_java(
         indent: 0,
         next_id: 1,
         used_lambda_params: HashSet::new(),
+        needs_join_classes: false,
+        needs_join_style: false,
     };
     gen.emit_file(markup)?;
     Ok(gen.out)
@@ -52,6 +54,8 @@ struct CodeGenerator<'a> {
     indent: usize,
     next_id: usize,
     used_lambda_params: HashSet<String>,
+    needs_join_classes: bool,
+    needs_join_style: bool,
 }
 
 impl<'a> CodeGenerator<'a> {
@@ -201,9 +205,61 @@ impl<'a> CodeGenerator<'a> {
         self.indent -= 1;
         self.line("}");
 
+        self.emit_runtime_helpers();
+
         self.indent -= 1;
         self.line("}");
         Ok(())
+    }
+
+    fn emit_runtime_helpers(&mut self) {
+        if self.needs_join_classes {
+            self.blank();
+            self.line("private static String __juiJoinClasses(Object... parts) {");
+            self.indent += 1;
+            self.line("java.util.LinkedHashSet<String> out = new java.util.LinkedHashSet<>();");
+            self.line("for (Object part : parts) {");
+            self.indent += 1;
+            self.line("if (part == null) continue;");
+            self.line("String text = String.valueOf(part).trim();");
+            self.line("if (text.isEmpty()) continue;");
+            self.line("for (String token : text.split(\"\\\\s+\")) {");
+            self.indent += 1;
+            self.line("if (!token.isEmpty()) out.add(token);");
+            self.indent -= 1;
+            self.line("}");
+            self.indent -= 1;
+            self.line("}");
+            self.line("return String.join(\" \", out);");
+            self.indent -= 1;
+            self.line("}");
+        }
+        if self.needs_join_style {
+            self.blank();
+            self.line("private static String __juiStyle(Object base, Object... pairs) {");
+            self.indent += 1;
+            self.line("StringBuilder sb = new StringBuilder();");
+            self.line("if (base != null) {");
+            self.indent += 1;
+            self.line("String b = String.valueOf(base).trim();");
+            self.line("while (b.endsWith(\";\")) b = b.substring(0, b.length() - 1).trim();");
+            self.line("if (!b.isEmpty()) sb.append(b);");
+            self.indent -= 1;
+            self.line("}");
+            self.line("for (int i = 0; i + 1 < pairs.length; i += 2) {");
+            self.indent += 1;
+            self.line("Object value = pairs[i + 1];");
+            self.line("if (value == null) continue;");
+            self.line("String s = String.valueOf(value);");
+            self.line("if (s.isEmpty()) continue;");
+            self.line("if (sb.length() > 0) sb.append(\"; \");");
+            self.line("sb.append(pairs[i]).append(\": \").append(s);");
+            self.indent -= 1;
+            self.line("}");
+            self.line("return sb.toString();");
+            self.indent -= 1;
+            self.line("}");
+        }
     }
 
     fn emit_style_registration(&mut self) {
@@ -403,6 +459,9 @@ impl<'a> CodeGenerator<'a> {
             MarkupNode::EachBlock(each_node) => {
                 self.emit_each_block(each_node, parent, anchor, env)?;
             }
+            MarkupNode::KeyBlock(key_node) => {
+                self.emit_key_block(key_node, parent, anchor, env)?;
+            }
         }
         Ok(())
     }
@@ -447,14 +506,47 @@ impl<'a> CodeGenerator<'a> {
             escape_java_string(&el.tag_name)
         ));
 
-        let mut saw_class_attr = false;
         let scope_class = self.style.scope_class.clone();
+
+        let mut base_class: Option<&crate::ast::AttributeNode> = None;
+        let mut class_directives: Vec<(&crate::ast::AttributeNode, String)> = Vec::new();
+        let mut base_style: Option<&crate::ast::AttributeNode> = None;
+        let mut style_directives: Vec<(&crate::ast::AttributeNode, String)> = Vec::new();
+        let mut other_attrs: Vec<&crate::ast::AttributeNode> = Vec::new();
 
         for attr in &el.attributes {
             let lower_name = attr.name.to_ascii_lowercase();
             if lower_name == "class" {
-                saw_class_attr = true;
-                match &attr.value {
+                if base_class.is_none() {
+                    base_class = Some(attr);
+                }
+                continue;
+            }
+            if let Some(name) = attr.name.strip_prefix("class:") {
+                if !name.is_empty() {
+                    class_directives.push((attr, name.to_string()));
+                    continue;
+                }
+            }
+            if lower_name == "style" {
+                if base_style.is_none() {
+                    base_style = Some(attr);
+                }
+                continue;
+            }
+            if let Some(prop) = attr.name.strip_prefix("style:") {
+                if !prop.is_empty() {
+                    style_directives.push((attr, prop.to_string()));
+                    continue;
+                }
+            }
+            other_attrs.push(attr);
+        }
+
+        // ---- Class binding + `class:` directives + scope class ----
+        if class_directives.is_empty() {
+            if let Some(class_attr) = base_class {
+                match &class_attr.value {
                     AttrValue::Static(val) => {
                         let combined = match &scope_class {
                             Some(sc) if !val.trim().is_empty() => format!("{} {sc}", val.trim()),
@@ -488,8 +580,115 @@ impl<'a> CodeGenerator<'a> {
                         }
                     }
                 }
-                continue;
+            } else if let Some(sc) = &scope_class {
+                self.line(&format!("{var}.setClass(\"{}\");", escape_java_string(sc)));
             }
+        } else {
+            self.needs_join_classes = true;
+            let mut args: Vec<String> = Vec::new();
+            match base_class.map(|a| &a.value) {
+                None => args.push("null".to_string()),
+                Some(AttrValue::Static(val)) => {
+                    args.push(format!("\"{}\"", escape_java_string(val)));
+                }
+                Some(AttrValue::BoolTrue) => args.push("null".to_string()),
+                Some(AttrValue::Expr(expr)) => {
+                    args.push(rewrite_expression(expr, env)?);
+                }
+            }
+            match &scope_class {
+                Some(sc) => args.push(format!("\"{}\"", escape_java_string(sc))),
+                None => args.push("null".to_string()),
+            }
+            for (attr, name) in &class_directives {
+                let cond = match &attr.value {
+                    AttrValue::Expr(expr) => rewrite_expression(expr, env)?,
+                    AttrValue::BoolTrue => rewrite_expression(name, env)?,
+                    AttrValue::Static(_) => {
+                        return Err(CompileError::at(
+                            attr.line,
+                            1,
+                            format!("`class:{name}` expects an expression `{{...}}` or shorthand identifier"),
+                        ));
+                    }
+                };
+                args.push(format!(
+                    "({cond}) ? \"{}\" : null",
+                    escape_java_string(name)
+                ));
+            }
+            self.line(&format!(
+                "Signal.renderEffect(() -> {var}.setClass(__juiJoinClasses({})));",
+                args.join(", ")
+            ));
+        }
+
+        // ---- Style binding + `style:` directives ----
+        if style_directives.is_empty() {
+            if let Some(style_attr) = base_style {
+                match &style_attr.value {
+                    AttrValue::BoolTrue => {
+                        self.line(&format!(
+                            "{var}.setAttr(\"style\", \"true\");"
+                        ));
+                    }
+                    AttrValue::Static(val) => {
+                        self.line(&format!(
+                            "{var}.setAttr(\"style\", \"{}\");",
+                            escape_java_string(val)
+                        ));
+                    }
+                    AttrValue::Expr(expr) => {
+                        let rewritten = rewrite_expression(expr, env)?;
+                        self.line(&format!(
+                            "Signal.renderEffect(() -> {var}.setAttr(\"style\", String.valueOf({rewritten})));"
+                        ));
+                    }
+                }
+            }
+        } else {
+            self.needs_join_style = true;
+            let mut args: Vec<String> = Vec::new();
+            match base_style.map(|a| &a.value) {
+                None => args.push("null".to_string()),
+                Some(AttrValue::Static(val)) => {
+                    args.push(format!("\"{}\"", escape_java_string(val)));
+                }
+                Some(AttrValue::BoolTrue) => args.push("null".to_string()),
+                Some(AttrValue::Expr(expr)) => {
+                    args.push(rewrite_expression(expr, env)?);
+                }
+            }
+            for (attr, prop) in &style_directives {
+                let val = match &attr.value {
+                    AttrValue::Expr(expr) => rewrite_expression(expr, env)?,
+                    AttrValue::BoolTrue => rewrite_expression(prop, env)?,
+                    AttrValue::Static(val) => format!("\"{}\"", escape_java_string(val)),
+                };
+                args.push(format!("\"{}\"", escape_java_string(prop)));
+                args.push(format!("({val})"));
+            }
+            self.line("Signal.renderEffect(() -> {");
+            self.indent += 1;
+            self.line(&format!(
+                "String __style_{id} = __juiStyle({});",
+                args.join(", ")
+            ));
+            self.line(&format!("if (__style_{id}.isEmpty()) {{"));
+            self.indent += 1;
+            self.line(&format!("{var}.removeAttr(\"style\");"));
+            self.indent -= 1;
+            self.line("} else {");
+            self.indent += 1;
+            self.line(&format!("{var}.setAttr(\"style\", __style_{id});"));
+            self.indent -= 1;
+            self.line("}");
+            self.indent -= 1;
+            self.line("});");
+        }
+
+        for attr in other_attrs {
+            let lower_name = attr.name.to_ascii_lowercase();
 
             if lower_name == "onclick" {
                 self.emit_click_handler(&var, &attr.value, env)?;
@@ -525,12 +724,6 @@ impl<'a> CodeGenerator<'a> {
                         escape_java_string(&attr.name)
                     ));
                 }
-            }
-        }
-
-        if !saw_class_attr {
-            if let Some(sc) = &scope_class {
-                self.line(&format!("{var}.setClass(\"{}\");", escape_java_string(sc)));
             }
         }
 
@@ -780,9 +973,9 @@ impl<'a> CodeGenerator<'a> {
                         env.plain_renames.remove(&each_node.binding);
                     }
                 }
-                res?
+                Some(res?)
             }
-            None => key_param.clone(),
+            None => None,
         };
 
         let p_var = format!("__p_{id}");
@@ -798,7 +991,10 @@ impl<'a> CodeGenerator<'a> {
         self.line(&format!("{parent},"));
         self.line(&format!("{anchor_var},"));
         self.line(&format!("() -> ({iterable_rewritten}),"));
-        self.line(&format!("({key_param}) -> ({key_expr}),"));
+        match key_expr {
+            Some(expr) => self.line(&format!("({key_param}) -> ({expr}),")),
+            None => self.line("null,"),
+        }
         self.line(&format!(
             "({p_var}, {a_var}, {item_param}, {idx_param}) -> {{"
         ));
@@ -835,6 +1031,49 @@ impl<'a> CodeGenerator<'a> {
         }
         body_res?;
 
+        self.indent -= 1;
+        if let Some(else_body) = &each_node.else_body {
+            self.line("},");
+            let ep_var = format!("__ep_{id}");
+            let ea_var = format!("__ea_{id}");
+            self.line(&format!("({ep_var}, {ea_var}) -> {{"));
+            self.indent += 1;
+            self.emit_markup_list(else_body, &ep_var, Some(&ea_var), env)?;
+            self.indent -= 1;
+            self.line("}");
+        } else {
+            self.line("}");
+        }
+        self.indent -= 1;
+        self.line(");");
+        Ok(())
+    }
+
+    fn emit_key_block(
+        &mut self,
+        key_node: &KeyBlockNode,
+        parent: &str,
+        anchor: Option<&str>,
+        env: &mut RewriteEnv,
+    ) -> Result<(), CompileError> {
+        self.src_comment(key_node.line);
+        let id = self.next_id();
+        let anchor_var = format!("__anchor_{id}");
+        self.line(&format!("AnchorNode {anchor_var} = Dom.createAnchor();"));
+        self.emit_attach(parent, &anchor_var, anchor);
+
+        let key_expr = rewrite_expression(&key_node.expression, env)?;
+        let p_var = format!("__p_{id}");
+        let a_var = format!("__a_{id}");
+
+        self.line("Dom.mountKey(");
+        self.indent += 1;
+        self.line(&format!("{parent},"));
+        self.line(&format!("{anchor_var},"));
+        self.line(&format!("() -> ({key_expr}),"));
+        self.line(&format!("({p_var}, {a_var}) -> {{"));
+        self.indent += 1;
+        self.emit_markup_list(&key_node.body, &p_var, Some(&a_var), env)?;
         self.indent -= 1;
         self.line("}");
         self.indent -= 1;

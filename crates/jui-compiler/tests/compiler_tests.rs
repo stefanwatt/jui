@@ -418,6 +418,67 @@ fn compiles_effect_pre_and_root_and_render_effects() {
 }
 
 #[test]
+fn compiles_class_style_directives_key_block_and_each_else() {
+    let src = r#"
+<script>
+    package demo;
+    import java.util.List;
+    boolean active = $state(false);
+    boolean hovered = $state(true);
+    String color = $state(null);
+    List<String> items = $state(List.of());
+    int entityId = $state(1);
+</script>
+
+<div class="base card" class:active={active} class:hovered>
+    <p style="padding: 4px" style:color={color} style:background-color="red">Text</p>
+    {#key entityId}
+        <span>keyed</span>
+    {/key}
+    {#each items as item, i (item)}
+        <b>{i}: {item}</b>
+    {:else}
+        <em>empty</em>
+    {/each}
+    {#each items as item}
+        <i>{item}</i>
+    {/each}
+</div>
+
+<style>
+    .card { padding: 8px; }
+    .active { color: #fff; }
+</style>
+"#;
+
+    let out = compile_component("Directives", src).expect("should compile");
+    let scope = out.scope_class.as_ref().expect("has style");
+    let java = &out.java_source;
+
+    assert!(java.contains("__juiJoinClasses(Object... parts)"), "missing class helper:\n{java}");
+    assert!(
+        java.contains("Signal.renderEffect(() -> __el_1.setClass(__juiJoinClasses(\"base card\", \""),
+        "missing combined class renderEffect:\n{java}"
+    );
+    assert!(java.contains(&format!("\"{scope}\"")));
+    assert!(java.contains("\"active\" : null"), "missing class:active directive:\n{java}");
+    assert!(java.contains("\"hovered\" : null"), "missing class:hovered shorthand:\n{java}");
+
+    assert!(java.contains("__juiStyle(Object base, Object... pairs)"), "missing style helper:\n{java}");
+    assert!(java.contains("__juiStyle(\"padding: 4px\", "), "missing combined style binding:\n{java}");
+    assert!(java.contains("\"color\", (this.color.get())"), "missing style:color directive:\n{java}");
+    assert!(java.contains("\"background-color\", (\"red\")"), "missing static style directive:\n{java}");
+    assert!(java.contains(".removeAttr(\"style\")"), "empty style removes attr:\n{java}");
+
+    assert!(java.contains("Dom.mountKey("), "missing mountKey:\n{java}");
+    assert!(java.contains("() -> (this.entityId.get()),"), "missing key supplier:\n{java}");
+    assert_eq!(java.matches("Dom.mountEach(").count(), 2, "two each blocks:\n{java}");
+    assert!(java.contains("(__item_") && java.contains(") -> (__item_"), "explicit key lambda present:\n{java}");
+    assert!(java.contains("(__ep_"), "each else lambda present:\n{java}");
+    assert!(java.contains("},"), "else branch separated:\n{java}");
+}
+
+#[test]
 fn reports_line_and_column_on_syntax_errors() {
     let bad_jui = "<div>\n  {#if x\n</div>";
     let err = compile_component("Broken", bad_jui).expect_err("should fail");

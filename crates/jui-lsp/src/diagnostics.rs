@@ -122,6 +122,12 @@ fn validate_component_props(
             }
             MarkupNode::EachBlock(each) => {
                 validate_component_props(&each.body, siblings, out);
+                if let Some(else_body) = &each.else_body {
+                    validate_component_props(else_body, siblings, out);
+                }
+            }
+            MarkupNode::KeyBlock(key_block) => {
+                validate_component_props(&key_block.body, siblings, out);
             }
             _ => {}
         }
@@ -511,6 +517,68 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 mod tests {
     use super::*;
     use crate::protocol::path_to_uri;
+
+    #[test]
+    fn fast_diagnostics_walk_key_blocks_and_each_else_branches() {
+        let proj = env::temp_dir().join(format!("jui-lsp-directive-diag-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&proj);
+        fs::create_dir_all(proj.join(".git")).unwrap();
+
+        let child_path = proj.join("Child.jui");
+        let child_src = "<script>\npackage demo;\nString label = $prop();\n</script>\n<span>{label}</span>\n";
+        fs::write(&child_path, child_src).unwrap();
+
+        let app_path = proj.join("App.jui");
+        let app_src = r#"<script>
+package demo;
+import java.util.List;
+List<String> items = $state(List.of());
+int id = $state(0);
+boolean active = $state(false);
+String color = $state(null);
+</script>
+<div class:active={active} style:color={color}>
+    {#key id}
+        <Child label="key" />
+    {/key}
+    {#each items as item}
+        <Child label={item} />
+    {:else}
+        <Child label="empty" />
+    {/each}
+</div>
+"#;
+        fs::write(&app_path, app_src).unwrap();
+
+        let doc = DocumentState::new(
+            path_to_uri(&app_path),
+            Some(app_path.clone()),
+            app_src.to_string(),
+            1,
+        );
+        let open_docs = HashMap::new();
+        let siblings = crate::analysis::load_sibling_components(&doc, &open_docs);
+        let diags = compute_fast_diagnostics(&doc, &siblings);
+        assert!(diags.is_empty(), "expected zero false diagnostics, got: {diags:?}");
+
+        let bad_src = app_src.replace("<Child label=\"empty\" />", "<Child />");
+        let bad_doc = DocumentState::new(
+            path_to_uri(&app_path),
+            Some(app_path),
+            bad_src,
+            2,
+        );
+        let bad_diags = compute_fast_diagnostics(&bad_doc, &siblings);
+        assert!(
+            bad_diags.iter().any(|d| d["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Missing required prop `label`")),
+            "expected missing prop diagnostic inside each else, got: {bad_diags:?}"
+        );
+
+        let _ = fs::remove_dir_all(&proj);
+    }
 
     #[test]
     fn javac_diagnostics_resolve_plain_java_and_subpackage_jui() {

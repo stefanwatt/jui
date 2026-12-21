@@ -54,6 +54,9 @@ public final class RuntimeTest {
         run("testMountIfFragmentAndNestedSameParent", RuntimeTest::testMountIfFragmentAndNestedSameParent);
         run("testMountEachKeyedReconciliation", RuntimeTest::testMountEachKeyedReconciliation);
         run("testMountEachDuplicateKeys", RuntimeTest::testMountEachDuplicateKeys);
+        run("testMountEachElseBranchToggling", RuntimeTest::testMountEachElseBranchToggling);
+        run("testMountEachDuplicateExplicitKeysStrictMode", RuntimeTest::testMountEachDuplicateExplicitKeysStrictMode);
+        run("testMountKeyRemountsAndDisposesBranch", RuntimeTest::testMountKeyRemountsAndDisposesBranch);
         run("testSlice1CounterAndTodoRowEndToEnd", RuntimeTest::testSlice1CounterAndTodoRowEndToEnd);
         run("testDevSessionHotReloadAndErrorOverlay", RuntimeTest::testDevSessionHotReloadAndErrorOverlay);
 
@@ -1280,6 +1283,162 @@ public final class RuntimeTest {
         items.set(List.of("Milk"));
         assertEquals(1, sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE).size(), "removing one duplicate removes 1 node");
         assertEquals(2, mounted.get(), "remaining duplicate was reused");
+    }
+
+    private static void testMountEachElseBranchToggling() {
+        RecordingSink sink = resetRuntime();
+
+        State<List<String>> items = Signal.state(List.of());
+        Element listEl = Dom.createElement("ul");
+        Dom.root().appendChild(listEl);
+        AnchorNode anchor = Dom.createAnchor();
+        listEl.appendChild(anchor);
+
+        AtomicInteger itemMounts = new AtomicInteger();
+        AtomicInteger elseMounts = new AtomicInteger();
+        List<Integer> elseNodes = new ArrayList<>();
+        List<Integer> itemNodes = new ArrayList<>();
+
+        Signal.createRoot(r -> Dom.mountEach(
+                listEl,
+                anchor,
+                items::get,
+                item -> item,
+                (p, a, item, index) -> {
+                    itemMounts.incrementAndGet();
+                    Element li = Dom.createElement("li");
+                    p.insertBefore(li, a);
+                    itemNodes.add(li.id());
+                },
+                (p, a) -> {
+                    elseMounts.incrementAndGet();
+                    Element empty = Dom.createElement("p");
+                    empty.appendChild(Dom.createText("No items"));
+                    p.insertBefore(empty, a);
+                    elseNodes.add(empty.id());
+                }
+        ));
+        Dom.flush();
+
+        assertEquals(0, itemMounts.get(), "no items mounted when initially empty");
+        assertEquals(1, elseMounts.get(), "else branch mounted once initially");
+        assertEquals(1, elseNodes.size(), "one else node");
+
+        // Empty -> non-empty: else DOM node removed, items mounted.
+        sink.clear();
+        items.set(List.of("A", "B"));
+        assertEquals(2, itemMounts.get(), "two items mounted");
+        assertEquals(1, elseMounts.get(), "else branch not remounted");
+        List<Integer> removed = sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE)
+                .stream().map(DecodedCmd::a1).toList();
+        assertTrue(removed.contains(elseNodes.get(0)), "else DOM node removed when list becomes non-empty");
+        assertEquals(2, itemNodes.size(), "two item nodes recorded");
+
+        // Non-empty -> empty: all item nodes removed, fresh else branch mounted.
+        sink.clear();
+        items.set(List.of());
+        assertEquals(2, elseMounts.get(), "else branch remounted on empty transition");
+        List<Integer> removedItems = sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE)
+                .stream().map(DecodedCmd::a1).toList();
+        assertTrue(removedItems.containsAll(itemNodes), "all item DOM nodes removed");
+        assertEquals(2, elseNodes.size(), "new else node created");
+    }
+
+    private static void testMountEachDuplicateExplicitKeysStrictMode() {
+        String prev = System.getProperty("jui.duplicateKeyMode");
+        System.setProperty("jui.duplicateKeyMode", "error");
+        try {
+            resetRuntime();
+            State<List<String>> items = Signal.state(List.of("dup", "dup"));
+            Element listEl = Dom.createElement("ul");
+            Dom.root().appendChild(listEl);
+            AnchorNode anchor = Dom.createAnchor();
+            listEl.appendChild(anchor);
+            assertThrows(
+                    IllegalStateException.class,
+                    () -> Signal.createRoot(r -> Dom.mountEach(
+                            listEl,
+                            anchor,
+                            items::get,
+                            item -> item,
+                            (p, a, item, index) -> p.insertBefore(Dom.createElement("li"), a)
+                    )),
+                    "duplicate explicit keys must fail loudly in strict mode"
+            );
+        } finally {
+            if (prev == null) {
+                System.clearProperty("jui.duplicateKeyMode");
+            } else {
+                System.setProperty("jui.duplicateKeyMode", prev);
+            }
+        }
+    }
+
+    private static void testMountKeyRemountsAndDisposesBranch() {
+        RecordingSink sink = resetRuntime();
+
+        State<Integer> key = Signal.state(1);
+        State<Integer> tick = Signal.state(0);
+        Element host = Dom.createElement("div");
+        Dom.root().appendChild(host);
+        AnchorNode anchor = Dom.createAnchor();
+        host.appendChild(anchor);
+
+        AtomicInteger mounts = new AtomicInteger();
+        Map<Integer, Integer> nodeByKey = new HashMap<>();
+        List<State<Integer>> innerStates = new ArrayList<>();
+        List<Integer> textByKey = new ArrayList<>();
+
+        Signal.createRoot(r -> Dom.mountKey(
+                host,
+                anchor,
+                () -> {
+                    tick.get();
+                    return key.get();
+                },
+                (p, a) -> {
+                    mounts.incrementAndGet();
+                    Element span = Dom.createElement("span");
+                    span.onClick(() -> {});
+                    TextNode text = Dom.createText("");
+                    span.appendChild(text);
+                    State<Integer> inner = Signal.state(0);
+                    innerStates.add(inner);
+                    Signal.effect(() -> text.setText("k=" + key.get() + ":" + inner.get()));
+                    p.insertBefore(span, a);
+                    nodeByKey.put(key.get(), span.id());
+                    textByKey.add(text.id());
+                }
+        ));
+        Dom.flush();
+
+        assertEquals(1, mounts.get(), "key branch mounted on initial run");
+        assertEquals(1, EventRegistry.registeredCount(), "inner handler registered");
+        int key1Node = nodeByKey.get(1);
+        int key1Text = textByKey.get(0);
+
+        // Re-run effect with same key via unrelated tracked dep -> no remount.
+        sink.clear();
+        tick.set(1);
+        assertEquals(1, mounts.get(), "same key does not remount");
+        assertEquals(0, sink.allCommands().size(), "same key emits no DOM commands");
+
+        // Change key -> previous branch owner disposed, DOM removed, fresh branch mounted.
+        sink.clear();
+        key.set(2);
+        assertEquals(2, mounts.get(), "changed key remounts branch");
+        List<Integer> removed = sink.commandsOfOpcode(CommandBuffer.OP_REMOVE_NODE)
+                .stream().map(DecodedCmd::a1).toList();
+        assertTrue(removed.contains(key1Node), "old keyed branch DOM removed");
+        assertEquals(1, EventRegistry.registeredCount(), "old handler disposed, new one registered");
+        assertTrue(nodeByKey.get(2) != key1Node, "new branch uses a new DOM node");
+
+        // Mutating old branch-local state no longer drives its disposed effect.
+        sink.clear();
+        innerStates.get(0).set(42);
+        assertEquals(0, sink.allCommands().size(), "disposed branch state has no subscribers");
+        assertEquals(2, innerStates.size(), "new branch has its own fresh reactive state");
+        assertTrue(key1Text != textByKey.get(1), "new branch created a new text node");
     }
 
     // =========================================================================

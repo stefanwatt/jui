@@ -2,7 +2,7 @@ use tree_sitter::{Node, Parser};
 
 use crate::ast::{
     AttrValue, AttributeNode, CompileError, EachBlockNode, ElementNode, ElseIfBranch, IfBlockNode,
-    MarkupNode, ParsedDocument, RawBlock,
+    KeyBlockNode, MarkupNode, ParsedDocument, RawBlock,
 };
 
 pub fn parse_jui(source: &str) -> Result<ParsedDocument, CompileError> {
@@ -136,6 +136,7 @@ fn lower_markup_node(node: Node<'_>, source: &str) -> Result<Option<MarkupNode>,
         "element" => Ok(Some(MarkupNode::Element(lower_element(node, source)?))),
         "if_block" => Ok(Some(MarkupNode::IfBlock(lower_if_block(node, source)?))),
         "each_block" => Ok(Some(MarkupNode::EachBlock(lower_each_block(node, source)?))),
+        "key_block" => Ok(Some(MarkupNode::KeyBlock(lower_key_block(node, source)?))),
         "script_element" | "style_element" => {
             let pos = node.start_position();
             Err(CompileError::at(
@@ -328,6 +329,7 @@ fn lower_each_block(node: Node<'_>, source: &str) -> Result<EachBlockNode, Compi
     let mut index = None;
     let mut key = None;
     let mut body = Vec::new();
+    let mut else_body = None;
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
@@ -349,6 +351,16 @@ fn lower_each_block(node: Node<'_>, source: &str) -> Result<EachBlockNode, Compi
                     .map(|n| node_text(n, source).trim().to_string());
             }
             "each_end" => {}
+            "else_clause" => {
+                let mut branch_body = Vec::new();
+                let mut c2 = child.walk();
+                for sub in child.children(&mut c2) {
+                    if let Some(m) = lower_markup_node(sub, source)? {
+                        branch_body.push(m);
+                    }
+                }
+                else_body = Some(branch_body);
+            }
             _ => {
                 if let Some(m) = lower_markup_node(child, source)? {
                     body.push(m);
@@ -362,6 +374,39 @@ fn lower_each_block(node: Node<'_>, source: &str) -> Result<EachBlockNode, Compi
         binding,
         index,
         key,
+        line,
+        body,
+        else_body,
+    })
+}
+
+fn lower_key_block(node: Node<'_>, source: &str) -> Result<KeyBlockNode, CompileError> {
+    let line = node.start_position().row + 1;
+    let mut expression = String::new();
+    let mut body = Vec::new();
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "key_start" => {
+                expression = child
+                    .child_by_field_name("expression")
+                    .map(|n| node_text(n, source).trim().to_string())
+                    .ok_or_else(|| {
+                        CompileError::at(line, 1, "{#key} block missing key expression")
+                    })?;
+            }
+            "key_end" => {}
+            _ => {
+                if let Some(m) = lower_markup_node(child, source)? {
+                    body.push(m);
+                }
+            }
+        }
+    }
+
+    Ok(KeyBlockNode {
+        expression,
         line,
         body,
     })

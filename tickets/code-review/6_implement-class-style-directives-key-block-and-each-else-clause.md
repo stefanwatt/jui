@@ -40,3 +40,11 @@ Add the highest-value template ergonomics missing from v0.1 (`class:`, `style:`,
 ## Notes
 
 - Depends on #1 (E2E harness) and #3 (`removeAttr` / diff caches).
+
+## Implementation summary
+
+- Grammar: added `key_block` (`{#key expr}...{/key}`), optional `else_clause` on `each_block`, directive attribute corpus coverage, regenerated parser, updated highlight query.
+- Compiler/runtime: `class:` and `style:` directives (explicit, static style, shorthand) compile into single reactive render effects with dedupe/trimming and null style omission; added `Dom.mountKey` teardown/remount; added `Dom.mountEach(..., elseBranch)` with else `Owner`/`MountRegion` handling, compiler `null` keyFn for implicit keys, and configurable duplicate explicit-key warning/strict failure (`jui.duplicateKeyMode`, `jui.strictKeys`).
+- LSP: shadow projection/mapping for `class:` (`boolean __cN`), `style:` (`Object __sN`), `{#key}` (`Object __kN` block), and each `{:else}` body; AST walks, diagnostics, cursor contexts, completions, and hover updated with tests.
+- Tests: added grammar corpus tests, compiler tests, RuntimeTest coverage (mountKey, each else, strict duplicate keys), LSP unit tests, and E2E fixtures for class/style directives, key remount/reset, and each else toggling.
+- Verification: `tree-sitter test` 14/14, `cargo test` in `tree-sitter-jui` 4/4, `dev.jui.RuntimeTest` 25/25, `./scripts/verify.sh` exit 0 (all Rust tests/E2E/LSP passed).

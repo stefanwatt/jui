@@ -73,6 +73,7 @@ pub enum MarkupNode {
     },
     IfBlock(IfBlockNode),
     EachBlock(EachBlockNode),
+    KeyBlock(KeyBlockNode),
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +120,14 @@ pub struct EachBlockNode {
     pub binding: String,
     pub index: Option<String>,
     pub key: Option<String>,
+    pub line: usize,
+    pub body: Vec<MarkupNode>,
+    pub else_body: Option<Vec<MarkupNode>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct KeyBlockNode {
+    pub expression: String,
     pub line: usize,
     pub body: Vec<MarkupNode>,
 }

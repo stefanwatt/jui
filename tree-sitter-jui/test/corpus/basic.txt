@@ -432,6 +432,152 @@ Complex each iterables and keys with as keyword disambiguation
     (each_end)))
 
 ==================
+Class and style directive attributes
+==================
+
+<div class="base" class:active={isActive} class:hover>
+    <p style="padding: 4px" style:color={color} style:background-color="red" style:opacity></p>
+</div>
+
+---
+
+(document
+  (element
+    (start_tag
+      name: (tag_name)
+      (attribute
+        name: (attribute_name)
+        value: (quoted_attribute_value
+          (attribute_value)))
+      (attribute
+        name: (attribute_name)
+        value: (expression
+          (raw_expression)))
+      (attribute
+        name: (attribute_name)))
+    (element
+      (start_tag
+        name: (tag_name)
+        (attribute
+          name: (attribute_name)
+          value: (quoted_attribute_value
+            (attribute_value)))
+        (attribute
+          name: (attribute_name)
+          value: (expression
+            (raw_expression)))
+        (attribute
+          name: (attribute_name)
+          value: (quoted_attribute_value
+            (attribute_value)))
+        (attribute
+          name: (attribute_name)))
+      (end_tag
+        name: (tag_name)))
+    (end_tag
+      name: (tag_name))))
+
+==================
+Key block
+==================
+
+{#key currentId}
+    <div class="keyed">
+        {#key item.version()}
+            <span>{item.label()}</span>
+        {/key}
+    </div>
+{/key}
+
+---
+
+(document
+  (key_block
+    (key_start
+      expression: (raw_expression))
+    (element
+      (start_tag
+        name: (tag_name)
+        (attribute
+          name: (attribute_name)
+          value: (quoted_attribute_value
+            (attribute_value))))
+      (key_block
+        (key_start
+          expression: (raw_expression))
+        (element
+          (start_tag
+            name: (tag_name))
+          (interpolation
+            (raw_expression))
+          (end_tag
+            name: (tag_name)))
+        (key_end))
+      (end_tag
+        name: (tag_name)))
+    (key_end)))
+
+==================
+Each block with else clause
+==================
+
+{#each items as item, i (item.id())}
+    <li>{item.name()}</li>
+{:else}
+    <p>No items</p>
+{/each}
+
+{#each things as thing}
+    <span>{thing}</span>
+{:else}
+    <em>Empty</em>
+{/each}
+
+---
+
+(document
+  (each_block
+    (each_start
+      iterable: (raw_expression)
+      binding: (identifier)
+      index: (identifier)
+      key: (raw_expression))
+    (element
+      (start_tag
+        name: (tag_name))
+      (interpolation
+        (raw_expression))
+      (end_tag
+        name: (tag_name)))
+    (else_clause
+      (element
+        (start_tag
+          name: (tag_name))
+        (text)
+        (end_tag
+          name: (tag_name))))
+    (each_end))
+  (each_block
+    (each_start
+      iterable: (raw_expression)
+      binding: (identifier))
+    (element
+      (start_tag
+        name: (tag_name))
+      (interpolation
+        (raw_expression))
+      (end_tag
+        name: (tag_name)))
+    (else_clause
+      (element
+        (start_tag
+          name: (tag_name))
+        (text)
+        (end_tag
+          name: (tag_name))))
+    (each_end)))
+
+==================
 Nested control flow blocks
 ==================
 

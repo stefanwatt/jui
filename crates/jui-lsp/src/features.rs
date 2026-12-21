@@ -164,7 +164,18 @@ pub fn completions(
                 "Keyed reactive list reconciliation block",
                 KIND_SNIPPET,
             ));
-            items.push(snippet_item(":else", ":else}", "Else branch for {#if}", KIND_KEYWORD));
+            items.push(snippet_item(
+                "#key",
+                "#key ${1:value}\n\t$2\n{/key}",
+                "Reactive key block (remounts when key changes)",
+                KIND_SNIPPET,
+            ));
+            items.push(snippet_item(
+                ":else",
+                ":else}",
+                "Else branch for {#if} or {#each}",
+                KIND_KEYWORD,
+            ));
             items.push(snippet_item(
                 ":else if",
                 ":else if ${1:condition}}",
@@ -207,7 +218,20 @@ pub fn completions(
             }
         }
         CursorContext::InAttributeName { tag_name } => {
-            if let Some(sib) = siblings.iter().find(|s| s.name == *tag_name) {
+            let clamped = offset.min(doc.text.len());
+            let line_start = doc.text[..clamped]
+                .rfind('\n')
+                .map(|p| p + 1)
+                .unwrap_or(0);
+            let before = &doc.text[line_start..clamped];
+            let current_token = before.rsplit(char::is_whitespace).next().unwrap_or("");
+            if current_token.starts_with("style:") {
+                for (prop, desc) in CSS_PROPERTIES {
+                    items.push(plain_item(prop, desc, KIND_PROPERTY));
+                }
+            } else if current_token.starts_with("class:") {
+                add_component_symbol_completions(doc, &mut items);
+            } else if let Some(sib) = siblings.iter().find(|s| s.name == *tag_name) {
                 for p in &sib.props {
                     let req = if p.default_expr.is_some() { "optional" } else { "required" };
                     let detail = format!("$prop ({req}): {}", p.java_type);
@@ -218,6 +242,18 @@ pub fn completions(
                 for (name, snippet, desc, kind) in BUILTIN_ATTRS {
                     items.push(snippet_item(name, snippet, desc, *kind));
                 }
+                items.push(snippet_item(
+                    "class:active",
+                    "class:$1={$2}",
+                    "Conditional class directive (`class:name={cond}` or shorthand `class:name`)",
+                    KIND_PROPERTY,
+                ));
+                items.push(snippet_item(
+                    "style:color",
+                    "style:$1={$2}",
+                    "Reactive inline style directive",
+                    KIND_PROPERTY,
+                ));
             }
         }
         CursorContext::InClassValue => {
@@ -254,6 +290,12 @@ pub fn completions(
                 "{#each}",
                 "{#each ${1:items} as ${2:item}, ${3:i} (${4:item})}\n\t$5\n{/each}",
                 "Keyed reactive list block",
+                KIND_SNIPPET,
+            ));
+            items.push(snippet_item(
+                "{#key}",
+                "{#key ${1:value}}\n\t$2\n{/key}",
+                "Reactive key block (remounts when key changes)",
                 KIND_SNIPPET,
             ));
         }
@@ -311,6 +353,20 @@ pub fn hover(
 
     if let CursorContext::InAttributeName { tag_name } = &ctx {
         if let Some((word, _, _)) = word_at_offset(&doc.text, offset) {
+            let directive_attr = doc
+                .text
+                .get(..offset.min(doc.text.len()))
+                .and_then(|before| before.rsplit(char::is_whitespace).next())
+                .unwrap_or("");
+            if let Some(prop) = directive_attr.strip_prefix("style:") {
+                let prop_name = prop.split('=').next().unwrap_or(prop).trim();
+                if let Some((_, desc)) = CSS_PROPERTIES.iter().find(|(p, _)| *p == prop_name) {
+                    return markdown_hover(&format!(
+                        "**Style directive `style:{}`**\n\n{}",
+                        prop_name, desc
+                    ));
+                }
+            }
             if let Some(sib) = siblings.iter().find(|s| s.name == *tag_name) {
                 if let Some(prop) = sib.props.iter().find(|p| p.name == word) {
                     let default_info = match &prop.default_expr {
@@ -330,6 +386,15 @@ pub fn hover(
             }
             if let Some((_, _, desc, _)) = BUILTIN_ATTRS.iter().find(|(a, _, _, _)| *a == word) {
                 return markdown_hover(&format!("**Attribute `{word}`**\n\n{desc}"));
+            }
+            if directive_attr.starts_with("class:") {
+                let cond = directive_attr.strip_prefix("class:").unwrap_or("");
+                let cond = cond.split('=').next().unwrap_or(cond).trim();
+                if !cond.is_empty() {
+                    return markdown_hover(&format!(
+                        "**Class directive `class:{cond}`**\n\nAdds `{cond}` to the element class list when `{cond}` is truthy."
+                    ));
+                }
             }
         }
     }
@@ -704,4 +769,118 @@ fn doc_symbol(name: &str, detail: &str, kind: u32, line: u32, col: u32) -> Value
         "range": range,
         "selectionRange": range,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::DocumentState;
+    use crate::protocol::byte_offset_to_position;
+
+    fn doc_for(name: &str, src: &str) -> DocumentState {
+        DocumentState::new(format!("file:///tmp/{name}.jui"), None, src.to_string(), 1)
+    }
+
+    fn pos_at(src: &str, byte: usize) -> (u32, u32) {
+        byte_offset_to_position(src, byte)
+    }
+
+    fn labels(result: &Value) -> Vec<String> {
+        result["items"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|i| i["label"].as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn completions_include_directives_for_block_block_else_and_attr_directives() {
+        let block_src = "<div>\n  {#\n</div>";
+        let block_doc = doc_for("BlockDirective", block_src);
+        let (line, ch) = pos_at(block_src, block_src.find("{#").unwrap() + 2);
+        let block_labels = labels(&completions(&block_doc, &[], None, None, line, ch));
+        assert!(block_labels.iter().any(|l| l == "#key"), "{block_labels:?}");
+        assert!(block_labels.iter().any(|l| l == ":else"), "{block_labels:?}");
+
+        let style_src = "<div>\n  <p style:\n</div>";
+        let style_doc = doc_for("StyleDirective", style_src);
+        let (line, ch) = pos_at(style_src, style_src.find("style:").unwrap() + "style:".len());
+        let style_labels = labels(&completions(&style_doc, &[], None, None, line, ch));
+        assert!(style_labels.iter().any(|l| l == "color"), "{style_labels:?}");
+        assert!(style_labels.iter().any(|l| l == "background-color"), "{style_labels:?}");
+
+        let class_src = "<script>\n    boolean active = $state(false);\n</script>\n<div class:\n</div>";
+        let class_doc = doc_for("ClassDirective", class_src);
+        let (line, ch) = pos_at(class_src, class_src.find("class:").unwrap() + "class:".len());
+        let class_labels = labels(&completions(&class_doc, &[], None, None, line, ch));
+        assert!(class_labels.iter().any(|l| l == "active"), "{class_labels:?}");
+    }
+
+    #[test]
+    fn completions_and_hover_work_inside_key_and_each_else() {
+        let src = r##"<script>
+    package demo;
+    import java.util.List;
+    boolean active = $state(false);
+    boolean hovered = $state(false);
+    String color = $state("#fff");
+    List<String> items = $state(List.of());
+</script>
+<div class:active={active} class:hovered style:color={color}>
+    {#key active}
+        <span>{active}</span>
+    {/key}
+    {#key active}
+        <span>keyed</span>
+    {/key}
+    {#each items as item, i (item)}
+        <span>{item}</span>
+    {:else}
+        <span>{color}</span>
+    {/each}
+</div>
+"##;
+        let doc = doc_for("DirectiveFeatures", src);
+
+        // `{:else` inside each offers block directive completion.
+        let else_off = src.find("{:else}").unwrap() + 2;
+        let (line, ch) = pos_at(src, else_off);
+        let else_labels = labels(&completions(&doc, &[], None, None, line, ch));
+        assert!(else_labels.iter().any(|l| l == ":else"), "{else_labels:?}");
+
+        // `{#key` expression completions include script state.
+        let key_off = src.find("{#key active}").unwrap() + "{#key ".len() + 2;
+        let (line, ch) = pos_at(src, key_off);
+        let key_labels = labels(&completions(&doc, &[], None, None, line, ch));
+        assert!(key_labels.iter().any(|l| l == "active"), "{key_labels:?}");
+
+        // Hover on identifiers inside class:, style:, {#key}, and each {:else} resolves state.
+        let class_expr_off = src.find("class:active={active}").unwrap() + "class:active={".len() + 2;
+        let (line, ch) = pos_at(src, class_expr_off);
+        let class_hover = hover(&doc, &[], None, None, line, ch);
+        let class_md = class_hover["contents"]["value"].as_str().unwrap_or("");
+        assert!(class_md.contains("$state") && class_md.contains("State<Boolean>"), "{class_md}");
+
+        let style_expr_off = src.find("style:color={color}").unwrap() + "style:color={".len() + 2;
+        let (line, ch) = pos_at(src, style_expr_off);
+        let style_hover = hover(&doc, &[], None, None, line, ch);
+        let style_md = style_hover["contents"]["value"].as_str().unwrap_or("");
+        assert!(style_md.contains("$state") && style_md.contains("State<String>"), "{style_md}");
+
+        let key_hover_off = src.find("{#key active}").unwrap() + "{#key ".len() + 2;
+        let (line, ch) = pos_at(src, key_hover_off);
+        let key_hover = hover(&doc, &[], None, None, line, ch);
+        let key_md = key_hover["contents"]["value"].as_str().unwrap_or("");
+        assert!(key_md.contains("$state") && key_md.contains("State<Boolean>"), "{key_md}");
+
+        let else_expr_off = src.find("<span>{color}</span>").unwrap() + "<span>{".len() + 2;
+        let (line, ch) = pos_at(src, else_expr_off);
+        let else_hover = hover(&doc, &[], None, None, line, ch);
+        let else_md = else_hover["contents"]["value"].as_str().unwrap_or("");
+        assert!(else_md.contains("$state") && else_md.contains("State<String>"), "{else_md}");
+    }
 }

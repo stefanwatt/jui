@@ -59,6 +59,10 @@
           "named": true
         },
         {
+          "type": "key_block",
+          "named": true
+        },
+        {
           "type": "script_element",
           "named": true
         },
@@ -102,11 +106,19 @@
           "named": true
         },
         {
+          "type": "else_clause",
+          "named": true
+        },
+        {
           "type": "if_block",
           "named": true
         },
         {
           "type": "interpolation",
+          "named": true
+        },
+        {
+          "type": "key_block",
           "named": true
         },
         {
@@ -208,6 +220,10 @@
           "named": true
         },
         {
+          "type": "key_block",
+          "named": true
+        },
+        {
           "type": "script_element",
           "named": true
         },
@@ -256,6 +272,10 @@
         },
         {
           "type": "interpolation",
+          "named": true
+        },
+        {
+          "type": "key_block",
           "named": true
         },
         {
@@ -310,6 +330,10 @@
         },
         {
           "type": "interpolation",
+          "named": true
+        },
+        {
+          "type": "key_block",
           "named": true
         },
         {
@@ -403,6 +427,10 @@
           "named": true
         },
         {
+          "type": "key_block",
+          "named": true
+        },
+        {
           "type": "script_element",
           "named": true
         },
@@ -451,6 +479,82 @@
           "named": true
         }
       ]
+    }
+  },
+  {
+    "type": "key_block",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "comment",
+          "named": true
+        },
+        {
+          "type": "each_block",
+          "named": true
+        },
+        {
+          "type": "element",
+          "named": true
+        },
+        {
+          "type": "if_block",
+          "named": true
+        },
+        {
+          "type": "interpolation",
+          "named": true
+        },
+        {
+          "type": "key_block",
+          "named": true
+        },
+        {
+          "type": "key_end",
+          "named": true
+        },
+        {
+          "type": "key_start",
+          "named": true
+        },
+        {
+          "type": "script_element",
+          "named": true
+        },
+        {
+          "type": "style_element",
+          "named": true
+        },
+        {
+          "type": "text",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "key_end",
+    "named": true,
+    "fields": {}
+  },
+  {
+    "type": "key_start",
+    "named": true,
+    "fields": {
+      "expression": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "raw_expression",
+            "named": true
+          }
+        ]
+      }
     }
   },
   {
@@ -676,11 +780,19 @@
     "named": false
   },
   {
+    "type": "{#key",
+    "named": false
+  },
+  {
     "type": "{/each",
     "named": false
   },
   {
     "type": "{/if",
+    "named": false
+  },
+  {
+    "type": "{/key",
     "named": false
   },
   {

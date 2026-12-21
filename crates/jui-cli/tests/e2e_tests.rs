@@ -280,6 +280,190 @@ const INLINE_IF_BRANCH_FIXTURE: &str = r#"
 </div>
 "#;
 
+const INLINE_DIRECTIVES_FIXTURE: &str = r##"
+<script>
+    package demo;
+    boolean active = $state(false);
+    boolean highlighted = $state(false);
+    String color = $state(null);
+</script>
+
+<div class="base card" class:active={active} class:highlighted>
+    <button class="toggle-active" onclick={() -> active = !active}>Toggle active</button>
+    <button class="toggle-highlight" onclick={() -> highlighted = !highlighted}>Toggle highlight</button>
+    <button class="toggle-color" onclick={() -> color = (color == null ? "#fff" : null)}>Toggle color</button>
+    <p class="styled" style="padding: 4px" style:color={color} style:background-color="red">Styled</p>
+</div>
+
+<style>
+    .card { padding: 8px; }
+    .active { color: #fff; }
+</style>
+"##;
+
+#[test]
+fn inline_fixture_class_and_style_directives() {
+    let mut app = mount_inline("Directives", INLINE_DIRECTIVES_FIXTURE).expect("mount directives fixture");
+    let scope = app.scope_class("Directives").expect("scoped style").to_string();
+
+    let base = app.one_by_class("base");
+    let initial_classes = app.classes(base).to_vec();
+    assert!(initial_classes.iter().any(|c| c == "base"), "{initial_classes:?}");
+    assert!(initial_classes.iter().any(|c| c == "card"), "{initial_classes:?}");
+    assert!(initial_classes.iter().any(|c| c == &scope), "{initial_classes:?}");
+    assert!(!initial_classes.iter().any(|c| c == "active"), "{initial_classes:?}");
+    assert!(!initial_classes.iter().any(|c| c == "highlighted"), "{initial_classes:?}");
+    assert_eq!(initial_classes.iter().filter(|c| *c == &scope).count(), 1, "no duplicate scope class");
+
+    let styled = app.one_by_class("styled");
+    assert_eq!(app.attr(styled, "style"), Some("padding: 4px; background-color: red"));
+
+    let toggle_active = app.one_by_class("toggle-active");
+    click_node(&mut app, toggle_active);
+    let classes_after_active = app.classes(base).to_vec();
+    assert!(classes_after_active.iter().any(|c| c == "active"), "{classes_after_active:?}");
+    assert_eq!(classes_after_active.iter().filter(|c| *c == &scope).count(), 1);
+
+    let toggle_highlight = app.one_by_class("toggle-highlight");
+    click_node(&mut app, toggle_highlight);
+    let classes_after_highlight = app.classes(base).to_vec();
+    assert!(classes_after_highlight.iter().any(|c| c == "highlighted"), "{classes_after_highlight:?}");
+    assert!(classes_after_highlight.iter().any(|c| c == "active"), "{classes_after_highlight:?}");
+
+    let toggle_color = app.one_by_class("toggle-color");
+    click_node(&mut app, toggle_color);
+    assert_eq!(
+        app.attr(styled, "style"),
+        Some("padding: 4px; color: #fff; background-color: red")
+    );
+    let out = click_node(&mut app, toggle_color);
+    assert_eq!(
+        app.attr(styled, "style"),
+        Some("padding: 4px; background-color: red"),
+        "null style directive value is omitted"
+    );
+    assert!(
+        out.commands.iter().any(|c| matches!(c, DomCommand::SetAttr { key, .. } if key == "style")),
+        "style updates via SET_ATTR"
+    );
+
+    app.dispose().expect("dispose");
+    assert_eq!(app.registered_count(), 0);
+    assert!(app.arena().root_children().is_empty());
+}
+
+const INLINE_KEY_CHILD: &str = r#"
+<script>
+    package demo;
+    int n = $state(0);
+</script>
+<button class="child-btn" onclick={() -> n++}>{n}</button>
+"#;
+
+const INLINE_KEY_PARENT: &str = r#"
+<script>
+    package demo;
+    int id = $state(1);
+</script>
+<div class="key-host">
+    <button class="next-key" onclick={() -> id++}>Next</button>
+    {#key id}
+        <KeyChild />
+    {/key}
+</div>
+"#;
+
+#[test]
+fn inline_fixture_key_block_remounts_and_resets_inner_state() {
+    let mut app = E2eProject::inline("KeyParent", INLINE_KEY_PARENT)
+        .with_inline_component("KeyChild", INLINE_KEY_CHILD)
+        .entry("KeyParent")
+        .mount()
+        .expect("mount key fixture");
+
+    let initial_child = app.one_by_class("child-btn");
+    assert_eq!(app.text_content(initial_child), "0");
+    assert_eq!(app.registered_count(), 2, "parent + child handlers");
+
+    let out_inner = click_node(&mut app, initial_child);
+    assert_eq!(app.text_content(initial_child), "1");
+    assert_eq!(out_inner.registered_count, 2);
+
+    let next = app.one_by_class("next-key");
+    let out_next = click_node(&mut app, next);
+    let new_child = app.one_by_class("child-btn");
+    assert_ne!(new_child, initial_child, "key change creates a new child DOM subtree");
+    assert_eq!(app.text_content(new_child), "0", "child internal state reset on remount");
+    assert_eq!(out_next.registered_count, 2, "old child handler disposed before new mount");
+    assert!(
+        out_next.commands.iter().any(|c| matches!(c, DomCommand::RemoveNode { .. })),
+        "old keyed branch DOM removed"
+    );
+    assert!(!app.all_node_ids().contains(&initial_child), "old child node gone");
+
+    click_node(&mut app, new_child);
+    assert_eq!(app.text_content(new_child), "1");
+
+    app.dispose().expect("dispose");
+    assert_eq!(app.registered_count(), 0);
+    assert!(app.arena().root_children().is_empty());
+}
+
+const INLINE_EACH_ELSE_FIXTURE: &str = r#"
+<script>
+    package demo;
+    import java.util.List;
+    List<String> items = $state(List.of());
+    void fill() { items = List.of("alpha", "beta"); }
+    void clear() { items = List.of(); }
+</script>
+<div class="each-host">
+    <button class="fill" onclick={fill}>Fill</button>
+    <button class="clear" onclick={clear}>Clear</button>
+    {#each items as item, i (item)}
+        <p class="item">{i}: {item}</p>
+    {:else}
+        <p class="empty">No items</p>
+    {/each}
+</div>
+"#;
+
+#[test]
+fn inline_fixture_each_else_toggles_empty_and_items() {
+    let mut app = mount_inline("EachElse", INLINE_EACH_ELSE_FIXTURE).expect("mount each else fixture");
+
+    app.one_by_tag_and_text("p", "No items");
+    assert!(app.find_by_class("item").is_empty());
+    assert_eq!(app.registered_count(), 2);
+
+    let fill = app.one_by_class("fill");
+    let out_fill = click_node(&mut app, fill);
+    assert!(app.find_by_class("empty").is_empty(), "else branch removed when items appear");
+    let items = app.find_by_class("item");
+    assert_eq!(items.len(), 2);
+    let texts: Vec<String> = items.iter().map(|&id| app.text_content(id)).collect();
+    assert_eq!(texts, vec!["0: alpha", "1: beta"]);
+    assert!(
+        out_fill.commands.iter().any(|c| matches!(c, DomCommand::RemoveNode { .. })),
+        "else DOM removed"
+    );
+    assert_eq!(app.registered_count(), 2);
+
+    let clear = app.one_by_class("clear");
+    let out_clear = click_node(&mut app, clear);
+    assert!(app.find_by_class("item").is_empty(), "items removed on empty transition");
+    app.one_by_tag_and_text("p", "No items");
+    assert!(
+        out_clear.commands.iter().any(|c| matches!(c, DomCommand::RemoveNode { .. })),
+        "item DOM removed"
+    );
+    assert_eq!(app.registered_count(), 2);
+
+    app.dispose().expect("dispose");
+    assert_eq!(app.registered_count(), 0);
+    assert!(app.arena().root_children().is_empty());
+}
+
 #[test]
 fn inline_fixture_if_branch_unmount_releases_handlers() {
     let mut app = mount_inline("InlineBranch", INLINE_IF_BRANCH_FIXTURE).expect("mount inline fixture");
