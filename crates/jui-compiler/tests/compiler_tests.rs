@@ -364,3 +364,54 @@ fn reports_line_and_column_on_syntax_errors() {
     let err2 = compile_component("Mismatch", mismatched).expect_err("should fail");
     assert!(err2.line.is_some(), "expected line info: {err2}");
 }
+
+#[test]
+fn compiles_onfocus_onblur_and_onkeyup_handlers() {
+    let src = r#"
+<script>
+    int focused = $state(0);
+    Runnable blurHandler = () -> focused--;
+    Runnable onFocusProp = $prop();
+
+    void handleFocus() {
+        focused++;
+    }
+
+    void handleKeyUp(KeyEvent e) {
+        if ("escape".equals(e.key())) {
+            focused = 0;
+        }
+    }
+</script>
+
+<div onkeyup={handleKeyUp}>
+    <button onfocus={handleFocus} onblur={blurHandler}>Go</button>
+    <input onfocus={onFocusProp} onkeyup={handleKeyUp} />
+    <button onfocus={() -> focused++}>Lambda</button>
+</div>
+"#;
+
+    let out = compile_component("FocusPanel", src).expect("should compile");
+    let java = &out.java_source;
+
+    assert!(java.contains(".onFocus(this::handleFocus);"));
+    assert!(java.contains(".onBlur(blurHandler);"));
+    assert!(java.contains(".onKeyUp(this::handleKeyUp);"));
+    assert!(java.contains(
+        ".onFocus(() -> { Runnable __cb = this.onFocusProp.get(); if (__cb != null) __cb.run(); });"
+    ));
+    assert!(java.contains(".onKeyUp(handleKeyUp);") || java.contains(".onKeyUp(this::handleKeyUp);"));
+    assert!(java.contains(".onFocus(() -> this.focused.update"));
+}
+
+#[test]
+fn scopes_focus_pseudo_class_selectors() {
+    assert_eq!(
+        scope_selector(".btn:focus", "jui-abcdef"),
+        ".btn.jui-abcdef:focus"
+    );
+    assert_eq!(
+        scope_selector("input:focus", "jui-abcdef"),
+        "input.jui-abcdef:focus"
+    );
+}

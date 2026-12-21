@@ -1,17 +1,19 @@
-//! GPUI `RootView` rendering retained DOM nodes, styles, events, and focusable `<input>`.
+//! GPUI `RootView` rendering retained DOM nodes, styles, events, focus, and scroll containers.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{
-    AnyElement, App, Context, ElementId, Entity, FocusHandle, KeyDownEvent, MouseButton, Render,
-    Window, div, prelude::*, px, rgb,
+    AnyElement, App, Context, ElementId, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton,
+    Overflow, Render, ScrollHandle, Window, div, prelude::*, px, rgb,
 };
 use parking_lot::Mutex;
 
-use crate::dom::{DomArena, ElementData, NodeKind};
-use crate::protocol::{EVENT_CLICK, EVENT_INPUT, EVENT_KEYDOWN, decode_commands};
-use crate::style::resolve_element_style;
+use crate::dom::{DomArena, NodeKind};
+use crate::protocol::{
+    EVENT_BLUR, EVENT_CLICK, EVENT_FOCUS, EVENT_INPUT, EVENT_KEYDOWN, EVENT_KEYUP, decode_commands,
+};
 
 /// C callback invoked when the GPUI window is open and ready for initial mount.
 pub type JuiOnReadyCb = extern "C" fn();
@@ -82,11 +84,38 @@ impl HostBridge {
     }
 }
 
-/// Top-level GPUI view owning the retained [`DomArena`] and input focus state.
+/// Encodes a keyboard event payload as `key|ctrl|shift|alt|meta`.
+///
+/// Java's `KeyEvent.fromPayload` accepts both this structured form and legacy
+/// plain key names (e.g. `"enter"`).
+pub fn encode_key_payload(
+    key: &str,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    meta: bool,
+) -> String {
+    format!(
+        "{key}|{}|{}|{}|{}",
+        u8::from(ctrl),
+        u8::from(shift),
+        u8::from(alt),
+        u8::from(meta)
+    )
+}
+
+struct PendingEvent {
+    callback_id: u32,
+    event_type: u8,
+    payload: String,
+}
+
+/// Top-level GPUI view owning the retained [`DomArena`], focus state, and scroll handles.
 pub struct RootView {
     pub dom: DomArena,
     pub focus_handle: FocusHandle,
-    pub focused_input_id: Option<u32>,
+    pub focused_node_id: Option<u32>,
+    pub scroll_handles: HashMap<u32, ScrollHandle>,
     pub bridge: Arc<HostBridge>,
     pub on_event: Option<JuiOnEventCb>,
 }
@@ -100,7 +129,8 @@ impl RootView {
         Self {
             dom: DomArena::new(),
             focus_handle,
-            focused_input_id: None,
+            focused_node_id: None,
+            scroll_handles: HashMap::new(),
             bridge,
             on_event,
         }
@@ -120,61 +150,138 @@ impl RootView {
                 }
             }
         }
-        // Clear focus if the focused `<input>` node was removed.
-        if let Some(id) = self.focused_input_id {
+        // Clear focus if the focused node was removed.
+        if let Some(id) = self.focused_node_id {
             if !self.dom.contains(id) {
-                self.focused_input_id = None;
+                self.focused_node_id = None;
             }
         }
+        // Prune scroll handles for removed nodes.
+        self.scroll_handles.retain(|id, _| self.dom.contains(*id));
     }
 
-    fn render_node(&self, node_id: u32, cx: &Context<Self>) -> Option<AnyElement> {
-        let node = self.dom.get(node_id)?;
-        match &node.kind {
-            NodeKind::Text(text) => {
-                if text.is_empty() {
-                    None
-                } else {
-                    Some(text.clone().into_any_element())
+    fn set_focus_with_events(
+        &mut self,
+        new_focus: Option<u32>,
+        pending: &mut Vec<PendingEvent>,
+    ) {
+        let old = self.focused_node_id;
+        let new = new_focus.filter(|id| self.dom.contains(*id));
+        if old == new {
+            return;
+        }
+        if let Some(old_id) = old {
+            if self.dom.contains(old_id) {
+                if let Some(cb) = self.dom.get_event_callback(old_id, EVENT_BLUR) {
+                    pending.push(PendingEvent {
+                        callback_id: cb,
+                        event_type: EVENT_BLUR,
+                        payload: String::new(),
+                    });
                 }
             }
-            NodeKind::Anchor => None,
-            NodeKind::Element(el) => self.render_element(node_id, el, cx),
+        }
+        self.focused_node_id = new;
+        if let Some(new_id) = new {
+            if let Some(cb) = self.dom.get_event_callback(new_id, EVENT_FOCUS) {
+                pending.push(PendingEvent {
+                    callback_id: cb,
+                    event_type: EVENT_FOCUS,
+                    payload: String::new(),
+                });
+            }
         }
     }
 
-    fn render_element(
-        &self,
-        node_id: u32,
-        el: &ElementData,
-        cx: &Context<Self>,
-    ) -> Option<AnyElement> {
-        if el.tag == "comment" {
+    fn render_node(&mut self, node_id: u32, cx: &Context<Self>) -> Option<AnyElement> {
+        match self.dom.get(node_id).map(|node| &node.kind) {
+            None => return None,
+            Some(NodeKind::Text(text)) => {
+                if text.is_empty() {
+                    return None;
+                }
+                return Some(text.clone().into_any_element());
+            }
+            Some(NodeKind::Anchor) => return None,
+            Some(NodeKind::Element(_)) => {}
+        }
+        self.render_element(node_id, cx)
+    }
+
+    fn render_element(&mut self, node_id: u32, cx: &Context<Self>) -> Option<AnyElement> {
+        let tag = match self.dom.get(node_id) {
+            Some(node) => match &node.kind {
+                NodeKind::Element(el) => el.tag.clone(),
+                _ => return None,
+            },
+            None => return None,
+        };
+
+        if tag == "comment" {
             return None;
         }
-
-        if el.tag == "input" {
-            return Some(self.render_input(node_id, el, cx));
+        if tag == "input" {
+            return Some(self.render_input(node_id, cx));
         }
 
-        let inline_style = el.attrs.get("style").map(String::as_str);
-        let resolved = resolve_element_style(
-            &el.tag,
-            &el.classes,
-            inline_style,
-            self.dom.css_rules(),
-            false,
-        );
+        let is_focused = self.focused_node_id == Some(node_id);
+        let resolved = self.dom.resolve_node_style(node_id, is_focused);
+        let scroll_y = resolved.base.overflow_y == Some(Overflow::Scroll);
+        let scroll_x = resolved.base.overflow_x == Some(Overflow::Scroll);
 
         let mut container = div().id(ElementId::Integer(node_id as u64));
         container = resolved.base.apply_to(container);
+
+        if scroll_y || scroll_x {
+            let handle = self
+                .scroll_handles
+                .entry(node_id)
+                .or_default()
+                .clone();
+            if scroll_y {
+                container = container.overflow_y_scroll();
+            }
+            if scroll_x {
+                container = container.overflow_x_scroll();
+            }
+            container = container.track_scroll(&handle);
+        }
 
         if !resolved.hover.is_empty() {
             let hover_block = resolved.hover;
             container = container.hover(move |s| hover_block.apply_to(s));
         }
 
-        if el.events.contains_key(&EVENT_CLICK) {
+        let focusable = self.dom.is_focusable(node_id);
+        let (has_click, children) = match self.dom.get(node_id) {
+            Some(node) => match &node.kind {
+                NodeKind::Element(el) => (
+                    el.events.contains_key(&EVENT_CLICK),
+                    el.children.clone(),
+                ),
+                _ => (false, Vec::new()),
+            },
+            None => return None,
+        };
+
+        if focusable {
+            let view = cx.entity().clone();
+            container = container.on_mouse_down(MouseButton::Left, move |_event, window, cx| {
+                cx.stop_propagation();
+                let (pending, on_event, bridge) = view.update(cx, |this, cx| {
+                    let mut pending = Vec::new();
+                    if this.focused_node_id != Some(node_id) {
+                        this.set_focus_with_events(Some(node_id), &mut pending);
+                        cx.notify();
+                    }
+                    this.focus_handle.focus(window, cx);
+                    (pending, this.on_event, this.bridge.clone())
+                });
+                invoke_pending_events(&view, &bridge, on_event, pending, cx);
+            });
+        }
+
+        if has_click {
             let view = cx.entity().clone();
             container = container.on_click(move |_event, _window, cx| {
                 let info = view.read(cx);
@@ -190,28 +297,38 @@ impl RootView {
 
         // Coalesce consecutive non-empty text children so interpolated text like
         // `<p>Count: {count} (doubled = {doubled})</p>` lays out as one continuous run.
-        let mut rendered_children: Vec<AnyElement> = Vec::with_capacity(el.children.len());
+        let mut rendered_children: Vec<AnyElement> = Vec::with_capacity(children.len());
         let mut pending_text = String::new();
 
-        for &child_id in &el.children {
-            if let Some(child_node) = self.dom.get(child_id) {
-                match &child_node.kind {
-                    NodeKind::Text(t) => {
-                        if !t.is_empty() {
-                            pending_text.push_str(t);
-                        }
+        enum ChildKind {
+            Text(String),
+            Anchor,
+            Element,
+        }
+
+        for child_id in children {
+            let kind = match self.dom.get(child_id).map(|n| &n.kind) {
+                Some(NodeKind::Text(t)) => ChildKind::Text(t.clone()),
+                Some(NodeKind::Anchor) => ChildKind::Anchor,
+                Some(NodeKind::Element(_)) => ChildKind::Element,
+                None => continue,
+            };
+            match kind {
+                ChildKind::Text(t) => {
+                    if !t.is_empty() {
+                        pending_text.push_str(&t);
                     }
-                    NodeKind::Anchor => {
-                        // Structural anchors render nothing and must not split adjacent text.
+                }
+                ChildKind::Anchor => {
+                    // Structural anchors render nothing and must not split adjacent text.
+                }
+                ChildKind::Element => {
+                    if !pending_text.is_empty() {
+                        rendered_children
+                            .push(std::mem::take(&mut pending_text).into_any_element());
                     }
-                    NodeKind::Element(_) => {
-                        if !pending_text.is_empty() {
-                            rendered_children
-                                .push(std::mem::take(&mut pending_text).into_any_element());
-                        }
-                        if let Some(child_el) = self.render_node(child_id, cx) {
-                            rendered_children.push(child_el);
-                        }
+                    if let Some(child_el) = self.render_node(child_id, cx) {
+                        rendered_children.push(child_el);
                     }
                 }
             }
@@ -224,23 +341,19 @@ impl RootView {
         Some(container.into_any_element())
     }
 
-    fn render_input(&self, node_id: u32, el: &ElementData, cx: &Context<Self>) -> AnyElement {
-        let is_focused = self.focused_input_id == Some(node_id);
-        let value = el.attrs.get("value").map(String::as_str).unwrap_or("");
-        let placeholder = el
-            .attrs
-            .get("placeholder")
-            .map(String::as_str)
-            .unwrap_or("");
-        let inline_style = el.attrs.get("style").map(String::as_str);
-
-        let resolved = resolve_element_style(
-            &el.tag,
-            &el.classes,
-            inline_style,
-            self.dom.css_rules(),
-            is_focused,
-        );
+    fn render_input(&mut self, node_id: u32, cx: &Context<Self>) -> AnyElement {
+        let is_focused = self.focused_node_id == Some(node_id);
+        let resolved = self.dom.resolve_node_style(node_id, is_focused);
+        let (value, placeholder) = match self.dom.get(node_id) {
+            Some(node) => match &node.kind {
+                NodeKind::Element(el) => (
+                    el.attrs.get("value").cloned().unwrap_or_default(),
+                    el.attrs.get("placeholder").cloned().unwrap_or_default(),
+                ),
+                _ => (String::new(), String::new()),
+            },
+            None => (String::new(), String::new()),
+        };
 
         let mut input_el = div().id(ElementId::Integer(node_id as u64));
         input_el = resolved.base.apply_to(input_el);
@@ -255,16 +368,21 @@ impl RootView {
         let view = cx.entity().clone();
         input_el = input_el.on_mouse_down(MouseButton::Left, move |_event, window, cx| {
             cx.stop_propagation();
-            let (cb_id, on_event, bridge) = view.update(cx, |this, cx| {
-                this.focused_input_id = Some(node_id);
+            let (pending, cb_id, on_event, bridge) = view.update(cx, |this, cx| {
+                let mut pending = Vec::new();
+                if this.focused_node_id != Some(node_id) {
+                    this.set_focus_with_events(Some(node_id), &mut pending);
+                    cx.notify();
+                }
                 this.focus_handle.focus(window, cx);
-                cx.notify();
                 (
+                    pending,
                     this.dom.get_event_callback(node_id, EVENT_CLICK),
                     this.on_event,
                     this.bridge.clone(),
                 )
             });
+            invoke_pending_events(&view, &bridge, on_event, pending, cx);
             if let Some(callback_id) = cb_id {
                 invoke_event_and_drain(&view, &bridge, on_event, callback_id, EVENT_CLICK, "", cx);
             }
@@ -279,15 +397,16 @@ impl RootView {
                 input_el = input_el.child(
                     div()
                         .text_color(rgb(0x6c7086))
-                        .child(placeholder.to_owned()),
+                        .child(placeholder),
                 );
             } else if !is_focused {
                 input_el = input_el.child(" ");
             }
         } else {
-            input_el = input_el.child(value.to_owned());
+            input_el = input_el.child(value);
             if is_focused {
-                input_el = input_el.child(div().w(px(1.5)).h(px(16.0)).ml(px(1.0)).bg(rgb(0x89b4fa)));
+                input_el = input_el
+                    .child(div().w(px(1.5)).h(px(16.0)).ml(px(1.0)).bg(rgb(0x89b4fa)));
             }
         }
 
@@ -300,12 +419,14 @@ impl Render for RootView {
         let root_children: Vec<AnyElement> = self
             .dom
             .root_children()
-            .iter()
-            .filter_map(|&id| self.render_node(id, cx))
+            .to_vec()
+            .into_iter()
+            .filter_map(|id| self.render_node(id, cx))
             .collect();
 
         let view_for_mouse = cx.entity().clone();
-        let view_for_key = cx.entity().clone();
+        let view_for_key_down = cx.entity().clone();
+        let view_for_key_up = cx.entity().clone();
 
         div()
             .id("jui-root")
@@ -315,15 +436,23 @@ impl Render for RootView {
             .bg(rgb(0x11111b))
             .text_color(rgb(0xcdd6f4))
             .track_focus(&self.focus_handle)
-            .on_mouse_down(MouseButton::Left, move |_ev, _window, cx| {
-                view_for_mouse.update(cx, |this, cx| {
-                    if this.focused_input_id.take().is_some() {
+            .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
+                let (pending, on_event, bridge) = view_for_mouse.update(cx, |this, cx| {
+                    this.focus_handle.focus(window, cx);
+                    let mut pending = Vec::new();
+                    if this.focused_node_id.is_some() {
+                        this.set_focus_with_events(None, &mut pending);
                         cx.notify();
                     }
+                    (pending, this.on_event, this.bridge.clone())
                 });
+                invoke_pending_events(&view_for_mouse, &bridge, on_event, pending, cx);
             })
             .on_key_down(move |event: &KeyDownEvent, _window, cx| {
-                handle_key_down(&view_for_key, event, cx);
+                handle_key_down(&view_for_key_down, event, cx);
+            })
+            .on_key_up(move |event: &KeyUpEvent, _window, cx| {
+                handle_key_up(&view_for_key_up, event, cx);
             })
             .children(root_children)
     }
@@ -333,9 +462,15 @@ fn handle_key_down(view: &Entity<RootView>, event: &KeyDownEvent, cx: &mut App) 
     let key = event.keystroke.key.clone();
     let key_char = event.keystroke.key_char.clone();
     let mods = event.keystroke.modifiers;
+    let ctrl = mods.control;
+    let shift = mods.shift;
+    let alt = mods.alt;
+    let meta = mods.platform;
+    let payload = encode_key_payload(&key, ctrl, shift, alt, meta);
+    let key_lower = key.to_ascii_lowercase();
 
     // Optional clipboard text for Ctrl+V / Cmd+V paste.
-    let pasted_text = if (mods.control || mods.platform) && key.eq_ignore_ascii_case("v") {
+    let pasted_text = if (ctrl || meta) && key_lower == "v" {
         cx.read_from_clipboard()
             .and_then(|item| item.text())
             .map(|t| t.replace(['\r', '\n'], " "))
@@ -344,78 +479,150 @@ fn handle_key_down(view: &Entity<RootView>, event: &KeyDownEvent, cx: &mut App) 
     };
 
     // Perform state update while briefly holding `RootView`, then release BEFORE firing callbacks.
-    let action = view.update(cx, |this, cx| {
-        let input_id = this.focused_input_id?;
-        if !this.dom.contains(input_id) {
-            this.focused_input_id = None;
-            return None;
-        }
+    let (pending, input_cb, new_value, keydown_cb, on_event, bridge) =
+        view.update(cx, |this, cx| {
+            let mut pending = Vec::new();
+            let key_dispatch_node = this.focused_node_id;
 
-        let mut value = this
-            .dom
-            .get_attr(input_id, "value")
-            .unwrap_or("")
-            .to_owned();
-        let mut text_changed = false;
-
-        if let Some(paste) = pasted_text {
-            if !paste.is_empty() {
-                value.push_str(&paste);
-                text_changed = true;
-            }
-        } else if key == "backspace" {
-            if value.pop().is_some() {
-                text_changed = true;
-            }
-        } else if key == "escape" {
-            this.focused_input_id = None;
-            cx.notify();
-        } else if key == "enter" || key == "tab" {
-            // Do not insert newline/tab into single-line input; still dispatch KEYDOWN below.
-        } else if !mods.control && !mods.platform && !mods.alt {
-            if let Some(ch) = key_char.as_deref() {
-                if !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
-                    value.push_str(ch);
-                    text_changed = true;
+            // Global Tab / Shift+Tab focus cycling in DOM pre-order.
+            if key_lower == "tab" && !ctrl && !alt && !meta {
+                let next = this
+                    .dom
+                    .next_focusable_node(this.focused_node_id, shift);
+                if next.is_some() {
+                    this.set_focus_with_events(next, &mut pending);
+                    cx.notify();
                 }
-            } else if key == "space" {
-                value.push(' ');
-                text_changed = true;
-            } else if key.chars().count() == 1 && !key.chars().all(|c| c.is_control()) {
-                if mods.shift {
-                    value.push_str(&key.to_uppercase());
+            } else if key_lower == "escape" && this.focused_node_id.is_some() {
+                this.set_focus_with_events(None, &mut pending);
+                cx.notify();
+            }
+
+            // Text editing only applies to a focused `<input>`.
+            let mut input_cb = None;
+            let mut new_value = String::new();
+            if let Some(focused) = this.focused_node_id {
+                if !this.dom.contains(focused) {
+                    this.focused_node_id = None;
                 } else {
-                    value.push_str(&key);
+                    let tag = match this.dom.get(focused) {
+                        Some(node) => match &node.kind {
+                            NodeKind::Element(el) => el.tag.clone(),
+                            _ => String::new(),
+                        },
+                        None => String::new(),
+                    };
+                    if tag == "input" {
+                        let mut value = this
+                            .dom
+                            .get_attr(focused, "value")
+                            .unwrap_or("")
+                            .to_owned();
+                        let mut text_changed = false;
+
+                        if let Some(paste) = &pasted_text {
+                            if !paste.is_empty() {
+                                value.push_str(paste);
+                                text_changed = true;
+                            }
+                        } else if key_lower == "backspace" {
+                            if value.pop().is_some() {
+                                text_changed = true;
+                            }
+                        } else if key_lower == "escape" {
+                            // Focus already cleared above; do not edit.
+                        } else if key_lower == "enter" || key_lower == "tab" {
+                            // Do not insert newline/tab into single-line input; still dispatch KEYDOWN below.
+                        } else if !ctrl && !meta && !alt {
+                            if let Some(ch) = key_char.as_deref() {
+                                if !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
+                                    value.push_str(ch);
+                                    text_changed = true;
+                                }
+                            } else if key_lower == "space" {
+                                value.push(' ');
+                                text_changed = true;
+                            } else if key.chars().count() == 1
+                                && !key.chars().all(|c| c.is_control())
+                            {
+                                if shift {
+                                    value.push_str(&key.to_uppercase());
+                                } else {
+                                    value.push_str(&key);
+                                }
+                                text_changed = true;
+                            }
+                        }
+
+                        if text_changed {
+                            this.dom.set_attr_direct(focused, "value", value.clone());
+                            cx.notify();
+                            input_cb = this.dom.get_event_callback(focused, EVENT_INPUT);
+                            new_value = value;
+                        }
+                    }
                 }
-                text_changed = true;
             }
-        }
 
-        if text_changed {
-            this.dom.set_attr_direct(input_id, "value", value.clone());
-            cx.notify();
-        }
-
-        let input_cb = if text_changed {
-            this.dom.get_event_callback(input_id, EVENT_INPUT)
-        } else {
-            None
-        };
-        let keydown_cb = this.dom.find_event_callback_bubbling(input_id, EVENT_KEYDOWN);
-        let on_event = this.on_event;
-        let bridge = this.bridge.clone();
-
-        Some((input_cb, value, keydown_cb, on_event, bridge))
-    });
+            let keydown_cb = this
+                .dom
+                .find_key_event_callback(key_dispatch_node, EVENT_KEYDOWN);
+            let on_event = this.on_event;
+            let bridge = this.bridge.clone();
+            (pending, input_cb, new_value, keydown_cb, on_event, bridge)
+        });
 
     // `RootView` borrow is completely released here!
-    if let Some((input_cb, new_value, keydown_cb, on_event, bridge)) = action {
-        if let Some(cb_id) = input_cb {
-            invoke_event_and_drain(view, &bridge, on_event, cb_id, EVENT_INPUT, &new_value, cx);
-        }
-        if let Some(cb_id) = keydown_cb {
-            invoke_event_and_drain(view, &bridge, on_event, cb_id, EVENT_KEYDOWN, &key, cx);
-        }
+    invoke_pending_events(view, &bridge, on_event, pending, cx);
+    if let Some(cb_id) = input_cb {
+        invoke_event_and_drain(view, &bridge, on_event, cb_id, EVENT_INPUT, &new_value, cx);
+    }
+    if let Some(cb_id) = keydown_cb {
+        invoke_event_and_drain(view, &bridge, on_event, cb_id, EVENT_KEYDOWN, &payload, cx);
+    }
+}
+
+fn handle_key_up(view: &Entity<RootView>, event: &KeyUpEvent, cx: &mut App) {
+    let key = event.keystroke.key.clone();
+    let mods = event.keystroke.modifiers;
+    let payload = encode_key_payload(
+        &key,
+        mods.control,
+        mods.shift,
+        mods.alt,
+        mods.platform,
+    );
+    let (keyup_cb, on_event, bridge) = {
+        let info = view.read(cx);
+        (
+            info.dom
+                .find_key_event_callback(info.focused_node_id, EVENT_KEYUP),
+            info.on_event,
+            info.bridge.clone(),
+        )
+    };
+    if let Some(cb_id) = keyup_cb {
+        invoke_event_and_drain(view, &bridge, on_event, cb_id, EVENT_KEYUP, &payload, cx);
+    }
+}
+
+fn invoke_pending_events(
+    view: &Entity<RootView>,
+    bridge: &Arc<HostBridge>,
+    on_event: Option<JuiOnEventCb>,
+    pending: Vec<PendingEvent>,
+    cx: &mut App,
+) {
+    for ev in pending {
+        invoke_event_and_drain(
+            view,
+            bridge,
+            on_event,
+            ev.callback_id,
+            ev.event_type,
+            &ev.payload,
+            cx,
+        );
     }
 }
 
@@ -452,5 +659,18 @@ pub fn drain_pending_into_view(
     }
     if bridge.is_quit_requested() {
         cx.quit();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_structured_key_payload_with_modifiers() {
+        assert_eq!(encode_key_payload("k", true, false, false, false), "k|1|0|0|0");
+        assert_eq!(encode_key_payload("tab", false, true, false, false), "tab|0|1|0|0");
+        assert_eq!(encode_key_payload("a", false, false, true, true), "a|0|0|1|1");
+        assert_eq!(encode_key_payload("escape", false, false, false, false), "escape|0|0|0|0");
     }
 }

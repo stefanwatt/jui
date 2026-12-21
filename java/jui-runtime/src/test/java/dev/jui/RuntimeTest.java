@@ -42,6 +42,7 @@ public final class RuntimeTest {
         run("testOwnerHierarchyAndUntracked", RuntimeTest::testOwnerHierarchyAndUntracked);
         run("testCommandBufferExactByteLayoutAllOpcodes", RuntimeTest::testCommandBufferExactByteLayoutAllOpcodes);
         run("testEventsAndSubtreeCleanup", RuntimeTest::testEventsAndSubtreeCleanup);
+        run("testFocusBlurKeyUpEventsAndKeyEventModifiers", RuntimeTest::testFocusBlurKeyUpEventsAndKeyEventModifiers);
         run("testDomDiffCachesAndNewOpcodes", RuntimeTest::testDomDiffCachesAndNewOpcodes);
         run("testControlledInputResetEdgeCase", RuntimeTest::testControlledInputResetEdgeCase);
         run("testMountIfTogglingAndDisposal", RuntimeTest::testMountIfTogglingAndDisposal);
@@ -586,6 +587,114 @@ public final class RuntimeTest {
         container.remove();
         Dom.flush();
         assertEquals(0, sink.allCommands().size(), "double remove is no-op");
+    }
+
+    private static void testFocusBlurKeyUpEventsAndKeyEventModifiers() {
+        RecordingSink sink = resetRuntime();
+
+        assertEquals(1, (int) EventRegistry.EVENT_CLICK, "EVENT_CLICK constant");
+        assertEquals(2, (int) EventRegistry.EVENT_INPUT, "EVENT_INPUT constant");
+        assertEquals(3, (int) EventRegistry.EVENT_KEYDOWN, "EVENT_KEYDOWN constant");
+        assertEquals(4, (int) EventRegistry.EVENT_FOCUS, "EVENT_FOCUS constant");
+        assertEquals(5, (int) EventRegistry.EVENT_BLUR, "EVENT_BLUR constant");
+        assertEquals(6, (int) EventRegistry.EVENT_KEYUP, "EVENT_KEYUP constant");
+
+        // Backward-compatible KeyEvent constructor and enriched modifier constructor.
+        KeyEvent plain = new KeyEvent("Enter");
+        assertEquals("Enter", plain.key(), "plain KeyEvent key");
+        assertEquals(false, plain.ctrl(), "plain ctrl false");
+        assertEquals(false, plain.shift(), "plain shift false");
+        assertEquals(false, plain.alt(), "plain alt false");
+        assertEquals(false, plain.meta(), "plain meta false");
+        assertEquals(false, plain.control(), "control alias matches ctrl");
+
+        KeyEvent mods = new KeyEvent("k", true, false, true, true);
+        assertEquals("k", mods.key(), "modifier KeyEvent key");
+        assertEquals(true, mods.ctrl(), "ctrl true");
+        assertEquals(false, mods.shift(), "shift false");
+        assertEquals(true, mods.alt(), "alt true");
+        assertEquals(true, mods.meta(), "meta true");
+
+        // Legacy plain payload parsing.
+        KeyEvent parsedPlain = KeyEvent.fromPayload("Escape");
+        assertEquals("Escape", parsedPlain.key(), "legacy plain payload key");
+        assertEquals(false, parsedPlain.ctrl(), "legacy plain payload has no modifiers");
+
+        // Structured payload parsing (both 0/1 and true/false tokens).
+        KeyEvent parsedStructured = KeyEvent.fromPayload("k|1|0|1|1");
+        assertEquals("k", parsedStructured.key(), "structured key");
+        assertEquals(true, parsedStructured.ctrl(), "structured ctrl");
+        assertEquals(false, parsedStructured.shift(), "structured shift");
+        assertEquals(true, parsedStructured.alt(), "structured alt");
+        assertEquals(true, parsedStructured.meta(), "structured meta");
+        KeyEvent parsedWords = KeyEvent.fromPayload("tab|false|true|false|false");
+        assertEquals("tab", parsedWords.key(), "word token key");
+        assertEquals(true, parsedWords.shift(), "word token shift");
+
+        Element container = Dom.createElement("div");
+        Element button = Dom.createElement("button");
+        Element input = Dom.createElement("input");
+        container.appendChild(button).appendChild(input);
+        Dom.root().appendChild(container);
+
+        List<String> events = new ArrayList<>();
+        List<KeyEvent> keyUps = new ArrayList<>();
+        List<KeyEvent> keyDowns = new ArrayList<>();
+        button.onFocus(() -> events.add("focus:button"));
+        button.onBlur(() -> events.add("blur:button"));
+        input.onKeyUp(e -> {
+            keyUps.add(e);
+            events.add("keyup:" + e.key());
+        });
+        input.onKeyDown(e -> keyDowns.add(e));
+        Dom.flush();
+
+        assertEquals(4, EventRegistry.registeredCount(), "4 handlers registered");
+
+        Map<String, Integer> cbByEvent = new HashMap<>();
+        for (DecodedCmd cmd : sink.commandsOfOpcode(CommandBuffer.OP_REGISTER_EVENT)) {
+            int nodeId = cmd.a1();
+            int type = cmd.a2();
+            int cbId = cmd.a3();
+            cbByEvent.put(type + ":" + nodeId, cbId);
+        }
+        int focusCb = cbByEvent.get((int) EventRegistry.EVENT_FOCUS + ":" + button.id());
+        int blurCb = cbByEvent.get((int) EventRegistry.EVENT_BLUR + ":" + button.id());
+        int keyUpCb = cbByEvent.get((int) EventRegistry.EVENT_KEYUP + ":" + input.id());
+        int keyDownCb = cbByEvent.get((int) EventRegistry.EVENT_KEYDOWN + ":" + input.id());
+        assertEquals(true, focusCb > 0, "FOCUS registration emitted");
+        assertEquals(true, blurCb > 0, "BLUR registration emitted");
+        assertEquals(true, keyUpCb > 0, "KEYUP registration emitted");
+        assertEquals(true, keyDownCb > 0, "KEYDOWN registration emitted");
+
+        EventRegistry.dispatch(focusCb, EventRegistry.EVENT_FOCUS, "");
+        EventRegistry.dispatch(blurCb, EventRegistry.EVENT_BLUR, "");
+        EventRegistry.dispatch(keyUpCb, EventRegistry.EVENT_KEYUP, "k|1|0|0|1");
+        EventRegistry.dispatch(keyDownCb, EventRegistry.EVENT_KEYDOWN, "enter");
+
+        assertEquals(List.of("focus:button", "blur:button", "keyup:k"), events, "focus/blur/keyup dispatched");
+        assertEquals(1, keyUps.size(), "one keyup delivered");
+        assertEquals("k", keyUps.get(0).key(), "keyup key");
+        assertEquals(true, keyUps.get(0).ctrl(), "keyup ctrl modifier");
+        assertEquals(false, keyUps.get(0).shift(), "keyup shift modifier");
+        assertEquals(false, keyUps.get(0).alt(), "keyup alt modifier");
+        assertEquals(true, keyUps.get(0).meta(), "keyup meta modifier");
+        assertEquals(1, keyDowns.size(), "one keydown delivered");
+        assertEquals("enter", keyDowns.get(0).key(), "legacy plain keydown payload");
+        assertEquals(false, keyDowns.get(0).ctrl(), "legacy plain keydown modifiers false");
+
+        // Unregister individual focus/blur/keyup handlers and cleanup subtree.
+        sink.clear();
+        button.onFocus(null);
+        button.onBlur(null);
+        input.onKeyUp(null);
+        Dom.flush();
+        assertEquals(1, EventRegistry.registeredCount(), "only keydown handler remains");
+        assertEquals(3, sink.commandsOfOpcode(CommandBuffer.OP_UNREGISTER_EVENT).size(), "3 unregister commands");
+
+        container.remove();
+        Dom.flush();
+        assertEquals(0, EventRegistry.registeredCount(), "removing subtree cleans up keydown handler too");
     }
 
     // =========================================================================

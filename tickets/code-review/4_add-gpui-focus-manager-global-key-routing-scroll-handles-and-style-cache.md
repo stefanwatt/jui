@@ -41,3 +41,13 @@
 
 - Depends on #3 (uses `OP_REMOVE_ATTR` / `OP_CLEAR_CSS_RULES` / `Anchor` cleanup cleanly).
 - Unblocks #5 (text input + widgets).
+
+### Implementation summary (Ticket #4)
+
+Implemented all four scope items:
+- Generalized focus manager in `crates/jui-gpui/src/render.rs` / `dom.rs` (`focused_node_id`, focusable rules, pre-order Tab/Shift+Tab cycling, `EVENT_FOCUS`/`EVENT_BLUR` dispatch, `:focus` CSS + Tailwind `focus:` support).
+- Global/bubbling keyboard routing for `EVENT_KEYDOWN` and new `EVENT_KEYUP` (GPUI `on_key_up`), with structured `key|ctrl|shift|alt|meta` payloads, legacy plain payload parsing, `Element.onFocus/onBlur/onKeyUp`, compiler `onfocus/onblur/onkeyup`, LSP completions/shadow mapping, and `SPEC.md` updates.
+- Stateful GPUI scroll containers backed by per-node `ScrollHandle`s (`overflow_y_scroll`/`overflow_x_scroll`/`track_scroll`), pruned on node removal, with `min-h-0`/`min-w-0` and overflow utility coverage/completions.
+- Per-node resolved style cache on `DomArena` with monotonic `css_rules_version`, style-dirty invalidation (`SetClass`, `SetAttr("style"|"disabled")`, `RemoveAttr`), focus-state validation, and `RegisterCssRule`/`ClearCssRules` version bumps.
+
+Tests: `cargo test --workspace` (all pass: compiler 11, jui-gpui 15, lsp/shadow/features etc. 0 failures) and Java `RuntimeTest` (17 passed, 0 failed).

@@ -487,7 +487,15 @@ impl<'a> CodeGenerator<'a> {
             }
 
             if lower_name == "onclick" {
-                self.emit_click_handler(&var, &attr.value, env)?;
+                self.emit_runnable_handler(&var, "onClick", "onclick", &attr.value, env)?;
+                continue;
+            }
+            if lower_name == "onfocus" {
+                self.emit_runnable_handler(&var, "onFocus", "onfocus", &attr.value, env)?;
+                continue;
+            }
+            if lower_name == "onblur" {
+                self.emit_runnable_handler(&var, "onBlur", "onblur", &attr.value, env)?;
                 continue;
             }
             if lower_name == "oninput" {
@@ -496,6 +504,10 @@ impl<'a> CodeGenerator<'a> {
             }
             if lower_name == "onkeydown" {
                 self.emit_consumer_handler(&var, "onKeyDown", &attr.value, env)?;
+                continue;
+            }
+            if lower_name == "onkeyup" {
+                self.emit_consumer_handler(&var, "onKeyUp", &attr.value, env)?;
                 continue;
             }
 
@@ -537,21 +549,23 @@ impl<'a> CodeGenerator<'a> {
         Ok(())
     }
 
-    fn emit_click_handler(
+    fn emit_runnable_handler(
         &mut self,
         el_var: &str,
+        method: &str,
+        attr_name: &str,
         value: &AttrValue,
         env: &RewriteEnv,
     ) -> Result<(), CompileError> {
         let AttrValue::Expr(expr) = value else {
-            return Err(CompileError::new(
-                "Event handler `onclick` expects a `{...}` Java expression",
-            ));
+            return Err(CompileError::new(format!(
+                "Event handler `{attr_name}` expects a `{{...}}` Java expression"
+            )));
         };
         let trimmed = expr.trim();
 
         if self.script.method_names.contains(trimmed) {
-            self.line(&format!("{el_var}.onClick(this::{trimmed});"));
+            self.line(&format!("{el_var}.{method}(this::{trimmed});"));
         } else if self
             .script
             .prop_types
@@ -560,11 +574,11 @@ impl<'a> CodeGenerator<'a> {
             .unwrap_or(false)
         {
             self.line(&format!(
-                "{el_var}.onClick(() -> {{ Runnable __cb = this.{trimmed}.get(); if (__cb != null) __cb.run(); }});"
+                "{el_var}.{method}(() -> {{ Runnable __cb = this.{trimmed}.get(); if (__cb != null) __cb.run(); }});"
             ));
         } else {
             let rewritten = rewrite_expression(trimmed, env)?;
-            self.line(&format!("{el_var}.onClick({rewritten});"));
+            self.line(&format!("{el_var}.{method}({rewritten});"));
         }
         Ok(())
     }

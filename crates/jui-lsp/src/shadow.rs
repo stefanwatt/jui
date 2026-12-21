@@ -835,11 +835,11 @@ fn emit_attribute_expr(
             format!("{pad}java.util.function.Consumer<InputEvent> __h{id} = "),
             ";",
         ),
-        "onkeydown" => (
+        "onkeydown" | "onkeyup" => (
             format!("{pad}java.util.function.Consumer<KeyEvent> __h{id} = "),
             ";",
         ),
-        "onclick" => {
+        "onclick" | "onfocus" | "onblur" => {
             if expr_text.contains("->") || expr_text.contains("::") || expr_text.contains('.') {
                 (format!("{pad}Runnable __h{id} = "), ";")
             } else {
@@ -1029,4 +1029,19 @@ mod tests {
         let shadow_line = doc.java_source.lines().nth(sl as usize).unwrap();
         assert_eq!(shadow_line, "        draft.");
     }
+    #[test]
+    fn maps_focus_blur_and_keyup_event_handler_attrs() {
+        let src = r#"<script>
+    int x = 0;
+</script>
+<div>
+    <button onfocus={() -> x++} onblur={() -> x--}>Go</button>
+    <input onkeyup={(e) -> x++} />
+</div>
+"#;
+        let doc = build_shadow_java("Events", src);
+        assert!(doc.java_source.contains("Runnable __h"));
+        assert!(doc.java_source.contains("java.util.function.Consumer<KeyEvent> __h"));
+    }
+
 }

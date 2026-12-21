@@ -22,6 +22,9 @@ public final class Element extends Node {
     private int clickCallbackId;
     private int inputCallbackId;
     private int keyDownCallbackId;
+    private int focusCallbackId;
+    private int blurCallbackId;
+    private int keyUpCallbackId;
 
     Element(int id) {
         this(id, "");
@@ -137,6 +140,48 @@ public final class Element extends Node {
         return this;
     }
 
+    public Element onKeyUp(Consumer<KeyEvent> handler) {
+        if (keyUpCallbackId != 0) {
+            EventRegistry.unregister(keyUpCallbackId);
+            keyUpCallbackId = 0;
+        }
+        if (handler == null) {
+            Dom.emitUnregisterEvent(id(), EventRegistry.EVENT_KEYUP);
+        } else {
+            keyUpCallbackId = EventRegistry.registerKeyUp(handler);
+            Dom.emitRegisterEvent(id(), EventRegistry.EVENT_KEYUP, keyUpCallbackId);
+        }
+        return this;
+    }
+
+    public Element onFocus(Runnable handler) {
+        if (focusCallbackId != 0) {
+            EventRegistry.unregister(focusCallbackId);
+            focusCallbackId = 0;
+        }
+        if (handler == null) {
+            Dom.emitUnregisterEvent(id(), EventRegistry.EVENT_FOCUS);
+        } else {
+            focusCallbackId = EventRegistry.registerFocus(handler);
+            Dom.emitRegisterEvent(id(), EventRegistry.EVENT_FOCUS, focusCallbackId);
+        }
+        return this;
+    }
+
+    public Element onBlur(Runnable handler) {
+        if (blurCallbackId != 0) {
+            EventRegistry.unregister(blurCallbackId);
+            blurCallbackId = 0;
+        }
+        if (handler == null) {
+            Dom.emitUnregisterEvent(id(), EventRegistry.EVENT_BLUR);
+        } else {
+            blurCallbackId = EventRegistry.registerBlur(handler);
+            Dom.emitRegisterEvent(id(), EventRegistry.EVENT_BLUR, blurCallbackId);
+        }
+        return this;
+    }
+
     public Element appendChild(Node child) {
         Dom.appendChild(this, child);
         return this;
@@ -161,6 +206,18 @@ public final class Element extends Node {
         if (keyDownCallbackId != 0) {
             EventRegistry.unregister(keyDownCallbackId);
             keyDownCallbackId = 0;
+        }
+        if (focusCallbackId != 0) {
+            EventRegistry.unregister(focusCallbackId);
+            focusCallbackId = 0;
+        }
+        if (blurCallbackId != 0) {
+            EventRegistry.unregister(blurCallbackId);
+            blurCallbackId = 0;
+        }
+        if (keyUpCallbackId != 0) {
+            EventRegistry.unregister(keyUpCallbackId);
+            keyUpCallbackId = 0;
         }
         if (!children.isEmpty()) {
             List<Node> snapshot = new ArrayList<>(children);

@@ -14,11 +14,17 @@ public final class EventRegistry {
     public static final byte EVENT_CLICK = 1;
     public static final byte EVENT_INPUT = 2;
     public static final byte EVENT_KEYDOWN = 3;
+    public static final byte EVENT_FOCUS = 4;
+    public static final byte EVENT_BLUR = 5;
+    public static final byte EVENT_KEYUP = 6;
 
     private static int nextCallbackId = 1;
     private static final Map<Integer, Runnable> clickHandlers = new HashMap<>();
     private static final Map<Integer, Consumer<InputEvent>> inputHandlers = new HashMap<>();
     private static final Map<Integer, Consumer<KeyEvent>> keyDownHandlers = new HashMap<>();
+    private static final Map<Integer, Runnable> focusHandlers = new HashMap<>();
+    private static final Map<Integer, Runnable> blurHandlers = new HashMap<>();
+    private static final Map<Integer, Consumer<KeyEvent>> keyUpHandlers = new HashMap<>();
 
     private EventRegistry() {}
 
@@ -43,6 +49,27 @@ public final class EventRegistry {
         return id;
     }
 
+    public static int registerFocus(Runnable handler) {
+        Objects.requireNonNull(handler, "handler");
+        int id = nextCallbackId++;
+        focusHandlers.put(id, handler);
+        return id;
+    }
+
+    public static int registerBlur(Runnable handler) {
+        Objects.requireNonNull(handler, "handler");
+        int id = nextCallbackId++;
+        blurHandlers.put(id, handler);
+        return id;
+    }
+
+    public static int registerKeyUp(Consumer<KeyEvent> handler) {
+        Objects.requireNonNull(handler, "handler");
+        int id = nextCallbackId++;
+        keyUpHandlers.put(id, handler);
+        return id;
+    }
+
     public static void unregister(int callbackId) {
         if (callbackId == 0) {
             return;
@@ -50,6 +77,9 @@ public final class EventRegistry {
         clickHandlers.remove(callbackId);
         inputHandlers.remove(callbackId);
         keyDownHandlers.remove(callbackId);
+        focusHandlers.remove(callbackId);
+        blurHandlers.remove(callbackId);
+        keyUpHandlers.remove(callbackId);
     }
 
     /**
@@ -73,7 +103,25 @@ public final class EventRegistry {
                 case EVENT_KEYDOWN -> {
                     Consumer<KeyEvent> handler = keyDownHandlers.get(callbackId);
                     if (handler != null) {
-                        handler.accept(new KeyEvent(payload == null ? "" : payload));
+                        handler.accept(KeyEvent.fromPayload(payload));
+                    }
+                }
+                case EVENT_FOCUS -> {
+                    Runnable handler = focusHandlers.get(callbackId);
+                    if (handler != null) {
+                        handler.run();
+                    }
+                }
+                case EVENT_BLUR -> {
+                    Runnable handler = blurHandlers.get(callbackId);
+                    if (handler != null) {
+                        handler.run();
+                    }
+                }
+                case EVENT_KEYUP -> {
+                    Consumer<KeyEvent> handler = keyUpHandlers.get(callbackId);
+                    if (handler != null) {
+                        handler.accept(KeyEvent.fromPayload(payload));
                     }
                 }
                 default -> {
@@ -88,7 +136,12 @@ public final class EventRegistry {
      * Returns the total number of currently registered event handlers (useful for leak verification in tests).
      */
     public static int registeredCount() {
-        return clickHandlers.size() + inputHandlers.size() + keyDownHandlers.size();
+        return clickHandlers.size()
+                + inputHandlers.size()
+                + keyDownHandlers.size()
+                + focusHandlers.size()
+                + blurHandlers.size()
+                + keyUpHandlers.size();
     }
 
     static void reset() {
@@ -96,5 +149,8 @@ public final class EventRegistry {
         clickHandlers.clear();
         inputHandlers.clear();
         keyDownHandlers.clear();
+        focusHandlers.clear();
+        blurHandlers.clear();
+        keyUpHandlers.clear();
     }
 }

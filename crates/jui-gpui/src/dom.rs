@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use crate::protocol::Command;
-use crate::style::CssRule;
+use crate::style::{CssRule, ResolvedStyle};
 
 /// Virtual root node ID reserved by SPEC.md.
 pub const ROOT_NODE_ID: u32 = 0;
@@ -19,6 +19,8 @@ pub struct ElementData {
     pub attrs: HashMap<String, String>,
     pub events: HashMap<u8, u32>,
     pub children: Vec<u32>,
+    /// Set whenever classes, `style`, `disabled`, or other style-affecting attrs change.
+    pub style_dirty: bool,
 }
 
 /// Kind of DOM node stored in [`DomArena`].
@@ -37,11 +39,22 @@ pub struct DomNode {
     pub kind: NodeKind,
 }
 
+/// Cached resolved style for a single DOM node.
+#[derive(Debug, Clone)]
+struct CachedResolvedStyle {
+    resolved: ResolvedStyle,
+    css_rules_version: u64,
+    is_focused: bool,
+}
+
 /// Retained DOM tree + registered CSS rules.
 #[derive(Debug)]
 pub struct DomArena {
     nodes: HashMap<u32, DomNode>,
     css_rules: Vec<CssRule>,
+    css_rules_version: u64,
+    style_cache: HashMap<u32, CachedResolvedStyle>,
+    style_resolve_count: u64,
 }
 
 impl Default for DomArena {
@@ -64,12 +77,16 @@ impl DomArena {
                     attrs: HashMap::new(),
                     events: HashMap::new(),
                     children: Vec::new(),
+                    style_dirty: true,
                 }),
             },
         );
         Self {
             nodes,
             css_rules: Vec::new(),
+            css_rules_version: 0,
+            style_cache: HashMap::new(),
+            style_resolve_count: 0,
         }
     }
 
@@ -93,6 +110,177 @@ impl DomArena {
 
     pub fn css_rules(&self) -> &[CssRule] {
         &self.css_rules
+    }
+
+    /// Monotonic version bumped whenever the registered CSS rule set changes.
+    pub fn css_rules_version(&self) -> u64 {
+        self.css_rules_version
+    }
+
+    /// Number of times `resolve_element_style` has actually been invoked through the cache.
+    pub fn style_resolve_count(&self) -> u64 {
+        self.style_resolve_count
+    }
+
+    /// Returns `true` if the node exists, is focusable and not disabled.
+    pub fn is_focusable(&self, node_id: u32) -> bool {
+        if node_id == ROOT_NODE_ID {
+            return false;
+        }
+        let Some(DomNode {
+            kind: NodeKind::Element(el),
+            ..
+        }) = self.nodes.get(&node_id)
+        else {
+            return false;
+        };
+        if el.attrs.contains_key("disabled") {
+            return false;
+        }
+        if matches!(
+            el.tag.as_str(),
+            "input" | "textarea" | "button" | "select"
+        ) {
+            return true;
+        }
+        if let Some(raw) = el.attrs.get("tabindex") {
+            if let Ok(n) = raw.trim().parse::<i32>() {
+                return n >= 0;
+            }
+        }
+        false
+    }
+
+    /// Returns every focusable element ID in DOM tree pre-order.
+    pub fn focusable_nodes(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        self.collect_focusable_nodes(ROOT_NODE_ID, &mut out);
+        out
+    }
+
+    fn collect_focusable_nodes(&self, node_id: u32, out: &mut Vec<u32>) {
+        let Some(DomNode {
+            kind: NodeKind::Element(el),
+            ..
+        }) = self.nodes.get(&node_id)
+        else {
+            return;
+        };
+        for &child_id in &el.children {
+            if self.is_focusable(child_id) {
+                out.push(child_id);
+            }
+            self.collect_focusable_nodes(child_id, out);
+        }
+    }
+
+    /// Cycles focus in DOM tree pre-order. Forward from `None` selects the first
+    /// focusable node, backward from `None` selects the last.
+    pub fn next_focusable_node(&self, current: Option<u32>, backwards: bool) -> Option<u32> {
+        let focusable = self.focusable_nodes();
+        if focusable.is_empty() {
+            return None;
+        }
+        if let Some(cur) = current {
+            if let Some(idx) = focusable.iter().position(|&id| id == cur) {
+                let next = if backwards {
+                    (idx + focusable.len() - 1) % focusable.len()
+                } else {
+                    (idx + 1) % focusable.len()
+                };
+                return Some(focusable[next]);
+            }
+        }
+        if backwards {
+            focusable.last().copied()
+        } else {
+            focusable.first().copied()
+        }
+    }
+
+    /// Finds a keyboard event callback starting at the focused node and bubbling to the
+    /// virtual root. When nothing is focused, checks the root/document listeners or the
+    /// first listener in DOM pre-order so global shortcuts keep working.
+    pub fn find_key_event_callback(&self, focused: Option<u32>, event_type: u8) -> Option<u32> {
+        if let Some(id) = focused {
+            if self.contains(id) {
+                return self.find_event_callback_bubbling(id, event_type);
+            }
+        }
+        if let Some(cb) = self.find_event_callback_bubbling(ROOT_NODE_ID, event_type) {
+            return Some(cb);
+        }
+        self.find_callback_preorder(ROOT_NODE_ID, event_type)
+    }
+
+    fn find_callback_preorder(&self, node_id: u32, event_type: u8) -> Option<u32> {
+        let DomNode {
+            kind: NodeKind::Element(el),
+            ..
+        } = self.nodes.get(&node_id)?
+        else {
+            return None;
+        };
+        if let Some(&cb) = el.events.get(&event_type) {
+            return Some(cb);
+        }
+        for &child_id in &el.children {
+            if let Some(cb) = self.find_callback_preorder(child_id, event_type) {
+                return Some(cb);
+            }
+        }
+        None
+    }
+
+    /// Resolves and caches an element's style, recomputing only when the CSS rule
+    /// version, focus state or the element's style-dirty flag has changed.
+    pub fn resolve_node_style(&mut self, node_id: u32, is_focused: bool) -> ResolvedStyle {
+        let (tag, classes, inline_style, dirty) = match self.nodes.get(&node_id) {
+            Some(DomNode {
+                kind: NodeKind::Element(el),
+                ..
+            }) => (
+                el.tag.clone(),
+                el.classes.clone(),
+                el.attrs.get("style").cloned(),
+                el.style_dirty,
+            ),
+            _ => return ResolvedStyle::default(),
+        };
+
+        let version = self.css_rules_version;
+        if !dirty {
+            if let Some(entry) = self.style_cache.get(&node_id) {
+                if entry.css_rules_version == version && entry.is_focused == is_focused {
+                    return entry.resolved.clone();
+                }
+            }
+        }
+
+        let resolved = crate::style::resolve_element_style(
+            &tag,
+            &classes,
+            inline_style.as_deref(),
+            &self.css_rules,
+            is_focused,
+        );
+        self.style_resolve_count += 1;
+        if let Some(DomNode {
+            kind: NodeKind::Element(el),
+            ..
+        }) = self.nodes.get_mut(&node_id)
+        {
+            el.style_dirty = false;
+        }
+        self.style_cache.insert(
+            node_id,
+            CachedResolvedStyle {
+                resolved: resolved.clone(),
+                css_rules_version: version,
+                is_focused,
+            },
+        );
+        resolved
     }
 
     pub fn get_event_callback(&self, node_id: u32, event_type: u8) -> Option<u32> {
@@ -134,12 +322,17 @@ impl DomArena {
 
     /// Mutates an attribute directly (used when `<input>` processes user keystrokes).
     pub fn set_attr_direct(&mut self, node_id: u32, key: &str, value: String) {
+        let key_lower = key.to_ascii_lowercase();
+        let affects_style = key_lower == "style" || key_lower == "disabled";
         if let Some(DomNode {
             kind: NodeKind::Element(el),
             ..
         }) = self.nodes.get_mut(&node_id)
         {
-            el.attrs.insert(key.to_owned(), value);
+            el.attrs.insert(key_lower, value);
+            if affects_style {
+                el.style_dirty = true;
+            }
         }
     }
 
@@ -151,7 +344,9 @@ impl DomArena {
         }) = self.nodes.get_mut(&node_id)
         {
             el.attrs.remove(&key.to_ascii_lowercase());
+            el.style_dirty = true;
         }
+        self.style_cache.remove(&node_id);
     }
 
     /// Removes every child subtree of `parent_id` in one operation.
@@ -173,7 +368,9 @@ impl DomArena {
 
     /// Clears all registered CSS rules (used by hot reload).
     pub fn clear_css_rules(&mut self) {
+        self.css_rules_version = self.css_rules_version.wrapping_add(1);
         self.css_rules.clear();
+        self.style_cache.clear();
     }
 
     /// Applies a single decoded [`Command`] to the arena.
@@ -183,6 +380,7 @@ impl DomArena {
                 if node_id == ROOT_NODE_ID {
                     return;
                 }
+                self.style_cache.remove(&node_id);
                 self.nodes.insert(
                     node_id,
                     DomNode {
@@ -194,6 +392,7 @@ impl DomArena {
                             attrs: HashMap::new(),
                             events: HashMap::new(),
                             children: Vec::new(),
+                            style_dirty: true,
                         }),
                     },
                 );
@@ -202,6 +401,7 @@ impl DomArena {
                 if node_id == ROOT_NODE_ID {
                     return;
                 }
+                self.style_cache.remove(&node_id);
                 self.nodes.insert(
                     node_id,
                     DomNode {
@@ -286,6 +486,7 @@ impl DomArena {
                 }) = self.nodes.get_mut(&node_id)
                 {
                     el.classes = class.split_whitespace().map(str::to_owned).collect();
+                    el.style_dirty = true;
                 }
             }
             Command::SetAttr {
@@ -293,12 +494,17 @@ impl DomArena {
                 key,
                 value,
             } => {
+                let key_lower = key.to_ascii_lowercase();
+                let affects_style = key_lower == "style" || key_lower == "disabled";
                 if let Some(DomNode {
                     kind: NodeKind::Element(el),
                     ..
                 }) = self.nodes.get_mut(&node_id)
                 {
-                    el.attrs.insert(key.to_ascii_lowercase(), value);
+                    el.attrs.insert(key_lower, value);
+                    if affects_style {
+                        el.style_dirty = true;
+                    }
                 }
             }
             Command::RegisterEvent {
@@ -327,6 +533,7 @@ impl DomArena {
                 }
             }
             Command::RegisterCssRule { selector, props } => {
+                self.css_rules_version = self.css_rules_version.wrapping_add(1);
                 let rule = CssRule::parse(&selector, &props);
                 if !rule.selectors.is_empty() && !rule.declarations.is_empty() {
                     // Replace existing rule with the same selector in place (supports live CSS hot reload).
@@ -345,6 +552,7 @@ impl DomArena {
                 if node_id == ROOT_NODE_ID {
                     return;
                 }
+                self.style_cache.remove(&node_id);
                 self.nodes.insert(
                     node_id,
                     DomNode {
@@ -382,6 +590,7 @@ impl DomArena {
     fn remove_subtree(&mut self, node_id: u32) {
         let mut stack = vec![node_id];
         while let Some(id) = stack.pop() {
+            self.style_cache.remove(&id);
             if let Some(node) = self.nodes.remove(&id) {
                 if let NodeKind::Element(el) = node.kind {
                     stack.extend(el.children);
@@ -623,4 +832,185 @@ mod tests {
         arena.apply_command(Command::ClearCssRules);
         assert!(arena.css_rules().is_empty());
     }
+    #[test]
+    fn focusability_rules_and_preorder_tab_cycling() {
+        let mut arena = DomArena::new();
+
+        // <div> (non-focusable wrapper)
+        //   <button>  (focusable)
+        //   <div tabindex="-1">  (not focusable)
+        //   <div tabindex="0">  (focusable)
+        //     <input>  (focusable, nested after parent in pre-order)
+        //   <textarea>  (focusable)
+        //   <select disabled>  (disabled -> not focusable)
+        //   <button disabled="true">  (disabled -> not focusable)
+        //   <select>  (focusable)
+        fn mk(arena: &mut DomArena, id: u32, tag: &str) {
+            arena.apply_command(Command::CreateElement {
+                node_id: id,
+                tag: tag.into(),
+            });
+        }
+        mk(&mut arena, 1, "div");
+        arena.apply_command(Command::AppendChild { parent_id: 0, child_id: 1 });
+        mk(&mut arena, 2, "button");
+        arena.apply_command(Command::AppendChild { parent_id: 1, child_id: 2 });
+        mk(&mut arena, 3, "div");
+        arena.apply_command(Command::SetAttr { node_id: 3, key: "tabindex".into(), value: "-1".into() });
+        arena.apply_command(Command::AppendChild { parent_id: 1, child_id: 3 });
+        mk(&mut arena, 4, "div");
+        arena.apply_command(Command::SetAttr { node_id: 4, key: "tabindex".into(), value: "0".into() });
+        arena.apply_command(Command::AppendChild { parent_id: 1, child_id: 4 });
+        mk(&mut arena, 5, "input");
+        arena.apply_command(Command::AppendChild { parent_id: 4, child_id: 5 });
+        mk(&mut arena, 6, "textarea");
+        arena.apply_command(Command::AppendChild { parent_id: 1, child_id: 6 });
+        mk(&mut arena, 7, "select");
+        arena.apply_command(Command::SetAttr { node_id: 7, key: "disabled".into(), value: "true".into() });
+        arena.apply_command(Command::AppendChild { parent_id: 1, child_id: 7 });
+        mk(&mut arena, 8, "button");
+        arena.apply_command(Command::SetAttr { node_id: 8, key: "disabled".into(), value: "".into() });
+        arena.apply_command(Command::AppendChild { parent_id: 1, child_id: 8 });
+        mk(&mut arena, 9, "select");
+        arena.apply_command(Command::AppendChild { parent_id: 1, child_id: 9 });
+
+        assert!(!arena.is_focusable(1));
+        assert!(arena.is_focusable(2));
+        assert!(!arena.is_focusable(3));
+        assert!(arena.is_focusable(4));
+        assert!(arena.is_focusable(5));
+        assert!(arena.is_focusable(6));
+        assert!(!arena.is_focusable(7));
+        assert!(!arena.is_focusable(8));
+        assert!(arena.is_focusable(9));
+
+        // Pre-order: wrapper's focusable child 4 appears before its child 5.
+        assert_eq!(arena.focusable_nodes(), vec![2, 4, 5, 6, 9]);
+
+        // Forward cycle wraps at the end.
+        assert_eq!(arena.next_focusable_node(None, false), Some(2));
+        assert_eq!(arena.next_focusable_node(Some(2), false), Some(4));
+        assert_eq!(arena.next_focusable_node(Some(9), false), Some(2));
+
+        // Backward cycle selects last when unfocused and wraps at the start.
+        assert_eq!(arena.next_focusable_node(None, true), Some(9));
+        assert_eq!(arena.next_focusable_node(Some(2), true), Some(9));
+        assert_eq!(arena.next_focusable_node(Some(5), true), Some(4));
+    }
+
+    #[test]
+    fn keyboard_callbacks_bubble_from_focus_and_fall_back_globally() {
+        let mut arena = DomArena::new();
+        use crate::protocol::{EVENT_KEYDOWN, EVENT_KEYUP};
+
+        // root wrapper 1 with global handler, child button 2 with own handler, input 3.
+        arena.apply_command(Command::CreateElement { node_id: 1, tag: "div".into() });
+        arena.apply_command(Command::AppendChild { parent_id: 0, child_id: 1 });
+        arena.apply_command(Command::RegisterEvent { node_id: 1, event_type: EVENT_KEYDOWN, callback_id: 10 });
+        arena.apply_command(Command::RegisterEvent { node_id: 1, event_type: EVENT_KEYUP, callback_id: 11 });
+        arena.apply_command(Command::CreateElement { node_id: 2, tag: "button".into() });
+        arena.apply_command(Command::AppendChild { parent_id: 1, child_id: 2 });
+        arena.apply_command(Command::RegisterEvent { node_id: 2, event_type: EVENT_KEYDOWN, callback_id: 20 });
+        arena.apply_command(Command::CreateElement { node_id: 3, tag: "input".into() });
+        arena.apply_command(Command::AppendChild { parent_id: 1, child_id: 3 });
+
+        // Focused button gets its own handler.
+        assert_eq!(arena.find_key_event_callback(Some(2), EVENT_KEYDOWN), Some(20));
+        // Focused input has no own keydown, bubbles to root wrapper.
+        assert_eq!(arena.find_key_event_callback(Some(3), EVENT_KEYDOWN), Some(10));
+        // Unfocused: root wrapper/document listener is still found.
+        assert_eq!(arena.find_key_event_callback(None, EVENT_KEYDOWN), Some(10));
+        assert_eq!(arena.find_key_event_callback(None, EVENT_KEYUP), Some(11));
+        // Virtual root listener also works globally.
+        arena.apply_command(Command::RegisterEvent { node_id: 0, event_type: EVENT_KEYUP, callback_id: 99 });
+        assert_eq!(arena.find_key_event_callback(None, EVENT_KEYUP), Some(99));
+    }
+
+    #[test]
+    fn style_cache_hits_and_invalidates_on_class_attr_focus_and_css_rule_changes() {
+        let mut arena = DomArena::new();
+        arena.apply_command(Command::CreateElement { node_id: 1, tag: "input".into() });
+        arena.apply_command(Command::AppendChild { parent_id: 0, child_id: 1 });
+        arena.apply_command(Command::SetClass { node_id: 1, class: "btn".into() });
+        arena.apply_command(Command::RegisterCssRule {
+            selector: ".btn".into(),
+            props: "background-color: #111111;".into(),
+        });
+        let v1 = arena.css_rules_version();
+        assert_eq!(v1, 1);
+
+        // First resolution computes once; repeated calls hit the cache.
+        let first = arena.resolve_node_style(1, false);
+        assert_eq!(first.base.bg, Some(gpui::rgb(0x111111)));
+        assert_eq!(arena.style_resolve_count(), 1);
+        let second = arena.resolve_node_style(1, false);
+        assert_eq!(second.base.bg, Some(gpui::rgb(0x111111)));
+        assert_eq!(arena.style_resolve_count(), 1, "repeated render is a cache hit");
+
+        // Focus change invalidates (even though classes/attrs/rules unchanged).
+        let focused = arena.resolve_node_style(1, true);
+        assert!(focused.base.border_color.is_some());
+        assert_eq!(arena.style_resolve_count(), 2);
+        // Switching back to unfocused recomputes too because cached focus state differs.
+        let _ = arena.resolve_node_style(1, false);
+        assert_eq!(arena.style_resolve_count(), 3);
+        let _ = arena.resolve_node_style(1, false);
+        assert_eq!(arena.style_resolve_count(), 3, "unfocused cache hit restored");
+
+        // SetClass invalidates.
+        arena.apply_command(Command::SetClass { node_id: 1, class: "btn active".into() });
+        let _ = arena.resolve_node_style(1, false);
+        assert_eq!(arena.style_resolve_count(), 4, "SetClass invalidates cache");
+        let _ = arena.resolve_node_style(1, false);
+        assert_eq!(arena.style_resolve_count(), 4);
+
+        // SetAttr("style") invalidates and changes the resolved style.
+        arena.apply_command(Command::SetAttr {
+            node_id: 1,
+            key: "style".into(),
+            value: "color: #ff00aa;".into(),
+        });
+        let styled = arena.resolve_node_style(1, false);
+        assert_eq!(styled.base.text_color, Some(gpui::rgb(0xff00aa)));
+        assert_eq!(arena.style_resolve_count(), 5, "SetAttr(style) invalidates cache");
+
+        // SetAttr("disabled") also invalidates.
+        arena.apply_command(Command::SetAttr {
+            node_id: 1,
+            key: "disabled".into(),
+            value: "true".into(),
+        });
+        let _ = arena.resolve_node_style(1, false);
+        assert_eq!(arena.style_resolve_count(), 6, "SetAttr(disabled) invalidates cache");
+
+        // RemoveAttr invalidates.
+        arena.apply_command(Command::RemoveAttr {
+            node_id: 1,
+            key: "style".into(),
+        });
+        let _ = arena.resolve_node_style(1, false);
+        assert_eq!(arena.style_resolve_count(), 7, "RemoveAttr invalidates cache");
+        let _ = arena.resolve_node_style(1, false);
+        assert_eq!(arena.style_resolve_count(), 7);
+
+        // RegisterCssRule bumps version and invalidates all nodes.
+        arena.apply_command(Command::RegisterCssRule {
+            selector: ".btn".into(),
+            props: "background-color: #222222;".into(),
+        });
+        assert_eq!(arena.css_rules_version(), 2);
+        let updated = arena.resolve_node_style(1, false);
+        assert_eq!(updated.base.bg, Some(gpui::rgb(0x222222)));
+        assert_eq!(arena.style_resolve_count(), 8, "RegisterCssRule invalidates cache");
+
+        // ClearCssRules bumps version and invalidates.
+        arena.apply_command(Command::ClearCssRules);
+        assert_eq!(arena.css_rules_version(), 3);
+        let cleared = arena.resolve_node_style(1, false);
+        assert!(cleared.base.bg.is_some()); // default button bg still present
+        assert_eq!(arena.style_resolve_count(), 9, "ClearCssRules invalidates cache");
+        let _ = arena.resolve_node_style(1, false);
+        assert_eq!(arena.style_resolve_count(), 9);
+    }
+
 }
