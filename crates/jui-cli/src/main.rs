@@ -8,6 +8,10 @@ use std::thread;
 use std::time::Duration;
 
 use jui_compiler::{compile_file, CompileOutput};
+use jui_lsp::manifest::{
+    join_classpath, join_classpath_with_runtime, load_manifest, resolve_assets_dir,
+    resolve_classpath,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -44,16 +48,18 @@ fn print_usage() {
 jui - Compiler and runner for JUI (.jui) single-file Java GUI components
 
 USAGE:
-    jui compile <input_dir_or_file> --out <out_dir>
+    jui compile <input_dir_or_file> --out <out_dir> [OPTIONS]
     jui run <dir_or_entry.jui> [OPTIONS]
     jui dev <dir_or_entry.jui> [OPTIONS]
     jui lsp                  Start the Language Server Protocol server over stdio
 
-RUN / DEV OPTIONS:
-    --title <TITLE>          Window title (default: \"JUI App\")
-    --width <PX>             Window width in pixels (default: 900)
-    --height <PX>            Window height in pixels (default: 650)
+OPTIONS (jui.toml in the project directory is loaded automatically when present):
+    --title <TITLE>          Window title (default: \"JUI App\" or [app].name)
+    --width <PX>             Window width in pixels (default: 900 or [app].width)
+    --height <PX>            Window height in pixels (default: 650 or [app].height)
     --runtime-cp <PATH>      Classpath for dev.jui runtime classes
+    --cp <PATH[:PATH...]>    Project classpath entry/glob, repeatable (extends [java].classpath)
+    --assets <DIR>           Static assets root directory (overrides [app].assets)
     --native-lib <PATH>      Path to libjui_gpui native shared library
     -h, --help               Print help"
     );
@@ -63,21 +69,27 @@ RUN / DEV OPTIONS:
 struct CompileArgs {
     input: PathBuf,
     out_dir: PathBuf,
+    cp: Vec<String>,
+    assets: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct RunArgs {
     target: PathBuf,
-    title: String,
-    width: u32,
-    height: u32,
+    title: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
     runtime_cp: Option<PathBuf>,
     native_lib: Option<PathBuf>,
+    cp: Vec<String>,
+    assets: Option<PathBuf>,
 }
 
 fn parse_compile_args(args: &[String]) -> Result<CompileArgs, String> {
     let mut input: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
+    let mut cp: Vec<String> = Vec::new();
+    let mut assets: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -91,6 +103,26 @@ fn parse_compile_args(args: &[String]) -> Result<CompileArgs, String> {
             }
             arg if arg.starts_with("--out=") => {
                 out_dir = Some(PathBuf::from(&arg["--out=".len()..]));
+            }
+            "--cp" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --cp".to_string())?;
+                cp.push(val.clone());
+            }
+            arg if arg.starts_with("--cp=") => {
+                cp.push(arg["--cp=".len()..].to_string());
+            }
+            "--assets" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --assets".to_string())?;
+                assets = Some(PathBuf::from(val));
+            }
+            arg if arg.starts_with("--assets=") => {
+                assets = Some(PathBuf::from(&arg["--assets=".len()..]));
             }
             arg if arg.starts_with('-') => {
                 return Err(format!("Unknown option `{arg}` for `jui compile`"));
@@ -107,59 +139,71 @@ fn parse_compile_args(args: &[String]) -> Result<CompileArgs, String> {
 
     let input = input.ok_or_else(|| "Usage: jui compile <input_dir_or_file> --out <out_dir>".to_string())?;
     let out_dir = out_dir.ok_or_else(|| "Missing required `--out <out_dir>` option".to_string())?;
-    Ok(CompileArgs { input, out_dir })
+    Ok(CompileArgs {
+        input,
+        out_dir,
+        cp,
+        assets,
+    })
 }
 
 fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
     let mut target: Option<PathBuf> = None;
-    let mut title = "JUI App".to_string();
-    let mut width: u32 = 900;
-    let mut height: u32 = 650;
+    let mut title: Option<String> = None;
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
     let mut runtime_cp: Option<PathBuf> = None;
     let mut native_lib: Option<PathBuf> = None;
+    let mut cp: Vec<String> = Vec::new();
+    let mut assets: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--title" => {
                 i += 1;
-                title = args
-                    .get(i)
-                    .ok_or_else(|| "Missing value for --title".to_string())?
-                    .clone();
+                title = Some(
+                    args.get(i)
+                        .ok_or_else(|| "Missing value for --title".to_string())?
+                        .clone(),
+                );
             }
             arg if arg.starts_with("--title=") => {
-                title = arg["--title=".len()..].to_string();
+                title = Some(arg["--title=".len()..].to_string());
             }
             "--width" => {
                 i += 1;
                 let v = args
                     .get(i)
                     .ok_or_else(|| "Missing value for --width".to_string())?;
-                width = v
-                    .parse::<u32>()
-                    .map_err(|_| format!("Invalid --width value `{v}`"))?;
+                width = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| format!("Invalid --width value `{v}`"))?,
+                );
             }
             arg if arg.starts_with("--width=") => {
                 let v = &arg["--width=".len()..];
-                width = v
-                    .parse::<u32>()
-                    .map_err(|_| format!("Invalid --width value `{v}`"))?;
+                width = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| format!("Invalid --width value `{v}`"))?,
+                );
             }
             "--height" => {
                 i += 1;
                 let v = args
                     .get(i)
                     .ok_or_else(|| "Missing value for --height".to_string())?;
-                height = v
-                    .parse::<u32>()
-                    .map_err(|_| format!("Invalid --height value `{v}`"))?;
+                height = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| format!("Invalid --height value `{v}`"))?,
+                );
             }
             arg if arg.starts_with("--height=") => {
                 let v = &arg["--height=".len()..];
-                height = v
-                    .parse::<u32>()
-                    .map_err(|_| format!("Invalid --height value `{v}`"))?;
+                height = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| format!("Invalid --height value `{v}`"))?,
+                );
             }
             "--runtime-cp" => {
                 i += 1;
@@ -180,6 +224,26 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
             }
             arg if arg.starts_with("--native-lib=") => {
                 native_lib = Some(PathBuf::from(&arg["--native-lib=".len()..]));
+            }
+            "--cp" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --cp".to_string())?;
+                cp.push(v.clone());
+            }
+            arg if arg.starts_with("--cp=") => {
+                cp.push(arg["--cp=".len()..].to_string());
+            }
+            "--assets" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --assets".to_string())?;
+                assets = Some(PathBuf::from(v));
+            }
+            arg if arg.starts_with("--assets=") => {
+                assets = Some(PathBuf::from(&arg["--assets=".len()..]));
             }
             arg if arg.starts_with('-') => {
                 return Err(format!("Unknown option `{arg}` for `jui run`"));
@@ -202,11 +266,28 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
         height,
         runtime_cp,
         native_lib,
+        cp,
+        assets,
     })
 }
 
 fn cmd_compile(raw_args: &[String]) -> Result<(), String> {
     let args = parse_compile_args(raw_args)?;
+    let proj_dir = if args.input.is_file() {
+        args.input
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    } else {
+        args.input.clone()
+    };
+    // Validate jui.toml (if present) and resolve classpath/assets flags even though
+    // `jui compile` emits generated Java source rather than invoking javac itself.
+    let manifest = load_manifest(&proj_dir)?;
+    let _classpath = resolve_classpath(&proj_dir, manifest.as_ref(), &args.cp)?;
+    let _assets_dir = resolve_assets_dir(&proj_dir, manifest.as_ref(), args.assets.as_deref());
+
     let compiled = compile_input_to_dir(&args.input, &args.out_dir)?;
     for (src, out_path, _) in &compiled {
         println!("Compiled {} -> {}", src.display(), out_path.display());
@@ -217,28 +298,25 @@ fn cmd_compile(raw_args: &[String]) -> Result<(), String> {
 fn cmd_run(raw_args: &[String]) -> Result<(), String> {
     let args = parse_run_args(raw_args)?;
 
-    let (proj_dir, requested_entry) = if args.target.is_file() {
-        let stem = args
-            .target
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| format!("Invalid entry file `{}`", args.target.display()))?
-            .to_string();
-        let parent = args
-            .target
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
-        (parent, Some(stem))
-    } else if args.target.is_dir() {
-        (args.target.clone(), None)
-    } else {
-        return Err(format!(
-            "Target `{}` does not exist",
-            args.target.display()
-        ));
-    };
+    let (proj_dir, explicit_entry) = resolve_project_target(&args.target)?;
+    let manifest = load_manifest(&proj_dir)?;
+    let requested_entry = explicit_entry.or_else(|| {
+        entry_component_from_manifest(manifest.as_ref().and_then(|m| m.app.entry.as_deref()))
+    });
+    let title = args
+        .title
+        .or_else(|| manifest.as_ref().and_then(|m| m.app.name.clone()))
+        .unwrap_or_else(|| "JUI App".to_string());
+    let width = args
+        .width
+        .or_else(|| manifest.as_ref().and_then(|m| m.app.width))
+        .unwrap_or(900);
+    let height = args
+        .height
+        .or_else(|| manifest.as_ref().and_then(|m| m.app.height))
+        .unwrap_or(650);
+    let project_cp = resolve_classpath(&proj_dir, manifest.as_ref(), &args.cp)?;
+    let assets_dir = resolve_assets_dir(&proj_dir, manifest.as_ref(), args.assets.as_deref());
 
     let build_dir = proj_dir.join(".jui-build");
     let src_dir = build_dir.join("src");
@@ -277,9 +355,9 @@ public final class JuiEntrypoint {{\n\
         dev.jui.App.run(\"{}\", {}, {}, {}::new);\n\
     }}\n\
 }}\n",
-        jui_compiler::codegen::escape_java_string(&args.title),
-        args.width,
-        args.height,
+        jui_compiler::codegen::escape_java_string(&title),
+        width,
+        height,
         entry_fqn
     );
     fs::write(&entrypoint_path, entrypoint_src)
@@ -295,13 +373,14 @@ public final class JuiEntrypoint {{\n\
         })?,
     };
     let native_lib = args.native_lib.or_else(|| detect_native_lib(&proj_dir));
+    let javac_cp = join_classpath_with_runtime(&runtime_cp, &project_cp)?;
 
     // 4. Invoke javac
     let javac = find_jdk_tool("javac");
     let mut javac_cmd = Command::new(&javac);
     javac_cmd
         .arg("-cp")
-        .arg(&runtime_cp)
+        .arg(&javac_cp)
         .arg("-d")
         .arg(&classes_dir);
     for (_, java_path, _) in &compiled {
@@ -334,15 +413,20 @@ public final class JuiEntrypoint {{\n\
 
     // 5. Invoke java
     let java = find_jdk_tool("java");
-    let cp_sep = if cfg!(windows) { ";" } else { ":" };
-    let full_cp = format!("{}{cp_sep}{}", runtime_cp.display(), classes_dir.display());
+    let mut runtime_entries = vec![runtime_cp, classes_dir];
+    runtime_entries.extend(project_cp.iter().cloned());
+    let full_cp = join_classpath(&runtime_entries)?;
 
     let mut java_cmd = Command::new(&java);
     java_cmd.arg("--enable-native-access=ALL-UNNAMED");
     if let Some(lib) = &native_lib {
         java_cmd.arg(format!("-Djui.native.lib={}", lib.display()));
     }
-    java_cmd.arg("-cp").arg(&full_cp).arg("JuiEntrypoint");
+    java_cmd
+        .env("JUI_ASSETS_DIR", &assets_dir)
+        .arg("-cp")
+        .arg(&full_cp)
+        .arg("JuiEntrypoint");
 
     let status = java_cmd
         .status()
@@ -360,7 +444,26 @@ public final class JuiEntrypoint {{\n\
 fn cmd_dev(raw_args: &[String]) -> Result<(), String> {
     let args = parse_run_args(raw_args)?;
 
-    let (proj_dir, requested_entry) = resolve_project_target(&args.target)?;
+    let (proj_dir, explicit_entry) = resolve_project_target(&args.target)?;
+    let manifest = load_manifest(&proj_dir)?;
+    let requested_entry = explicit_entry.or_else(|| {
+        entry_component_from_manifest(manifest.as_ref().and_then(|m| m.app.entry.as_deref()))
+    });
+    let title = args
+        .title
+        .or_else(|| manifest.as_ref().and_then(|m| m.app.name.clone()))
+        .unwrap_or_else(|| "JUI App".to_string());
+    let width = args
+        .width
+        .or_else(|| manifest.as_ref().and_then(|m| m.app.width))
+        .unwrap_or(900);
+    let height = args
+        .height
+        .or_else(|| manifest.as_ref().and_then(|m| m.app.height))
+        .unwrap_or(650);
+    let project_cp = resolve_classpath(&proj_dir, manifest.as_ref(), &args.cp)?;
+    let assets_dir = resolve_assets_dir(&proj_dir, manifest.as_ref(), args.assets.as_deref());
+
     let runtime_cp = match args.runtime_cp {
         Some(p) => p,
         None => detect_runtime_cp(&proj_dir).ok_or_else(|| {
@@ -384,6 +487,7 @@ fn cmd_dev(raw_args: &[String]) -> Result<(), String> {
         &proj_dir,
         requested_entry.as_deref(),
         &runtime_cp,
+        &project_cp,
         &dev_build_root,
         generation,
     );
@@ -394,13 +498,17 @@ fn cmd_dev(raw_args: &[String]) -> Result<(), String> {
     if let Some(lib) = &native_lib {
         java_cmd.arg(format!("-Djui.native.lib={}", lib.display()));
     }
+    let mut dev_cp_entries = vec![runtime_cp.clone()];
+    dev_cp_entries.extend(project_cp.iter().cloned());
+    let dev_cp = join_classpath(&dev_cp_entries)?;
     java_cmd
+        .env("JUI_ASSETS_DIR", &assets_dir)
         .arg("-cp")
-        .arg(&runtime_cp)
+        .arg(&dev_cp)
         .arg("dev.jui.DevRunner")
-        .arg(&args.title)
-        .arg(args.width.to_string())
-        .arg(args.height.to_string());
+        .arg(&title)
+        .arg(width.to_string())
+        .arg(height.to_string());
 
     match &initial_build {
         Ok((classes_dir, entry_fqn)) => {
@@ -465,6 +573,7 @@ fn cmd_dev(raw_args: &[String]) -> Result<(), String> {
             &proj_dir,
             requested_entry.as_deref(),
             &runtime_cp,
+            &project_cp,
             &dev_build_root,
             generation,
         ) {
@@ -506,10 +615,23 @@ fn resolve_project_target(target: &Path) -> Result<(PathBuf, Option<String>), St
     }
 }
 
+fn entry_component_from_manifest(entry: Option<&str>) -> Option<String> {
+    let entry = entry?.trim();
+    if entry.is_empty() {
+        return None;
+    }
+    Path::new(entry)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 fn build_dev_generation(
     proj_dir: &Path,
     requested_entry: Option<&str>,
     runtime_cp: &Path,
+    project_cp: &[PathBuf],
     dev_build_root: &Path,
     generation: u64,
 ) -> Result<(PathBuf, String), String> {
@@ -534,11 +656,12 @@ fn build_dev_generation(
         None => entry_output.component_name.clone(),
     };
 
+    let javac_cp = join_classpath_with_runtime(runtime_cp, project_cp)?;
     let javac = find_jdk_tool("javac");
     let mut javac_cmd = Command::new(&javac);
     javac_cmd
         .arg("-cp")
-        .arg(runtime_cp)
+        .arg(&javac_cp)
         .arg("-d")
         .arg(&classes_dir);
     for (_, java_path, _) in &compiled {
@@ -914,13 +1037,24 @@ mod tests {
 
     #[test]
     fn parses_compile_args() {
-        let args: Vec<String> = vec!["examples/counter", "--out", "/tmp/out"]
-            .into_iter()
-            .map(String::from)
-            .collect();
+        let args: Vec<String> = vec![
+            "examples/counter",
+            "--out",
+            "/tmp/out",
+            "--cp",
+            "libs/a.jar",
+            "--cp=libs/b.jar",
+            "--assets",
+            "static",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
         let parsed = parse_compile_args(&args).unwrap();
         assert_eq!(parsed.input, PathBuf::from("examples/counter"));
         assert_eq!(parsed.out_dir, PathBuf::from("/tmp/out"));
+        assert_eq!(parsed.cp, vec!["libs/a.jar".to_string(), "libs/b.jar".to_string()]);
+        assert_eq!(parsed.assets, Some(PathBuf::from("static")));
     }
 
     #[test]
@@ -937,17 +1071,148 @@ mod tests {
             "/cp",
             "--native-lib",
             "/lib/libjui_gpui.so",
+            "--cp",
+            "libs/a.jar",
+            "--assets=public",
         ]
         .into_iter()
         .map(String::from)
         .collect();
         let parsed = parse_run_args(&args).unwrap();
         assert_eq!(parsed.target, PathBuf::from("examples/counter"));
-        assert_eq!(parsed.title, "Demo");
-        assert_eq!(parsed.width, 1024);
-        assert_eq!(parsed.height, 768);
+        assert_eq!(parsed.title.as_deref(), Some("Demo"));
+        assert_eq!(parsed.width, Some(1024));
+        assert_eq!(parsed.height, Some(768));
         assert_eq!(parsed.runtime_cp, Some(PathBuf::from("/cp")));
         assert_eq!(parsed.native_lib, Some(PathBuf::from("/lib/libjui_gpui.so")));
+        assert_eq!(parsed.cp, vec!["libs/a.jar".to_string()]);
+        assert_eq!(parsed.assets, Some(PathBuf::from("public")));
+    }
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf()
+    }
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = env::temp_dir().join(format!(
+            "jui-cli-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn zero_config_examples_counter_compiles_without_manifest() {
+        let counter = repo_root().join("examples/counter");
+        assert!(
+            jui_lsp::manifest::load_manifest(&counter).unwrap().is_none(),
+            "examples/counter should remain zero-config"
+        );
+        assert!(entry_component_from_manifest(None).is_none());
+        assert!(resolve_classpath(&counter, None, &[]).unwrap().is_empty());
+        assert_eq!(
+            resolve_assets_dir(&counter, None, None),
+            counter
+        );
+
+        let out = unique_temp_dir("counter-compile");
+        let compiled = compile_input_to_dir(&counter, &out).unwrap();
+        assert!(compiled.iter().any(|(_, _, o)| o.component_name == "App"));
+        assert!(compiled
+            .iter()
+            .any(|(_, _, o)| o.component_name == "TodoRow"));
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn manifest_jar_project_builds_dev_generation() {
+        let runtime_cp = repo_root().join("java/jui-runtime/build/classes");
+        if !runtime_cp.is_dir() {
+            // Skip if runtime classes haven't been built in this environment.
+            return;
+        }
+
+        let dir = unique_temp_dir("jar-build");
+        fs::create_dir_all(dir.join("libs")).unwrap();
+        fs::create_dir_all(dir.join("ext-src/extlib")).unwrap();
+        fs::create_dir_all(dir.join("ext-classes")).unwrap();
+        fs::write(
+            dir.join("ext-src/extlib/Greeter.java"),
+            "package extlib;\npublic final class Greeter {\n    public static String greet() { return \"hi\"; }\n}\n",
+        )
+        .unwrap();
+
+        let javac = find_jdk_tool("javac");
+        let compiled_ext = Command::new(&javac)
+            .arg("-d")
+            .arg(dir.join("ext-classes"))
+            .arg(dir.join("ext-src/extlib/Greeter.java"))
+            .output()
+            .unwrap();
+        assert!(compiled_ext.status.success(), "javac ext lib failed");
+        let jar_bin = javac.parent().unwrap().join("jar");
+        let jarred = Command::new(&jar_bin)
+            .arg("--create")
+            .arg("--file")
+            .arg(dir.join("libs/greeter.jar"))
+            .arg("-C")
+            .arg(dir.join("ext-classes"))
+            .arg(".")
+            .output()
+            .unwrap();
+        assert!(jarred.status.success(), "jar creation failed");
+
+        fs::write(
+            dir.join("jui.toml"),
+            "[app]\nname = \"Jar App\"\nentry = \"App.jui\"\nwidth = 1024\nheight = 720\nassets = \"static\"\n\n[java]\nclasspath = [\"libs/*.jar\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("App.jui"),
+            "<script>\npackage jarapp;\nimport extlib.Greeter;\nString msg = $state(Greeter.greet());\n</script>\n<div>{msg}</div>\n",
+        )
+        .unwrap();
+
+        let manifest = jui_lsp::manifest::load_manifest(&dir).unwrap().unwrap();
+        assert_eq!(manifest.app.name.as_deref(), Some("Jar App"));
+        assert_eq!(manifest.app.width, Some(1024));
+        assert_eq!(manifest.app.height, Some(720));
+        let entry = entry_component_from_manifest(manifest.app.entry.as_deref());
+        assert_eq!(entry.as_deref(), Some("App"));
+        let project_cp = resolve_classpath(&dir, Some(&manifest), &[]).unwrap();
+        assert_eq!(project_cp, vec![dir.join("libs/greeter.jar")]);
+        assert_eq!(
+            resolve_assets_dir(&dir, Some(&manifest), None),
+            dir.join("static")
+        );
+
+        let build_root = dir.join(".jui-build/dev");
+        fs::create_dir_all(&build_root).unwrap();
+        let built = build_dev_generation(
+            &dir,
+            entry.as_deref(),
+            &runtime_cp,
+            &project_cp,
+            &build_root,
+            1,
+        );
+        assert!(built.is_ok(), "dev generation build failed: {built:?}");
+        let (classes_dir, fqn) = built.unwrap();
+        assert_eq!(fqn, "jarapp.App");
+        assert!(classes_dir.join("jarapp/App.class").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

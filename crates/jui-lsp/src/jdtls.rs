@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::manifest::{load_manifest, resolve_classpath};
 use crate::protocol::{
     make_notification, make_response, path_to_uri, read_message, uri_to_path, write_message,
 };
@@ -84,7 +85,19 @@ impl JdtlsProxy {
         fs::create_dir_all(&bin_dir).ok()?;
         fs::create_dir_all(&data_dir).ok()?;
 
-        write_eclipse_project_files(&project_dir, runtime_cp.as_deref()).ok()?;
+        let project_classpath = load_manifest(&project_root)
+            .ok()
+            .flatten()
+            .and_then(|manifest| {
+                resolve_classpath(&project_root, Some(&manifest), &[]).ok()
+            })
+            .unwrap_or_default();
+        write_eclipse_project_files(
+            &project_dir,
+            runtime_cp.as_deref(),
+            &project_classpath,
+        )
+        .ok()?;
 
         let mut cmd = Command::new(&jdtls_bin);
         if let Some(java) = &java_bin {
@@ -1132,6 +1145,7 @@ fn make_workspace_dir(project_root: &Path) -> PathBuf {
 fn write_eclipse_project_files(
     project_dir: &Path,
     runtime_cp: Option<&Path>,
+    project_classpath: &[PathBuf],
 ) -> std::io::Result<()> {
     let project_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <projectDescription>
@@ -1151,6 +1165,12 @@ fn write_eclipse_project_files(
 "#;
     fs::write(project_dir.join(".project"), project_xml)?;
 
+    let classpath = eclipse_classpath_xml(runtime_cp, project_classpath);
+    fs::write(project_dir.join(".classpath"), classpath)?;
+    Ok(())
+}
+
+fn eclipse_classpath_xml(runtime_cp: Option<&Path>, project_classpath: &[PathBuf]) -> String {
     let mut classpath = String::from(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <classpath>
@@ -1159,18 +1179,22 @@ fn write_eclipse_project_files(
 "#,
     );
     if let Some(cp) = runtime_cp {
-        let escaped = xml_escape(&cp.to_string_lossy());
-        classpath.push_str(&format!(
-            "    <classpathentry kind=\"lib\" path=\"{escaped}\"/>\n"
-        ));
+        classpath.push_str(&eclipse_lib_entry(cp));
+    }
+    for cp in project_classpath {
+        classpath.push_str(&eclipse_lib_entry(cp));
     }
     classpath.push_str(
         r#"    <classpathentry kind="output" path="bin"/>
 </classpath>
 "#,
     );
-    fs::write(project_dir.join(".classpath"), classpath)?;
-    Ok(())
+    classpath
+}
+
+fn eclipse_lib_entry(path: &Path) -> String {
+    let escaped = xml_escape(&path.to_string_lossy());
+    format!("    <classpathentry kind=\"lib\" path=\"{escaped}\"/>\n")
 }
 
 fn xml_escape(s: &str) -> String {
@@ -1291,4 +1315,23 @@ fn java_major_version(java_bin: &Path) -> Option<u32> {
     let ver = &rest[..quote_end];
     let major_str = ver.split('.').next()?;
     major_str.parse::<u32>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eclipse_classpath_includes_runtime_and_project_jars() {
+        let xml = eclipse_classpath_xml(
+            Some(Path::new("/rt/classes")),
+            &[
+                PathBuf::from("/proj/libs/a&b.jar"),
+                PathBuf::from("/proj/libs/other.jar"),
+            ],
+        );
+        assert!(xml.contains(r#"<classpathentry kind="lib" path="/rt/classes"/>"#));
+        assert!(xml.contains(r#"<classpathentry kind="lib" path="/proj/libs/a&amp;b.jar"/>"#));
+        assert!(xml.contains(r#"<classpathentry kind="lib" path="/proj/libs/other.jar"/>"#));
+    }
 }
