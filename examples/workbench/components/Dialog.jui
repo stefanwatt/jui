@@ -1,0 +1,84 @@
+<script>
+    package workbench.components;
+
+    String title = $prop("Details");
+    boolean open = $bindable(false);
+    Snippet0 content = $prop(null);
+    Runnable onconfirm = $prop(() -> {});
+    String confirmLabel = $prop("Confirm");
+
+    void close() {
+        open = false;
+    }
+
+    void confirm() {
+        Runnable callback = onconfirm;
+        if (callback != null) {
+            callback.run();
+        }
+        open = false;
+    }
+</script>
+
+{#if open}
+    <div class="dialog-backdrop">
+        <div class="dialog flex flex-col gap-3 p-4" role="dialog" aria-label={title}>
+            {@const var dialogTitleText = "Dialog: " + title}
+            <div class="dialog-header flex flex-row items-center justify-between gap-2">
+                <h2 class="dialog-title" aria-label={dialogTitleText}>{title}</h2>
+                <button class="dialog-close" onclick={close} aria-label="Close dialog">×</button>
+            </div>
+            <div class="dialog-body">
+                {@render content?.()}
+            </div>
+            <div class="dialog-footer flex flex-row justify-between gap-2">
+                <button class="btn dialog-cancel" onclick={close}>Cancel</button>
+                <button class="btn btn-primary dialog-confirm" onclick={confirm}>{confirmLabel}</button>
+            </div>
+        </div>
+    </div>
+{/if}
+
+<style>
+    .dialog-backdrop {
+        background-color: #11111b;
+        padding: 24px;
+    }
+    .dialog {
+        background-color: #1e1e2e;
+        color: #cdd6f4;
+        border-radius: 12px;
+        border-color: #585b70;
+        border-width: 1px;
+    }
+    .dialog-title {
+        color: #cdd6f4;
+    }
+    .dialog-close {
+        background-color: #313244;
+        color: #cdd6f4;
+        border-radius: 6px;
+        padding: 4px 10px;
+    }
+    .dialog-close:hover {
+        background-color: #f38ba8;
+    }
+    .dialog-body {
+        color: #bac2de;
+    }
+    .dialog-cancel {
+        background-color: #313244;
+        color: #cdd6f4;
+        padding: 6px 12px;
+        border-radius: 8px;
+    }
+    .dialog-confirm {
+        background-color: #a6e3a1;
+        color: #11111b;
+        padding: 6px 12px;
+        border-radius: 8px;
+    }
+    .dialog-confirm:hover {
+        background-color: #94e2d5;
+    }
+</style>

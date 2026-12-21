@@ -1924,3 +1924,265 @@ fn inline_fixture_create_subscriber_lifecycle_inside_if() {
     assert!(app.arena().root_children().is_empty());
 }
 
+
+#[test]
+fn workbench_example_full_pipeline_e2e_smoke() {
+    let mut app = E2eProject::from_dir(support::repo_root().join("examples/workbench"))
+        .entry("App")
+        .mount()
+        .expect("workbench E2E pipeline (.jui -> javac + jui.toml JARs -> runtime -> DomArena) should succeed");
+
+    // ---- Initial mount: sidebar/main split, 520-row scrollable DataList, icons, context, async ----
+    let root = app.one_by_class("workbench");
+    assert_eq!(app.element(root).tag, "div");
+    let data_list = app.one_by_class("data-list");
+    let list_classes = app.classes(data_list);
+    assert!(list_classes.iter().any(|c| c == "overflow-y-auto"));
+    assert!(list_classes.iter().any(|c| c == "min-h-0"));
+    assert_eq!(app.find_by_class("task-row").len(), 520);
+    let first_row = app.find_by_class("task-row")[0];
+    assert_eq!(
+        app.text_content(app.one_descendant_by_class(first_row, "task-title")),
+        "[ ] Task 001 work"
+    );
+    assert_eq!(app.text_content(app.one_by_class("visible-count")), "Showing 520 of 520");
+    assert_eq!(app.text_content(app.one_by_class("search-state")), "Search: bound");
+    assert_eq!(
+        app.text_content(app.one_by_class("async-load-result")),
+        "Workspace ready — 520 tasks"
+    );
+    assert_eq!(app.text_content(app.one_by_class("async-save-result")), "No saves yet");
+    assert_eq!(app.text_content(app.one_by_class("theme-label")), "Theme: midnight");
+    assert_eq!(app.text_content(app.one_by_class("saved-label")), "Last save: never");
+    let svg_sources: Vec<Option<&str>> = app
+        .find_by_tag("svg")
+        .into_iter()
+        .map(|id| app.attr(id, "src"))
+        .collect();
+    assert!(svg_sources.contains(&Some("icons/search.svg")));
+    assert!(svg_sources.contains(&Some("icons/plus.svg")));
+    assert!(svg_sources.contains(&Some("icons/trash.svg")));
+    assert_eq!(app.text_content(app.one_by_class("risky-preview")), "Preview healthy");
+
+    // ---- Search live filter via bind:value + bind:this + @render row snippet ----
+    let search = app.one_by_class("search-input");
+    assert_eq!(app.attr(search, "placeholder"), Some("Search tasks..."));
+    let search_cb = app
+        .callback(search, EVENT_INPUT)
+        .expect("search input has onInput callback");
+    let search_out = app.input(search_cb, "Task 519").expect("type search query");
+    assert!(!search_out.commands.is_empty());
+    assert_eq!(app.attr(search, "value"), Some("Task 519"));
+    assert_eq!(app.find_by_class("task-row").len(), 1);
+    assert_eq!(
+        app.text_content(app.one_descendant_by_class(app.one_by_class("task-row"), "task-title")),
+        "[ ] Task 519 idea"
+    );
+    assert_eq!(app.text_content(app.one_by_class("visible-count")), "Showing 1 of 520");
+
+    // Empty search result renders {#each}{:else} branch + empty snippet with check icon.
+    let no_match = app.input(search_cb, "no-such-task-xyz").expect("type unmatched query");
+    assert!(no_match.commands.iter().any(|c| matches!(c, DomCommand::RemoveNode { .. })));
+    assert!(app.find_by_class("task-row").is_empty());
+    assert_eq!(app.text_content(app.one_by_class("empty-text")), "No matching tasks");
+    assert!(app.find_by_tag("svg").iter().any(|&id| app.attr(id, "src") == Some("icons/check.svg")));
+    assert_eq!(app.text_content(app.one_by_class("visible-count")), "Showing 0 of 520");
+
+    let clear_search_btn = app.one_by_class("clear-search");
+    click_node(&mut app, clear_search_btn);
+    assert_eq!(app.attr(search, "value"), Some(""));
+    assert_eq!(app.find_by_class("task-row").len(), 520);
+
+    // ---- <select bind:value={filter}> filters done/open ----
+    let select = app.one_by_class("filter-select");
+    let select_cb = app
+        .callback(select, EVENT_CHANGE)
+        .expect("filter select has onChange callback");
+    app.change(select_cb, "done").expect("select done filter");
+    assert_eq!(app.attr(select, "value"), Some("done"));
+    assert_eq!(app.find_by_class("task-row").len(), 130);
+    assert_eq!(app.text_content(app.one_by_class("visible-count")), "Showing 130 of 520");
+    assert!(app
+        .find_by_class("task-row")
+        .iter()
+        .all(|&row| app.classes(row).iter().any(|c| c == "done")));
+    app.change(select_cb, "all").expect("select all filter");
+    assert_eq!(app.find_by_class("task-row").len(), 520);
+
+    // ---- <input type="checkbox" bind:checked={compact}> toggles compact class ----
+    let checkbox = app.one_by_class("compact-check");
+    assert_eq!(app.attr(checkbox, "checked"), Some("false"));
+    let check_cb = app
+        .callback(checkbox, EVENT_CHANGE)
+        .expect("checkbox has onChange callback");
+    app.change(check_cb, "true").expect("check compact");
+    assert_eq!(app.attr(checkbox, "checked"), Some("true"));
+    assert!(app.classes(root).iter().any(|c| c == "compact"));
+    let first_row_id = app.find_by_class("task-row")[0];
+    assert!(app
+        .classes(first_row_id)
+        .iter()
+        .any(|c| c == "compact-row"));
+    app.change(check_cb, "false").expect("uncheck compact");
+    assert!(!app.classes(root).iter().any(|c| c == "compact"));
+
+    // ---- Multi-line <textarea bind:value={notes}> ----
+    let textarea = app.one_by_class("notes-input");
+    let notes_cb = app
+        .callback(textarea, EVENT_INPUT)
+        .expect("notes textarea has onInput callback");
+    let multiline = "line one\nline two\nline three";
+    app.input(notes_cb, multiline).expect("type multiline notes");
+    assert_eq!(app.attr(textarea, "value"), Some(multiline));
+    assert_eq!(app.text_content(app.one_by_class("notes-preview")), multiline);
+
+    // ---- Row selection + keyed detail update ----
+    let second_row = app.find_by_class("task-row")[1];
+    let second_select = app.one_descendant_by_class(second_row, "task-select");
+    click_node(&mut app, second_select);
+    assert_eq!(app.text_content(app.one_by_class("selected-title")), "Task 002 personal");
+    let second_row_id = app.find_by_class("task-row")[1];
+    assert!(app
+        .classes(second_row_id)
+        .iter()
+        .any(|c| c == "selected"));
+    let open_dialog_btn = app.one_by_class("open-dialog");
+    assert_eq!(app.attr(open_dialog_btn, "disabled"), Some("false"));
+
+    // ---- Tabs component: bind:active + @const + @render tabLabel ----
+    let tab_buttons = app.find_by_class("tab-btn");
+    assert_eq!(tab_buttons.len(), 2);
+    assert!(app.classes(tab_buttons[0]).iter().any(|c| c == "active"));
+    click_node(&mut app, tab_buttons[1]);
+    assert!(app.find_by_class("stats-panel").len() == 1);
+    assert_eq!(app.text_content(app.one_by_class("stats-total")), "Total: 520");
+    assert_eq!(app.text_content(app.one_by_class("stats-open")), "Open: 390");
+    assert_eq!(app.text_content(app.one_by_class("stats-done")), "Done: 130");
+    assert_eq!(app.text_content(app.one_by_class("stats-visible")), "Visible: 520");
+    assert_eq!(app.text_content(app.one_by_class("stats-theme")), "Theme: midnight");
+    assert_eq!(app.text_content(app.one_by_class("stats-revision")), "Revision: 1");
+    assert_eq!(app.text_content(app.one_by_class("stats-mounts")), "Mounts: 1");
+    assert!(app.find_by_class("task-row").is_empty(), "tasks view unmounted/suspended?");
+    let tasks_tab = app.find_by_class("tab-btn")[0];
+    click_node(&mut app, tasks_tab);
+    assert_eq!(app.find_by_class("task-row").len(), 520);
+
+    // ---- Dialog component: bind:open + content snippet + confirm/close ----
+    let open_dialog = app.one_by_class("open-dialog");
+    click_node(&mut app, open_dialog);
+    assert_eq!(app.find_by_class("dialog").len(), 1);
+    assert_eq!(app.text_content(app.one_by_class("dialog-title")), "Task 002 personal");
+    assert_eq!(
+        app.text_content(app.one_by_class("dialog-selection")),
+        "Editing: Task 002 personal"
+    );
+    assert_eq!(app.text_content(app.one_by_class("dialog-notes")), "Notes for task 2");
+    let dialog_confirm = app.one_by_class("dialog-confirm");
+    click_node(&mut app, dialog_confirm);
+    assert!(app.find_by_class("dialog").is_empty(), "confirm closes dialog");
+    assert_eq!(app.text_content(app.one_by_class("selected-notes")), multiline);
+
+    click_node(&mut app, open_dialog);
+    assert_eq!(app.find_by_class("dialog").len(), 1);
+    let root_key_cb = app
+        .callback(root, EVENT_KEYDOWN)
+        .expect("root has global onkeydown handler");
+    app.keydown(root_key_cb, "escape").expect("press Escape");
+    assert!(app.find_by_class("dialog").is_empty(), "Escape closes dialog");
+    assert_eq!(app.text_content(app.one_by_class("shortcut-hint")), "Dialog closed (Escape)");
+
+    // ---- Global shortcuts: Ctrl+K focuses/announces search, Tab cycles focus ----
+    app.keydown(root_key_cb, "k|1|0|0|0").expect("press Ctrl+K");
+    assert!(app
+        .classes(app.one_by_class("search-input"))
+        .iter()
+        .any(|c| c == "search-focus"));
+    assert_eq!(
+        app.text_content(app.one_by_class("shortcut-hint")),
+        "Search focused (Ctrl+K)"
+    );
+    app.keydown(root_key_cb, "tab|0|1|0|0").expect("press Shift+Tab");
+    assert_eq!(
+        app.text_content(app.one_by_class("shortcut-hint")),
+        "Focus cycle backward"
+    );
+
+    // ---- Async save/load via {#await CompletableFuture} + external JSON JAR ----
+    let save_btn = app.one_by_class("save-btn");
+    click_node(&mut app, save_btn);
+    let save_text = app.text_content(app.one_by_class("async-save-result"));
+    assert!(
+        save_text.starts_with("Saved 520 tasks (") && save_text.contains("bytes, revision 2"),
+        "unexpected save summary: {save_text}"
+    );
+    assert_eq!(app.text_content(app.one_by_class("saved-label")), "Last save: rev 2");
+    let reload_btn = app.one_by_class("reload-btn");
+    click_node(&mut app, reload_btn);
+    assert_eq!(
+        app.text_content(app.one_by_class("async-load-result")),
+        "Reloaded 520 tasks (visible 520)"
+    );
+
+    // ---- Theme store via Context.set/Context.get + ReactiveMap + style: directive ----
+    let theme_toggle = app.one_by_class("theme-toggle");
+    click_node(&mut app, theme_toggle);
+    assert!(app.classes(root).iter().any(|c| c == "light"));
+    assert_eq!(app.text_content(app.one_by_class("theme-label")), "Theme: light");
+    assert!(
+        app.attr(app.one_by_class("theme-dot"), "style")
+            .unwrap_or("")
+            .contains("#f9e2af")
+    );
+    click_node(&mut app, theme_toggle);
+    assert_eq!(app.text_content(app.one_by_class("theme-label")), "Theme: midnight");
+
+    // ---- <jui:boundary> fault isolation + failed snippet reset ----
+    let trigger_error = app.one_by_class("trigger-error");
+    click_node(&mut app, trigger_error);
+    assert!(app.find_by_class("risky-preview").is_empty());
+    assert_eq!(app.find_by_class("boundary-failed").len(), 1);
+    assert_eq!(
+        app.text_content(app.one_by_class("boundary-error")),
+        "Workbench preview exploded"
+    );
+    assert_eq!(
+        app.text_content(app.one_by_class("boundary-last")),
+        "Workbench preview exploded"
+    );
+    let boundary_reset = app.one_by_class("boundary-reset");
+    click_node(&mut app, boundary_reset);
+    assert!(app.find_by_class("boundary-failed").is_empty());
+    assert_eq!(app.text_content(app.one_by_class("risky-preview")), "Preview healthy");
+
+    // ---- ReactiveList mutations: toggle/add/remove/clear done ----
+    let first_row = app.find_by_class("task-row")[0];
+    let first_toggle = app.one_descendant_by_class(first_row, "task-toggle");
+    click_node(&mut app, first_toggle);
+    assert_eq!(
+        app.text_content(app.one_descendant_by_class(app.find_by_class("task-row")[0], "task-title")),
+        "[x] Task 001 work"
+    );
+    let add_task = app.one_by_class("add-task");
+    click_node(&mut app, add_task);
+    assert_eq!(app.find_by_class("task-row").len(), 521);
+    assert_eq!(app.text_content(app.one_by_class("visible-count")), "Showing 521 of 521");
+    assert_eq!(
+        app.text_content(app.one_descendant_by_class(app.find_by_class("task-row")[0], "task-title")),
+        "[ ] Task 521 new"
+    );
+
+    // ---- Dispose: zero leaked handlers, cleared DOM, onDestroy ran ----
+    let dispose = app.dispose().expect("dispose workbench root owner");
+    assert_eq!(dispose.registered_count, 0, "EventRegistry leaked handlers");
+    assert_eq!(app.refresh_registered_count().unwrap(), 0);
+    assert!(app.arena().root_children().is_empty());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline && !app.driver_stderr().contains("workbench:destroyed") {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        app.driver_stderr().contains("workbench:destroyed"),
+        "expected onDestroy output, stderr:\n{}",
+        app.driver_stderr()
+    );
+}

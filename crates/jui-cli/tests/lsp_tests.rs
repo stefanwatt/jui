@@ -402,3 +402,72 @@ fn lsp_infers_await_then_value_type_for_dot_completions() {
     client.shutdown();
     let _ = fs::remove_dir_all(&proj);
 }
+
+fn collect_jui_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+    let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()));
+    let mut paths: Vec<PathBuf> = entries
+        .map(|e| e.expect("dir entry").path())
+        .collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == ".jui-build" || n == "target")
+            {
+                continue;
+            }
+            collect_jui_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("jui") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn lsp_reports_zero_false_diagnostics_for_every_workbench_component() {
+    let root = repo_root();
+    let workbench = root.join("examples/workbench");
+    let mut files = Vec::new();
+    collect_jui_files(&workbench, &mut files);
+    assert!(
+        files.len() >= 5,
+        "expected App + DataList/Dialog/Tabs/StatusBar, found: {files:?}"
+    );
+
+    let mut client = LspClient::spawn();
+    let init = client.request("initialize", json!({ "capabilities": {} }));
+    assert_eq!(init["result"]["serverInfo"]["name"], "jui-lsp");
+    client.notify("initialized", json!({}));
+
+    for path in &files {
+        let uri = format!("file://{}", path.canonicalize().unwrap().display());
+        let text = fs::read_to_string(path).unwrap();
+        client.notify(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "jui",
+                    "version": 1,
+                    "text": text,
+                }
+            }),
+        );
+        let fast = client.read_next_diagnostics(&uri);
+        assert!(
+            fast.is_empty(),
+            "fast diagnostics for {}: {fast:?}",
+            path.display()
+        );
+        let javac = client.read_next_diagnostics(&uri);
+        assert!(
+            javac.is_empty(),
+            "javac diagnostics for {}: {javac:?}",
+            path.display()
+        );
+    }
+
+    client.shutdown();
+}

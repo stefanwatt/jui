@@ -1,0 +1,41 @@
+<script>
+    package workbench.components;
+
+    import java.util.List;
+
+    List<String> tabs = $prop(List.of());
+    Snippet1<String> tabLabel = $prop();
+    String active = $bindable("tasks");
+
+    void selectTab(String tab) {
+        active = tab;
+    }
+</script>
+
+<div class="tabs flex flex-row gap-2" role="tablist">
+    {#each tabs as tab, i (tab)}
+        {@const var selected = active.equals(tab)}
+        <button class="tab-btn" class:active={selected} role="tab" onclick={() -> selectTab(tab)}>
+            {@render tabLabel(tab)}
+        </button>
+    {/each}
+</div>
+
+<style>
+    .tabs {
+        padding: 4px;
+    }
+    .tab-btn {
+        background-color: #313244;
+        color: #a6adc8;
+        padding: 6px 12px;
+        border-radius: 8px;
+    }
+    .tab-btn:hover {
+        background-color: #45475a;
+    }
+    .tab-btn.active {
+        background-color: #89b4fa;
+        color: #11111b;
+    }
+</style>

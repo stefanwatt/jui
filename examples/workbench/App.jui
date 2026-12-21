@@ -1,0 +1,666 @@
+<script>
+    package workbench;
+
+    import workbench.components.DataList;
+    import workbench.components.Dialog;
+    import workbench.components.StatusBar;
+    import workbench.components.Tabs;
+    import workbench.json.JsonCodec;
+    import workbench.model.Item;
+    import workbench.model.WorkbenchContext;
+    import java.util.ArrayList;
+    import java.util.LinkedHashMap;
+    import java.util.List;
+    import java.util.Map;
+    import java.util.concurrent.CompletableFuture;
+
+    ReactiveList<Item> tasks = $state(new ReactiveList<>(seedTasks()));
+    String query = $state("");
+    String filter = $state("all");
+    boolean compact = $state(false);
+    String notes = $state("Workspace notes\nCtrl+K search · Esc close dialog · Tab cycle focus");
+    int selectedId = $state(-1);
+    Element searchInput = $state(null);
+    boolean searchFocused = $state(false);
+    boolean dialogOpen = $state(false);
+    String activeTab = $state("tasks");
+    String shortcutMessage = $state("Ready");
+    int mountCount = $state(0);
+    int revision = $state(1);
+    boolean explode = $state(false);
+    String boundaryError = $state("none");
+    CompletableFuture<String> loadFuture = $state(CompletableFuture.completedFuture("Workspace ready — 520 tasks"));
+    CompletableFuture<String> saveFuture = $state(CompletableFuture.completedFuture("No saves yet"));
+    ReactiveMap<String, String> prefs = $state(new ReactiveMap<>(Map.of("theme", "midnight", "lastSaved", "never")));
+    int nextId = 521;
+    List<String> tabNames = List.of("tasks", "stats");
+
+    List<Item> visibleItems = $derived(computeVisible());
+    int totalCount = $derived(tasks.size());
+    int doneCount = $derived(computeDoneCount());
+    int openCount = $derived(totalCount - doneCount);
+    int visibleCount = $derived(visibleItems.size());
+    boolean isLight = $derived("light".equals(prefs.get("theme")));
+    Item selectedItem = $derived(findSelected());
+    String selectedTitle = $derived(selectedItem == null ? "No task selected" : selectedItem.title());
+    String selectedNotes = $derived(selectedItem == null ? "Select a row to inspect its notes." : selectedItem.notes());
+
+    List<Item> seedTasks() {
+        List<Item> seed = new ArrayList<>(520);
+        String[] categories = new String[] {"work", "personal", "idea"};
+        for (int i = 1; i <= 520; i++) {
+            String category = categories[(i - 1) % categories.length];
+            boolean done = i % 4 == 0;
+            String title = String.format("Task %03d %s", i, category);
+            String itemNotes = "Notes for task " + i;
+            seed.add(new Item(i, title, category, done, itemNotes));
+        }
+        return seed;
+    }
+
+    List<Item> computeVisible() {
+        String q = query == null ? "" : query.trim().toLowerCase();
+        String activeFilter = filter == null ? "all" : filter;
+        List<Item> out = new ArrayList<>();
+        for (Item item : tasks) {
+            if ("open".equals(activeFilter) && item.done()) continue;
+            if ("done".equals(activeFilter) && !item.done()) continue;
+            boolean matches = q.isEmpty()
+                    || item.title().toLowerCase().contains(q)
+                    || item.category().toLowerCase().contains(q);
+            if (matches) {
+                out.add(item);
+            }
+        }
+        return out;
+    }
+
+    int computeDoneCount() {
+        int count = 0;
+        for (Item item : tasks) {
+            if (item.done()) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    Item findSelected() {
+        for (Item item : tasks) {
+            if (item.id() == selectedId) {
+                return item;
+            }
+        }
+        return null;
+    }
+
+    void selectItem(int id) {
+        selectedId = id;
+        shortcutMessage = "Selected task " + id;
+    }
+
+    void toggleItem(int id) {
+        for (int i = 0; i < tasks.size(); i++) {
+            Item item = tasks.get(i);
+            if (item.id() == id) {
+                tasks.set(i, item.toggle());
+                revision = revision + 1;
+                break;
+            }
+        }
+    }
+
+    void removeItem(int id) {
+        for (int i = 0; i < tasks.size(); i++) {
+            if (tasks.get(i).id() == id) {
+                tasks.remove(i);
+                if (selectedId == id) {
+                    selectedId = -1;
+                }
+                revision = revision + 1;
+                break;
+            }
+        }
+    }
+
+    void addTask() {
+        int id = nextId++;
+        Item item = new Item(id, "Task " + String.format("%03d", id) + " new", "idea", false, "Fresh task");
+        tasks.add(0, item);
+        selectedId = id;
+        revision = revision + 1;
+        shortcutMessage = "Added " + item.title();
+    }
+
+    void clearSearch() {
+        query = "";
+        filter = "all";
+        shortcutMessage = "Filters cleared";
+    }
+
+    void clearCompleted() {
+        for (int i = tasks.size() - 1; i >= 0; i--) {
+            if (tasks.get(i).done()) {
+                tasks.remove(i);
+            }
+        }
+        revision = revision + 1;
+        shortcutMessage = "Cleared completed tasks";
+    }
+
+    void openDialog() {
+        dialogOpen = true;
+        shortcutMessage = "Dialog opened";
+    }
+
+    void confirmSelection() {
+        if (selectedItem == null) {
+            shortcutMessage = "No selection";
+            return;
+        }
+        int id = selectedItem.id();
+        String currentNotes = notes;
+        for (int i = 0; i < tasks.size(); i++) {
+            Item item = tasks.get(i);
+            if (item.id() == id) {
+                tasks.set(i, item.withNotes(currentNotes));
+                break;
+            }
+        }
+        revision = revision + 1;
+        shortcutMessage = "Saved notes for task " + id;
+    }
+
+    void toggleTheme() {
+        String current = prefs.get("theme");
+        String next = "light".equals(current) ? "midnight" : "light";
+        prefs.put("theme", next);
+        shortcutMessage = "Theme: " + next;
+    }
+
+    void reloadWorkspace() {
+        String summary = "Reloaded " + tasks.size() + " tasks (visible " + visibleItems.size() + ")";
+        loadFuture = CompletableFuture.completedFuture(summary);
+        shortcutMessage = "Workspace reloaded";
+    }
+
+    void saveWorkspace() {
+        String summary = buildSaveSummary();
+        saveFuture = CompletableFuture.completedFuture(summary);
+        prefs.put("lastSaved", "rev " + revision);
+        shortcutMessage = "Workspace saved";
+    }
+
+    String buildSaveSummary() {
+        Map<String, Object> snapshot = new LinkedHashMap<>();
+        snapshot.put("revision", revision);
+        snapshot.put("count", tasks.size());
+        snapshot.put("query", query);
+        snapshot.put("theme", prefs.get("theme"));
+        List<Map<String, Object>> rows = new ArrayList<>();
+        int limit = Math.min(3, tasks.size());
+        for (int i = 0; i < limit; i++) {
+            Item item = tasks.get(i);
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("id", item.id());
+            row.put("title", item.title());
+            row.put("done", item.done());
+            rows.add(row);
+        }
+        snapshot.put("tasks", rows);
+        String json = JsonCodec.write(snapshot);
+        Map<String, Object> parsed = JsonCodec.readObject(json);
+        return "Saved " + snapshot.get("count") + " tasks (" + json.length() + " bytes, revision " + parsed.get("revision") + ")";
+    }
+
+    String riskyPreview() {
+        if (explode) {
+            throw new IllegalStateException("Workbench preview exploded");
+        }
+        return "Preview healthy";
+    }
+
+    void onBoundaryError(Throwable err, Runnable reset) {
+        boundaryError = err.getMessage();
+        explode = false;
+    }
+
+    void clearSearchFocus() {
+        searchFocused = false;
+    }
+
+    void onGlobalKey(KeyEvent e) {
+        String key = e.key() == null ? "" : e.key();
+        if ("k".equalsIgnoreCase(key) && (e.ctrl() || e.meta())) {
+            searchFocused = true;
+            shortcutMessage = "Search focused (Ctrl+K)";
+        } else if ("escape".equalsIgnoreCase(key)) {
+            if (dialogOpen) {
+                dialogOpen = false;
+                shortcutMessage = "Dialog closed (Escape)";
+            } else {
+                shortcutMessage = "Escape pressed";
+            }
+        } else if ("tab".equalsIgnoreCase(key)) {
+            shortcutMessage = e.shift() ? "Focus cycle backward" : "Focus cycle forward";
+        } else if ("enter".equalsIgnoreCase(key) && searchFocused) {
+            shortcutMessage = "Search active: " + visibleItems.size() + " matches";
+        }
+    }
+
+    Context.set(WorkbenchContext.STORE, prefs);
+
+    onMount(() -> {
+        mountCount++;
+        shortcutMessage = "Workspace ready (" + tasks.size() + " tasks)";
+    });
+
+    onDestroy(() -> {
+        System.out.println("workbench:destroyed");
+    });
+</script>
+
+<div class="workbench flex flex-col w-full h-full gap-3 p-4" class:light={isLight} class:compact={compact} onkeydown={onGlobalKey}>
+    <div class="body flex flex-row flex-1 min-h-0 gap-3">
+        <aside class="sidebar flex flex-col gap-3 p-4 shrink-0">
+            <div class="flex flex-row items-center gap-2">
+                <svg class="icon search-icon" src="icons/search.svg" />
+                <h1 class="title">Workbench</h1>
+            </div>
+            <p class="shortcut-hint">{shortcutMessage}</p>
+
+            <div class="search-row flex flex-row items-center gap-2">
+                <svg class="icon search-icon" src="icons/search.svg" />
+                <input class="search-input flex-1" bind:value={query} bind:this={searchInput} onblur={clearSearchFocus} placeholder="Search tasks..." class:search-focus={searchFocused} />
+            </div>
+            <span class="search-state">Search: {searchInput != null ? "bound" : "pending"}</span>
+
+            <div class="filter-row flex flex-row gap-2 items-center">
+                <select class="filter-select" bind:value={filter}>
+                    <option value="all">All tasks</option>
+                    <option value="open">Open only</option>
+                    <option value="done">Done only</option>
+                </select>
+                <label class="check-label flex flex-row gap-1 items-center">
+                    <input class="compact-check" type="checkbox" bind:checked={compact} />
+                    <span>Compact</span>
+                </label>
+            </div>
+
+            <div class="detail-panel flex flex-col gap-1 p-2">
+                <span class="detail-label">Selected</span>
+                {#key selectedId}
+                    <p class="selected-title">{selectedTitle}</p>
+                {/key}
+                <p class="selected-notes">{selectedNotes}</p>
+            </div>
+
+            <textarea class="notes-input" bind:value={notes} placeholder="Workspace scratchpad..."></textarea>
+            <p class="notes-preview">{notes}</p>
+
+            <StatusBar />
+
+            <div class="theme-row flex flex-row items-center gap-2">
+                <span class="theme-dot" style:background-color={isLight ? "#f9e2af" : "#89b4fa"}></span>
+                <button class="btn theme-toggle" onclick={toggleTheme}>Toggle theme</button>
+            </div>
+
+            <div class="health-panel flex flex-col gap-1 p-2">
+                <span class="health-label">Fault isolation</span>
+                <jui:boundary onerror={(err, reset) -> onBoundaryError(err, reset)}>
+                    <p class="risky-preview">{riskyPreview()}</p>
+                    {#snippet failed(Throwable err, Runnable reset)}
+                        <div class="boundary-failed flex flex-col gap-1">
+                            <p class="boundary-error">{err.getMessage()}</p>
+                            <button class="boundary-reset" onclick={reset}>Retry preview</button>
+                        </div>
+                    {/snippet}
+                </jui:boundary>
+                <button class="btn trigger-error" onclick={() -> explode = true}>Simulate fault</button>
+                <span class="boundary-last">{boundaryError}</span>
+            </div>
+        </aside>
+
+        <main class="main flex flex-col flex-1 min-w-0 min-h-0 gap-3 p-4">
+            <div class="toolbar flex flex-row items-center justify-between gap-2">
+                <Tabs bind:active={activeTab} tabs={tabNames}>
+                    {#snippet tabLabel(String tab)}
+                        {@const var caption = "stats".equals(tab) ? "Stats" : "Tasks"}
+                        <span class="tab-label">{caption}</span>
+                    {/snippet}
+                </Tabs>
+                <div class="actions flex flex-row gap-2">
+                    <button class="btn btn-primary add-task" onclick={addTask}>
+                        <svg class="icon plus-icon" src="icons/plus.svg" />
+                        <span>Add</span>
+                    </button>
+                    <button class="btn open-dialog" onclick={openDialog} disabled={selectedItem == null}>Details</button>
+                    <button class="btn save-btn" onclick={saveWorkspace}>Save JSON</button>
+                    <button class="btn reload-btn" onclick={reloadWorkspace}>Reload</button>
+                </div>
+            </div>
+
+            <div class="async-row flex flex-row gap-2">
+                {#await loadFuture}
+                    <p class="async-pending">Loading workspace…</p>
+                {:then status}
+                    <p class="async-load-result">{status}</p>
+                {:catch err}
+                    <p class="async-load-error">Load failed: {err.getMessage()}</p>
+                {/await}
+                {#await saveFuture}
+                    <p class="async-saving">Saving…</p>
+                {:then saved}
+                    <p class="async-save-result">{saved}</p>
+                {:catch err}
+                    <p class="async-save-error">Save failed: {err.getMessage()}</p>
+                {/await}
+            </div>
+
+            {#if activeTab == "tasks"}
+                <div class="list-header flex flex-row items-center justify-between gap-2">
+                    <span class="visible-count">Showing {visibleCount} of {totalCount}</span>
+                    <div class="flex flex-row gap-2">
+                        <button class="btn clear-search" onclick={clearSearch}>Clear filters</button>
+                        <button class="btn clear-done" onclick={clearCompleted} disabled={doneCount == 0}>
+                            <svg class="icon trash-icon" src="icons/trash.svg" />
+                            <span>Clear done</span>
+                        </button>
+                    </div>
+                </div>
+                <div class="list-shell flex flex-col flex-1 min-h-0">
+                    <DataList items={visibleItems} row={itemRow}>
+                        {#snippet empty()}
+                            <div class="empty-box flex flex-col gap-1">
+                                <svg class="icon check-icon" src="icons/check.svg" />
+                                <p class="empty-text">No matching tasks</p>
+                            </div>
+                        {/snippet}
+                    </DataList>
+                </div>
+            {:else}
+                <div class="stats-panel flex flex-col gap-2 p-4">
+                    <h2 class="stats-title">Workspace insights</h2>
+                    <p class="stats-total">Total: {totalCount}</p>
+                    <p class="stats-open">Open: {openCount}</p>
+                    <p class="stats-done">Done: {doneCount}</p>
+                    <p class="stats-visible">Visible: {visibleCount}</p>
+                    <p class="stats-theme">Theme: {isLight ? "light" : "midnight"}</p>
+                    <p class="stats-revision">Revision: {revision}</p>
+                    <p class="stats-mounts">Mounts: {mountCount}</p>
+                </div>
+            {/if}
+        </main>
+    </div>
+
+    <Dialog bind:open={dialogOpen} title={selectedTitle} confirmLabel="Save notes" onconfirm={confirmSelection}>
+        {#snippet content()}
+            <div class="dialog-content flex flex-col gap-2">
+                <p class="dialog-selection">Editing: {selectedTitle}</p>
+                <p class="dialog-notes">{selectedNotes}</p>
+                <p class="dialog-shortcut">{shortcutMessage}</p>
+            </div>
+        {/snippet}
+    </Dialog>
+</div>
+
+{#snippet itemRow(Item item, int index)}
+    {@const var label = item.statusBadge() + " " + item.title()}
+    {@const var density = compact ? "compact" : "roomy"}
+    <div class="task-row flex flex-row items-center justify-between gap-2 px-3 py-2" class:done={item.done()} class:selected={selectedId == item.id()} class:compact-row={compact} data-density={density}>
+        <button class="task-select flex-1" onclick={() -> selectItem(item.id())}>
+            <span class="task-title">{label}</span>
+            <span class="task-index">#{index + 1}</span>
+        </button>
+        <span class="task-category">{item.category()}</span>
+        <button class="task-toggle" onclick={() -> toggleItem(item.id())}>
+            <span>{item.done() ? "Undo" : "Done"}</span>
+        </button>
+        <button class="task-remove" onclick={() -> removeItem(item.id())} aria-label="Remove task">×</button>
+    </div>
+{/snippet}
+
+<style>
+    .workbench {
+        background-color: #11111b;
+        color: #cdd6f4;
+    }
+    .workbench.light {
+        background-color: #eff1f5;
+        color: #1e1e2e;
+    }
+    .sidebar {
+        background-color: #1e1e2e;
+        border-radius: 12px;
+        border-color: #313244;
+        border-width: 1px;
+    }
+    .main {
+        background-color: #181825;
+        border-radius: 12px;
+        border-color: #313244;
+        border-width: 1px;
+    }
+    .title {
+        color: #cdd6f4;
+    }
+    .shortcut-hint {
+        color: #a6adc8;
+    }
+    .search-input {
+        background-color: #11111b;
+        color: #cdd6f4;
+        border-color: #45475a;
+        border-width: 1px;
+        border-radius: 8px;
+        padding: 6px 10px;
+    }
+    .search-input.search-focus {
+        border-color: #89b4fa;
+    }
+    .search-state {
+        color: #6c7086;
+    }
+    .filter-select {
+        background-color: #11111b;
+        color: #cdd6f4;
+        border-color: #45475a;
+        border-width: 1px;
+        border-radius: 8px;
+        padding: 4px 8px;
+    }
+    .notes-input {
+        background-color: #11111b;
+        color: #cdd6f4;
+        border-color: #45475a;
+        border-width: 1px;
+        border-radius: 8px;
+        padding: 6px 10px;
+    }
+    .notes-preview {
+        color: #a6adc8;
+    }
+    .detail-panel {
+        background-color: #181825;
+        border-radius: 8px;
+        border-color: #313244;
+        border-width: 1px;
+    }
+    .detail-label {
+        color: #6c7086;
+    }
+    .selected-title {
+        color: #cdd6f4;
+    }
+    .selected-notes {
+        color: #a6adc8;
+    }
+    .theme-dot {
+        border-radius: 8px;
+        padding: 8px;
+    }
+    .health-panel {
+        background-color: #181825;
+        border-radius: 8px;
+        border-color: #313244;
+        border-width: 1px;
+    }
+    .health-label {
+        color: #6c7086;
+    }
+    .risky-preview {
+        color: #a6e3a1;
+    }
+    .boundary-failed {
+        background-color: #302024;
+        border-radius: 8px;
+        padding: 6px;
+    }
+    .boundary-error {
+        color: #f38ba8;
+    }
+    .boundary-last {
+        color: #6c7086;
+    }
+    .btn {
+        background-color: #313244;
+        color: #cdd6f4;
+        padding: 6px 12px;
+        border-radius: 8px;
+    }
+    .btn:hover {
+        background-color: #45475a;
+    }
+    .btn-primary {
+        background-color: #89b4fa;
+        color: #11111b;
+    }
+    .btn-primary:hover {
+        background-color: #b4befe;
+    }
+    .btn:disabled {
+        background-color: #28283a;
+        color: #585b70;
+    }
+    .async-load-result {
+        color: #a6e3a1;
+    }
+    .async-save-result {
+        color: #89b4fa;
+    }
+    .async-pending {
+        color: #f9e2af;
+    }
+    .async-saving {
+        color: #f9e2af;
+    }
+    .async-load-error {
+        color: #f38ba8;
+    }
+    .async-save-error {
+        color: #f38ba8;
+    }
+    .visible-count {
+        color: #a6adc8;
+    }
+    .list-shell {
+        min-height: 0;
+    }
+    .task-row {
+        background-color: #1e1e2e;
+        border-radius: 8px;
+        border-color: #313244;
+        border-width: 1px;
+    }
+    .task-row.selected {
+        background-color: #313244;
+        border-color: #89b4fa;
+    }
+    .task-row.done {
+        background-color: #1f2b24;
+    }
+    .task-row.compact-row {
+        padding: 2px 8px;
+    }
+    .task-select {
+        background-color: #1e1e2e;
+        color: #cdd6f4;
+        padding: 4px 6px;
+        border-radius: 6px;
+    }
+    .task-toggle {
+        background-color: #a6e3a1;
+        color: #11111b;
+        padding: 4px 10px;
+        border-radius: 6px;
+    }
+    .task-toggle:hover {
+        background-color: #94e2d5;
+    }
+    .task-remove {
+        background-color: #f38ba8;
+        color: #11111b;
+        padding: 4px 8px;
+        border-radius: 6px;
+    }
+    .task-remove:hover {
+        background-color: #eba0ac;
+    }
+    .task-category {
+        color: #6c7086;
+    }
+    .task-index {
+        color: #6c7086;
+    }
+    .stats-panel {
+        background-color: #1e1e2e;
+        border-radius: 10px;
+        border-color: #313244;
+        border-width: 1px;
+    }
+    .stats-title {
+        color: #cdd6f4;
+    }
+    .stats-total {
+        color: #89b4fa;
+    }
+    .stats-open {
+        color: #f9e2af;
+    }
+    .stats-done {
+        color: #a6e3a1;
+    }
+    .stats-visible {
+        color: #a6adc8;
+    }
+    .stats-theme {
+        color: #cba6f7;
+    }
+    .stats-revision {
+        color: #94e2d5;
+    }
+    .stats-mounts {
+        color: #a6adc8;
+    }
+    .dialog-content {
+        padding: 4px;
+    }
+    .dialog-selection {
+        color: #cdd6f4;
+    }
+    .dialog-notes {
+        color: #a6adc8;
+    }
+    .dialog-shortcut {
+        color: #6c7086;
+    }
+    .empty-box {
+        padding: 12px;
+    }
+    .empty-text {
+        color: #a6adc8;
+    }
+    .icon {
+        color: #a6adc8;
+    }
+</style>

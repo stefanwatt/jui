@@ -1,0 +1,56 @@
+<script>
+    package workbench.components;
+
+    import workbench.model.Item;
+    import java.util.List;
+
+    List<Item> items = $prop(List.of());
+    Snippet2<Item, Integer> row = $prop();
+    Snippet0 empty = $prop(null);
+    boolean loading = $prop(false);
+
+    int itemCount() {
+        return items.size();
+    }
+</script>
+
+<div class="data-list flex flex-col gap-1 flex-1 min-h-0 overflow-y-auto" data-count={itemCount()}>
+    {#if loading}
+        <p class="list-loading">Loading tasks…</p>
+    {:else}
+        {#each items as item, i (item.id())}
+            {@const var position = i + 1}
+            {@const var rowDomKey = "task-row-" + item.id()}
+            <div class="data-row" data-position={position} data-row-key={rowDomKey}>
+                {@render row(item, i)}
+            </div>
+        {:else}
+            <div class="list-empty">
+                {@render empty?.()}
+            </div>
+        {/each}
+    {/if}
+</div>
+
+<style>
+    .data-list {
+        background-color: #11111b;
+        border-radius: 10px;
+        border-color: #313244;
+        border-width: 1px;
+        padding: 8px;
+    }
+    .data-row {
+        background-color: #181825;
+        border-radius: 8px;
+        border-color: #313244;
+        border-width: 1px;
+    }
+    .list-loading {
+        color: #a6adc8;
+        padding: 12px;
+    }
+    .list-empty {
+        padding: 16px;
+    }
+</style>

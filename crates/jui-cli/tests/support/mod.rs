@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -79,7 +80,7 @@ fn find_jdk_tool(tool: &str) -> PathBuf {
 fn compile_java_sources(
     classes_dir: &Path,
     sources: &[PathBuf],
-    classpath: Option<&Path>,
+    classpath: Option<&OsStr>,
 ) -> Result<(), String> {
     fs::create_dir_all(classes_dir)
         .map_err(|e| format!("failed to create {}: {e}", classes_dir.display()))?;
@@ -295,7 +296,23 @@ impl E2eProject {
         all_sources.extend(extra_java_paths);
 
         let runtime = runtime_classes()?;
-        compile_java_sources(&classes_dir, &all_sources, Some(&runtime))?;
+        let project_classpath = match &self.project_dir {
+            Some(dir) => {
+                let manifest = jui_lsp::manifest::load_manifest(dir)
+                    .map_err(|e| format!("failed to load jui.toml from {}: {e}", dir.display()))?;
+                jui_lsp::manifest::resolve_classpath(dir, manifest.as_ref(), &[])
+                    .map_err(|e| format!("failed to resolve jui.toml classpath from {}: {e}", dir.display()))?
+            }
+            None => Vec::new(),
+        };
+        let mut cp_entries: Vec<&OsStr> = Vec::with_capacity(1 + project_classpath.len());
+        cp_entries.push(runtime.as_os_str());
+        for entry in &project_classpath {
+            cp_entries.push(entry.as_os_str());
+        }
+        let javac_cp = env::join_paths(cp_entries)
+            .map_err(|e| format!("failed to build E2E classpath: {e}"))?;
+        compile_java_sources(&classes_dir, &all_sources, Some(&javac_cp))?;
 
         let mut components = HashMap::new();
         for output in compiled {
@@ -310,6 +327,7 @@ impl E2eProject {
         Ok(CompiledProject {
             _work_dir: work,
             runtime_classes: runtime,
+            project_classpath,
             classes_dir,
             entry_fqn,
             components,
@@ -361,6 +379,7 @@ fn select_entry<'a>(
 pub struct CompiledProject {
     _work_dir: WorkDir,
     runtime_classes: PathBuf,
+    project_classpath: Vec<PathBuf>,
     classes_dir: PathBuf,
     entry_fqn: String,
     components: HashMap<String, ComponentInfo>,
@@ -369,11 +388,15 @@ pub struct CompiledProject {
 impl CompiledProject {
     pub fn mount(self) -> Result<E2eSession, String> {
         let sep = if cfg!(windows) { ";" } else { ":" };
-        let cp = format!(
+        let mut cp = format!(
             "{}{sep}{}",
             self.runtime_classes.display(),
             self.classes_dir.display()
         );
+        for entry in &self.project_classpath {
+            cp.push_str(sep);
+            cp.push_str(&entry.to_string_lossy());
+        }
         let java = find_jdk_tool("java");
         let mut child = Command::new(&java)
             .arg("-cp")
@@ -433,13 +456,15 @@ impl CompiledProject {
             scopes,
             mount_batches: Vec::new(),
             mount_commands: Vec::new(),
+            mount_java_nanos: 0,
         };
 
-        let (batches, count) = session.read_initial()?;
+        let (batches, count, mount_java_nanos) = session.read_initial()?;
         let commands = apply_batches(&mut session.arena, &batches)?;
         session.mount_batches = batches;
         session.mount_commands = commands;
         session.registered_count = count;
+        session.mount_java_nanos = mount_java_nanos;
         Ok(session)
     }
 }
@@ -520,6 +545,8 @@ pub struct EventOutcome {
     pub batches: Vec<Vec<u8>>,
     pub commands: Vec<DomCommand>,
     pub registered_count: usize,
+    /// Java-side dispatch + signal flush + command-buffer encode time reported by HeadlessDriver.
+    pub java_nanos: u64,
 }
 
 impl EventOutcome {
@@ -540,6 +567,7 @@ pub struct E2eSession {
     scopes: HashMap<String, Option<String>>,
     mount_batches: Vec<Vec<u8>>,
     mount_commands: Vec<DomCommand>,
+    mount_java_nanos: u64,
 }
 
 impl Drop for E2eSession {
@@ -583,8 +611,9 @@ impl E2eSession {
             .map_err(|e| format!("invalid registered count `{rest}`: {e}"))
     }
 
-    fn read_initial(&mut self) -> Result<(Vec<Vec<u8>>, usize), String> {
+    fn read_initial(&mut self) -> Result<(Vec<Vec<u8>>, usize, u64), String> {
         let mut batches = Vec::new();
+        let mut mount_nanos = 0u64;
         loop {
             let line = self.read_line()?;
             if line.is_empty() {
@@ -592,8 +621,13 @@ impl E2eSession {
             }
             if let Some(rest) = line.strip_prefix("BATCH ") {
                 batches.push(hex_decode(rest)?);
+            } else if let Some(rest) = line.strip_prefix("TIMING_MOUNT ") {
+                mount_nanos = rest
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid mount timing `{rest}`: {e}"))?;
             } else if let Some(rest) = line.strip_prefix("READY ") {
-                return Ok((batches, Self::parse_count(rest)?));
+                return Ok((batches, Self::parse_count(rest)?, mount_nanos));
             } else if let Some(rest) = line.strip_prefix("ERROR ") {
                 return Err(format!(
                     "headless driver failed to mount component: {}\n--- driver stderr ---\n{}",
@@ -606,7 +640,7 @@ impl E2eSession {
         }
     }
 
-    fn send_command(&mut self, command_line: &str) -> Result<(Vec<Vec<u8>>, usize), String> {
+    fn send_command(&mut self, command_line: &str) -> Result<(Vec<Vec<u8>>, usize, u64), String> {
         let write_result = {
             let stdin = self
                 .stdin
@@ -622,6 +656,7 @@ impl E2eSession {
         }
 
         let mut batches = Vec::new();
+        let mut java_nanos = 0u64;
         loop {
             let line = self.read_line()?;
             if line.is_empty() {
@@ -629,8 +664,13 @@ impl E2eSession {
             }
             if let Some(rest) = line.strip_prefix("BATCH ") {
                 batches.push(hex_decode(rest)?);
+            } else if let Some(rest) = line.strip_prefix("TIMING ") {
+                java_nanos = rest
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid timing `{rest}`: {e}"))?;
             } else if let Some(rest) = line.strip_prefix("OK ") {
-                return Ok((batches, Self::parse_count(rest)?));
+                return Ok((batches, Self::parse_count(rest)?, java_nanos));
             } else if let Some(rest) = line.strip_prefix("ERROR ") {
                 return Err(format!(
                     "headless driver rejected `{command_line}`: {}\n--- driver stderr ---\n{}",
@@ -646,13 +686,14 @@ impl E2eSession {
     }
 
     fn dispatch_line(&mut self, command_line: String) -> Result<EventOutcome, String> {
-        let (batches, count) = self.send_command(&command_line)?;
+        let (batches, count, java_nanos) = self.send_command(&command_line)?;
         let commands = apply_batches(&mut self.arena, &batches)?;
         self.registered_count = count;
         Ok(EventOutcome {
             batches,
             commands,
             registered_count: count,
+            java_nanos,
         })
     }
 
@@ -698,7 +739,7 @@ impl E2eSession {
     }
 
     pub fn refresh_registered_count(&mut self) -> Result<usize, String> {
-        let (batches, count) = self.send_command("COUNT")?;
+        let (batches, count, _) = self.send_command("COUNT")?;
         if !batches.is_empty() {
             let commands = apply_batches(&mut self.arena, &batches)?;
             if !commands.is_empty() {
@@ -719,6 +760,10 @@ impl E2eSession {
 
     pub fn mount_commands(&self) -> &[DomCommand] {
         &self.mount_commands
+    }
+
+    pub fn mount_java_nanos(&self) -> u64 {
+        self.mount_java_nanos
     }
 
     pub fn driver_stderr(&self) -> String {
