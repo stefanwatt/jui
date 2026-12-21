@@ -113,13 +113,13 @@ rewriting history. Never renumber ids or rename slugs once created.
 
 - Read `tickets/in-progress/` and `tickets/code-review/` at the start of a task
   to avoid duplicate or conflicting work.
-- Only one ticket may be `in-progress` per agent at a time. When you start work,
-  move its ticket from `backlog/` to `in-progress/` **before** editing code.
-  The script enforces this (one `in-progress` file total) unless `--force`.
-- When the implementation is complete and tests pass, move the ticket to
+- Move a ticket from `backlog/` to `in-progress/` as soon as work starts or a
+  subagent is dispatched to work on it (use `--force` with `ticket.sh move` when
+  multiple subagents work on separate tickets in parallel).
+- When a worker's implementation is complete and tests pass, move the ticket to
   `code-review/` and list what changed in `## Notes`.
-- Do not move a ticket to `done/` yourself unless the task explicitly says the
-  work is accepted; otherwise leave it in `code-review/` for a human.
+- Once the changes have been reviewed, merged, and verified against the full
+  test suite, agents (or humans) may move the ticket to `done/`.
 - Any non-trivial code change should have a ticket. If one doesn't exist, create
   it in `backlog/` (or `in-progress/` if you're starting immediately) with a
   realistic size estimate.

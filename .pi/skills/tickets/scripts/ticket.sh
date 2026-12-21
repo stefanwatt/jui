@@ -72,25 +72,13 @@ cmd_new() {
 }
 
 cmd_move() {
-  local key="${1:-}" target="${2:-}" force="${3:-}"
+  local key="${1:-}" target="${2:-}"
   [ -n "$key" ] && [ -n "$target" ] || die "move: ticket and target column required"
   case " ${COLUMNS[*]} " in *" $target "*) ;; *) die "unknown column: $target";; esac
   local src; src="$(find_ticket "$key")" || die "no ticket matching '$key'"
   local base; base="$(basename "$src")"
   local srccol; srccol="$(basename "$(dirname "$src")")"
   [ "$srccol" = "$target" ] && { echo "already in $target: $src"; return 0; }
-
-  if [ "$target" = "in-progress" ] && [ "$force" != "--force" ]; then
-    local existing
-    existing="$(find "$TICKETS/in-progress" -maxdepth 1 -name '*.md' ! -name "$base" | head -1 || true)"
-    if [ -n "$existing" ]; then
-      die "another ticket is already in-progress ($(basename "$existing")). Finish or move it first, or pass --force."
-    fi
-  fi
-
-  if [ "$target" = "done" ] && [ "$force" != "--force" ]; then
-    die "agents must not move tickets to done/ (leave in code-review/ for human acceptance; pass --force only when explicitly instructed)."
-  fi
 
   local dst="$TICKETS/$target/$base"
   [ -e "$dst" ] && die "destination exists: $dst"

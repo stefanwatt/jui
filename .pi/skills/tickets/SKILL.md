@@ -30,21 +30,20 @@ Run scripts relative to this skill's directory (`.pi/skills/tickets/`):
 - `new` picks the next free numeric id, slugifies the title into
   `<id>_<slug>.md`, and writes the file into `tickets/backlog/`.
 - `size` is one of `XS`, `S`, `M`, `L`, `XL`.
-- `move` moves the ticket to the target column and prints the new path. It
-  refuses a second `in-progress` ticket and refuses moving to `done/` unless
-  `--force` is given.
+- `move` moves the ticket to the target column and prints the new path.
 
 ## Workflow
 
-1. Starting work: `ticket.sh move <id> in-progress` (create one first if none
-   exists) **before** editing code.
+1. Starting work or dispatching a subagent: `ticket.sh move <id> in-progress`
+   (create one first if none exists) **before** editing code.
 2. Update the ticket's `## Notes` section with what you changed and what remains.
 3. Finishing implementation and tests pass: `ticket.sh move <id> code-review`.
-4. Only move to `done/` when the user explicitly accepts the work.
+4. After review, merge, and full test verification: `ticket.sh move <id> done`.
 
 ## Rules
 
-- One `in-progress` ticket per agent at a time.
+- Multiple tickets may be `in-progress` concurrently when parallel subagents are
+  dispatched to separate tickets.
 - Do not renumber ids, rename slugs, or delete tickets. `done/` is history.
 - Keep `.gitkeep` files in the column directories.
 - If the script cannot be run, edit and `mv` files manually following the same
