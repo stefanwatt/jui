@@ -162,3 +162,10 @@ Wave 1 (#1 E2E harness, #2 signal phases & leak fix, #3 FFI v0.2 & diff caches) 
 and verified via scripts/verify.sh (22 Java + 42 Rust tests green). Wave 2 (#4, #6, #9, #10)
 running in isolated worktrees via pi deepseek-v4.1-flash-1214:high.
 
+### 20:59Z · status · antigravity
+
+Wave 2 (#4 GPUI focus/keys/scroll/style-cache, #6 class:/style:/#key/#each:else, #9
+Owner/Context/lifecycle/reactive collections, #10 jui.toml/JAR CP/assets/dev CSS GC) merged to
+master and verified (32 Java + all Rust/E2E/LSP/grammar tests green). Wave 3 (#5, #8, #12) running
+in isolated worktrees.
+
