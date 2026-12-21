@@ -58,6 +58,7 @@ public final class HeadlessDriver {
         Queue<Runnable> dispatched = new ConcurrentLinkedQueue<>();
         App.setDispatcher(dispatched::add);
         MountHandle rootHandle;
+        long mountNanos = 0L;
         try {
             if (args.length < 1) {
                 throw new IllegalArgumentException("usage: dev.jui.HeadlessDriver <entry-fqn>");
@@ -70,9 +71,11 @@ public final class HeadlessDriver {
             if (!(instance instanceof Component component)) {
                 throw new IllegalArgumentException(entryFqn + " does not implement dev.jui.component.Component");
             }
+            long mountStart = System.nanoTime();
             rootHandle = Dom.mountTracked(Dom.root(), null, (parent, anchor) -> component.mount(parent, anchor));
             Dom.flush();
             drainDispatched(dispatched);
+            mountNanos = System.nanoTime() - mountStart;
         } catch (Throwable t) {
             t.printStackTrace(System.err);
             protocol.println("ERROR " + HEX.formatHex(t.toString().getBytes(StandardCharsets.UTF_8)));
@@ -81,6 +84,7 @@ public final class HeadlessDriver {
         }
 
         emitBatches(protocol, sink);
+        protocol.println("TIMING_MOUNT " + mountNanos);
         protocol.println("READY " + EventRegistry.registeredCount());
         protocol.flush();
 
@@ -97,6 +101,7 @@ public final class HeadlessDriver {
                     return;
                 }
                 try {
+                    long t0 = System.nanoTime();
                     if (trimmed.equals("DISPOSE")) {
                         rootHandle.unmount();
                         Dom.flush();
@@ -162,7 +167,9 @@ public final class HeadlessDriver {
                         throw new IllegalArgumentException("unknown command: " + trimmed);
                     }
                     drainDispatched(dispatched);
+                    long elapsedNanos = System.nanoTime() - t0;
                     emitBatches(protocol, sink);
+                    protocol.println("TIMING " + elapsedNanos);
                     protocol.println("OK " + EventRegistry.registeredCount());
                     protocol.flush();
                 } catch (Throwable t) {

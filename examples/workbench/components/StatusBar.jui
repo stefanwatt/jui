@@ -1,0 +1,39 @@
+<script>
+    package workbench.components;
+
+    import workbench.model.WorkbenchContext;
+    import dev.jui.signal.ReactiveMap;
+
+    ReactiveMap<String, String> sharedStore = Context.get(WorkbenchContext.STORE);
+
+    String themeName() {
+        Object value = sharedStore.get("theme");
+        return value == null ? "unknown" : String.valueOf(value);
+    }
+
+    String savedLabel() {
+        Object value = sharedStore.get("lastSaved");
+        return value == null ? "never" : String.valueOf(value);
+    }
+</script>
+
+<div class="status-bar flex flex-row items-center justify-between gap-2">
+    <span class="theme-label">Theme: {themeName()}</span>
+    <span class="saved-label">Last save: {savedLabel()}</span>
+</div>
+
+<style>
+    .status-bar {
+        background-color: #181825;
+        border-radius: 8px;
+        border-color: #313244;
+        border-width: 1px;
+        padding: 8px;
+    }
+    .theme-label {
+        color: #89b4fa;
+    }
+    .saved-label {
+        color: #a6adc8;
+    }
+</style>

@@ -1,0 +1,9 @@
+[app]
+name = "Workbench — Local Notes & Tasks"
+entry = "App.jui"
+width = 1100
+height = 760
+assets = "assets"
+
+[java]
+classpath = ["libs/*.jar"]

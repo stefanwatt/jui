@@ -1,0 +1,313 @@
+package workbench.json;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Small dependency-free JSON serializer/parser packaged as {@code workbench-json.jar}.
+ *
+ * <p>The Workbench dogfood app loads this external JAR through {@code jui.toml} to serialize
+ * workspace snapshots and validate the serialized payload during async saves.
+ */
+public final class JsonCodec {
+    private JsonCodec() {}
+
+    public static String write(Object value) {
+        StringBuilder out = new StringBuilder();
+        writeValue(out, value);
+        return out.toString();
+    }
+
+    public static Object read(String json) {
+        if (json == null) {
+            throw new IllegalArgumentException("JSON input must not be null");
+        }
+        Parser parser = new Parser(json);
+        Object value = parser.parseValue();
+        parser.skipWhitespace();
+        if (!parser.atEnd()) {
+            throw new IllegalArgumentException(
+                    "Unexpected trailing JSON content at offset " + parser.position());
+        }
+        return value;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static Map<String, Object> readObject(String json) {
+        Object value = read(json);
+        if (!(value instanceof Map<?, ?> map)) {
+            throw new IllegalArgumentException("Expected a JSON object");
+        }
+        return (Map<String, Object>) map;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static List<Object> readArray(String json) {
+        Object value = read(json);
+        if (!(value instanceof List<?> list)) {
+            throw new IllegalArgumentException("Expected a JSON array");
+        }
+        return (List<Object>) list;
+    }
+
+    private static void writeValue(StringBuilder out, Object value) {
+        if (value == null) {
+            out.append("null");
+        } else if (value instanceof String text) {
+            writeString(out, text);
+        } else if (value instanceof Boolean || value instanceof Number) {
+            out.append(value);
+        } else if (value instanceof Map<?, ?> map) {
+            out.append('{');
+            boolean first = true;
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                if (!first) {
+                    out.append(',');
+                }
+                first = false;
+                writeString(out, String.valueOf(entry.getKey()));
+                out.append(':');
+                writeValue(out, entry.getValue());
+            }
+            out.append('}');
+        } else if (value instanceof Iterable<?> iterable) {
+            out.append('[');
+            boolean first = true;
+            for (Object element : iterable) {
+                if (!first) {
+                    out.append(',');
+                }
+                first = false;
+                writeValue(out, element);
+            }
+            out.append(']');
+        } else if (value.getClass().isArray()) {
+            out.append('[');
+            int length = java.lang.reflect.Array.getLength(value);
+            for (int i = 0; i < length; i++) {
+                if (i > 0) {
+                    out.append(',');
+                }
+                writeValue(out, java.lang.reflect.Array.get(value, i));
+            }
+            out.append(']');
+        } else {
+            writeString(out, String.valueOf(value));
+        }
+    }
+
+    private static void writeString(StringBuilder out, String text) {
+        out.append('"');
+        for (int i = 0; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            switch (ch) {
+                case '"' -> out.append("\\\"");
+                case '\\' -> out.append("\\\\");
+                case '\b' -> out.append("\\b");
+                case '\f' -> out.append("\\f");
+                case '\n' -> out.append("\\n");
+                case '\r' -> out.append("\\r");
+                case '\t' -> out.append("\\t");
+                default -> {
+                    if (ch < 0x20) {
+                        out.append(String.format("\\u%04x", (int) ch));
+                    } else {
+                        out.append(ch);
+                    }
+                }
+            }
+        }
+        out.append('"');
+    }
+
+    private static final class Parser {
+        private final String src;
+        private int pos;
+
+        Parser(String src) {
+            this.src = src;
+        }
+
+        int position() {
+            return pos;
+        }
+
+        boolean atEnd() {
+            return pos >= src.length();
+        }
+
+        void skipWhitespace() {
+            while (pos < src.length() && Character.isWhitespace(src.charAt(pos))) {
+                pos++;
+            }
+        }
+
+        Object parseValue() {
+            skipWhitespace();
+            if (pos >= src.length()) {
+                throw new IllegalArgumentException("Unexpected end of JSON input");
+            }
+            char ch = src.charAt(pos);
+            return switch (ch) {
+                case '{' -> parseObject();
+                case '[' -> parseArray();
+                case '"' -> parseString();
+                case 't' -> parseLiteral("true", Boolean.TRUE);
+                case 'f' -> parseLiteral("false", Boolean.FALSE);
+                case 'n' -> parseLiteral("null", null);
+                default -> parseNumber();
+            };
+        }
+
+        private Object parseLiteral(String literal, Object value) {
+            if (!src.startsWith(literal, pos)) {
+                throw new IllegalArgumentException(
+                        "Expected `" + literal + "` at offset " + pos);
+            }
+            pos += literal.length();
+            return value;
+        }
+
+        private Map<String, Object> parseObject() {
+            pos++; // '{'
+            Map<String, Object> out = new LinkedHashMap<>();
+            skipWhitespace();
+            if (peek('}')) {
+                pos++;
+                return out;
+            }
+            while (true) {
+                skipWhitespace();
+                if (!peek('"')) {
+                    throw new IllegalArgumentException("Expected object key at offset " + pos);
+                }
+                String key = parseString();
+                skipWhitespace();
+                expect(':');
+                Object value = parseValue();
+                out.put(key, value);
+                skipWhitespace();
+                if (peek(',')) {
+                    pos++;
+                    continue;
+                }
+                expect('}');
+                return out;
+            }
+        }
+
+        private List<Object> parseArray() {
+            pos++; // '['
+            List<Object> out = new ArrayList<>();
+            skipWhitespace();
+            if (peek(']')) {
+                pos++;
+                return out;
+            }
+            while (true) {
+                out.add(parseValue());
+                skipWhitespace();
+                if (peek(',')) {
+                    pos++;
+                    continue;
+                }
+                expect(']');
+                return out;
+            }
+        }
+
+        private String parseString() {
+            expect('"');
+            StringBuilder out = new StringBuilder();
+            while (pos < src.length()) {
+                char ch = src.charAt(pos++);
+                if (ch == '"') {
+                    return out.toString();
+                }
+                if (ch != '\\') {
+                    out.append(ch);
+                    continue;
+                }
+                if (pos >= src.length()) {
+                    throw new IllegalArgumentException("Unterminated escape sequence");
+                }
+                char esc = src.charAt(pos++);
+                switch (esc) {
+                    case '"' -> out.append('"');
+                    case '\\' -> out.append('\\');
+                    case '/' -> out.append('/');
+                    case 'b' -> out.append('\b');
+                    case 'f' -> out.append('\f');
+                    case 'n' -> out.append('\n');
+                    case 'r' -> out.append('\r');
+                    case 't' -> out.append('\t');
+                    case 'u' -> {
+                        if (pos + 4 > src.length()) {
+                            throw new IllegalArgumentException("Incomplete unicode escape");
+                        }
+                        String hex = src.substring(pos, pos + 4);
+                        pos += 4;
+                        out.append((char) Integer.parseInt(hex, 16));
+                    }
+                    default -> throw new IllegalArgumentException(
+                            "Unsupported escape `\\" + esc + "` at offset " + (pos - 1));
+                }
+            }
+            throw new IllegalArgumentException("Unterminated JSON string");
+        }
+
+        private Number parseNumber() {
+            int start = pos;
+            if (peek('-')) {
+                pos++;
+            }
+            boolean isFloat = false;
+            while (pos < src.length() && Character.isDigit(src.charAt(pos))) {
+                pos++;
+            }
+            if (peek('.')) {
+                isFloat = true;
+                pos++;
+                while (pos < src.length() && Character.isDigit(src.charAt(pos))) {
+                    pos++;
+                }
+            }
+            if (pos < src.length() && (src.charAt(pos) == 'e' || src.charAt(pos) == 'E')) {
+                isFloat = true;
+                pos++;
+                if (pos < src.length() && (src.charAt(pos) == '+' || src.charAt(pos) == '-')) {
+                    pos++;
+                }
+                while (pos < src.length() && Character.isDigit(src.charAt(pos))) {
+                    pos++;
+                }
+            }
+            String token = src.substring(start, pos);
+            if (token.isEmpty() || "-".equals(token)) {
+                throw new IllegalArgumentException("Invalid JSON value at offset " + start);
+            }
+            if (isFloat) {
+                return Double.parseDouble(token);
+            }
+            long value = Long.parseLong(token);
+            if (value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE) {
+                return (int) value;
+            }
+            return value;
+        }
+
+        private boolean peek(char expected) {
+            return pos < src.length() && src.charAt(pos) == expected;
+        }
+
+        private void expect(char expected) {
+            if (!peek(expected)) {
+                throw new IllegalArgumentException(
+                        "Expected `" + expected + "` at offset " + pos);
+            }
+            pos++;
+        }
+    }
+}
