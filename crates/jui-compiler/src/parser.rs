@@ -1,9 +1,9 @@
 use tree_sitter::{Node, Parser};
 
 use crate::ast::{
-    AttrValue, AttributeNode, CompileError, ConstTagNode, EachBlockNode, ElementNode,
-    ElseIfBranch, IfBlockNode, KeyBlockNode, MarkupNode, ParsedDocument, RawBlock, RenderTagNode,
-    SnippetBlockNode, SnippetParam,
+    AttrValue, AttributeNode, AwaitBlockNode, CompileError, ConstTagNode, EachBlockNode,
+    ElementNode, ElseIfBranch, IfBlockNode, KeyBlockNode, MarkupNode, ParsedDocument, RawBlock,
+    RenderTagNode, SnippetBlockNode, SnippetParam,
 };
 
 pub fn parse_jui(source: &str) -> Result<ParsedDocument, CompileError> {
@@ -137,6 +137,7 @@ fn lower_markup_node(node: Node<'_>, source: &str) -> Result<Option<MarkupNode>,
         "element" => Ok(Some(MarkupNode::Element(lower_element(node, source)?))),
         "if_block" => Ok(Some(MarkupNode::IfBlock(lower_if_block(node, source)?))),
         "each_block" => Ok(Some(MarkupNode::EachBlock(lower_each_block(node, source)?))),
+        "await_block" => Ok(Some(MarkupNode::AwaitBlock(lower_await_block(node, source)?))),
         "key_block" => Ok(Some(MarkupNode::KeyBlock(lower_key_block(node, source)?))),
         "snippet_block" => Ok(Some(MarkupNode::SnippetBlock(lower_snippet_block(node, source)?))),
         "render_tag" => Ok(Some(MarkupNode::RenderTag(lower_render_tag(node, source)?))),
@@ -381,6 +382,107 @@ fn lower_each_block(node: Node<'_>, source: &str) -> Result<EachBlockNode, Compi
         line,
         body,
         else_body,
+    })
+}
+
+fn lower_await_block(node: Node<'_>, source: &str) -> Result<AwaitBlockNode, CompileError> {
+    let line = node.start_position().row + 1;
+    let await_start = find_child_by_kind(node, "await_start")
+        .ok_or_else(|| CompileError::at(line, 1, "{#await} block missing start tag"))?;
+    let future = await_start
+        .child_by_field_name("future")
+        .map(|n| node_text(n, source).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CompileError::at(line, 1, "{#await} block missing future expression"))?;
+    let shorthand_then = await_start
+        .child_by_field_name("then_binding")
+        .map(|n| node_text(n, source).trim().to_string());
+    let shorthand_catch = await_start
+        .child_by_field_name("catch_binding")
+        .map(|n| node_text(n, source).trim().to_string());
+
+    let mut top_nodes: Vec<MarkupNode> = Vec::new();
+    let mut explicit_then: Option<(String, Vec<MarkupNode>)> = None;
+    let mut explicit_catch: Option<(String, Vec<MarkupNode>)> = None;
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "await_start" | "await_end" => {}
+            "await_then_clause" | "await_catch_clause" => {
+                let binding_node = child.child_by_field_name("binding").ok_or_else(|| {
+                    CompileError::at(
+                        child.start_position().row + 1,
+                        1,
+                        "await clause missing binding identifier",
+                    )
+                })?;
+                let binding = node_text(binding_node, source).trim().to_string();
+                let mut body = Vec::new();
+                let mut c2 = child.walk();
+                for sub in child.children(&mut c2) {
+                    if sub.id() == binding_node.id() {
+                        continue;
+                    }
+                    if let Some(m) = lower_markup_node(sub, source)? {
+                        body.push(m);
+                    }
+                }
+                if child.kind() == "await_then_clause" {
+                    explicit_then = Some((binding, body));
+                } else {
+                    explicit_catch = Some((binding, body));
+                }
+            }
+            _ => {
+                if let Some(m) = lower_markup_node(child, source)? {
+                    top_nodes.push(m);
+                }
+            }
+        }
+    }
+
+    let (pending_body, then_binding, then_body, catch_binding, catch_body) =
+        if let Some(then_name) = shorthand_then {
+            let catch = explicit_catch.or_else(|| {
+                shorthand_catch.map(|name| (name, top_nodes.clone()))
+            });
+            (
+                None,
+                Some(then_name),
+                Some(top_nodes),
+                catch.as_ref().map(|(name, _)| name.clone()),
+                catch.map(|(_, body)| body),
+            )
+        } else if let Some(catch_name) = shorthand_catch {
+            let then = explicit_then;
+            (
+                None,
+                then.as_ref().map(|(name, _)| name.clone()),
+                then.map(|(_, body)| body),
+                Some(catch_name),
+                Some(top_nodes),
+            )
+        } else {
+            let then = explicit_then;
+            let catch = explicit_catch;
+            (
+                Some(top_nodes),
+                then.as_ref().map(|(name, _)| name.clone()),
+                then.map(|(_, body)| body),
+                catch.as_ref().map(|(name, _)| name.clone()),
+                catch.map(|(_, body)| body),
+            )
+        };
+
+    Ok(AwaitBlockNode {
+        future,
+        line,
+        pending_body,
+        then_binding,
+        then_body,
+        catch_binding,
+        catch_body,
     })
 }
 

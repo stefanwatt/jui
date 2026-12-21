@@ -1,6 +1,8 @@
 package dev.jui.signal;
 
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.List;
 import java.util.PriorityQueue;
 
 /**
@@ -19,6 +21,8 @@ public final class ReactiveRuntime {
             new PriorityQueue<>(Comparator.comparingLong(Effect::id));
     private static final PriorityQueue<Effect> pendingUserEffects =
             new PriorityQueue<>(Comparator.comparingLong(Effect::id));
+    private static final List<Runnable> deferredFlushActions = new ArrayList<>();
+    private static boolean drainingDeferredActions;
 
     private static volatile Runnable postFlushHook;
     private static volatile Thread uiThread;
@@ -91,6 +95,38 @@ public final class ReactiveRuntime {
         }
         if (batchDepth == 0) {
             flushIfNeeded();
+            drainDeferredFlushActions();
+        }
+    }
+
+    /**
+     * Runs {@code action} at the end of the current reactive flush/batch, or immediately when no
+     * batch/flush is active. Used to defer external subscription teardown across transient
+     * re-tracks.
+     */
+    static void deferUntilEndOfFlush(Runnable action) {
+        if (batchDepth == 0 && !flushing) {
+            action.run();
+        } else {
+            deferredFlushActions.add(action);
+        }
+    }
+
+    private static void drainDeferredFlushActions() {
+        if (drainingDeferredActions || batchDepth > 0 || flushing) {
+            return;
+        }
+        drainingDeferredActions = true;
+        try {
+            while (!deferredFlushActions.isEmpty()) {
+                List<Runnable> snapshot = new ArrayList<>(deferredFlushActions);
+                deferredFlushActions.clear();
+                for (Runnable action : snapshot) {
+                    action.run();
+                }
+            }
+        } finally {
+            drainingDeferredActions = false;
         }
     }
 
@@ -148,6 +184,9 @@ public final class ReactiveRuntime {
             // Flush DOM commands produced by user effects (no-op if nothing was queued).
             runPostFlushHook();
         }
+        if (batchDepth == 0) {
+            drainDeferredFlushActions();
+        }
     }
 
     /**
@@ -165,6 +204,9 @@ public final class ReactiveRuntime {
             batchDepth = savedDepth;
         }
         runPostFlushHook();
+        if (batchDepth == 0) {
+            drainDeferredFlushActions();
+        }
     }
 
     private static void runPostFlushHook() {
@@ -207,6 +249,14 @@ public final class ReactiveRuntime {
         }
     }
 
+    /**
+     * Returns {@code true} when called on the bound UI thread, or when no UI thread has been bound.
+     */
+    public static boolean isUiThread() {
+        Thread bound = uiThread;
+        return bound == null || Thread.currentThread() == bound;
+    }
+
     static void resetForTesting() {
         currentObserver = null;
         currentOwner = null;
@@ -215,6 +265,8 @@ public final class ReactiveRuntime {
         nextEffectId = 1;
         pendingRenderEffects.clear();
         pendingUserEffects.clear();
+        deferredFlushActions.clear();
+        drainingDeferredActions = false;
         uiThread = null;
     }
 }

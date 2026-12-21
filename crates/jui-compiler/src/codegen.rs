@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 
 use crate::ast::{
-    AttrValue, CompileError, ConstTagNode, EachBlockNode, ElementNode, IfBlockNode, KeyBlockNode,
-    MarkupNode, RenderTagNode, RewriteEnv, ScriptIr, SnippetBlockNode, StyleIr,
+    AttrValue, AwaitBlockNode, CompileError, ConstTagNode, EachBlockNode, ElementNode,
+    IfBlockNode, KeyBlockNode, MarkupNode, RenderTagNode, RewriteEnv, ScriptIr, SnippetBlockNode,
+    StyleIr,
 };
 use crate::script::{box_java_type, is_lambda_or_method_ref, rewrite_expression, rewrite_method};
 
@@ -29,10 +30,12 @@ const RUNTIME_IMPORTS: &[&str] = &[
     "import dev.jui.dom.TextNode;",
     "import dev.jui.signal.Binding;",
     "import dev.jui.signal.Derived;",
+    "import dev.jui.signal.ErrorHandler;",
     "import dev.jui.signal.Owner;",
     "import dev.jui.signal.ReactiveList;",
     "import dev.jui.signal.ReactiveMap;",
     "import dev.jui.signal.ReactiveSet;",
+    "import dev.jui.signal.Resource;",
     "import dev.jui.signal.Signal;",
     "import dev.jui.signal.State;",
     "import java.util.Objects;",
@@ -597,7 +600,9 @@ impl<'a> CodeGenerator<'a> {
                 ));
             }
             MarkupNode::Element(el) => {
-                if el.tag_name == "slot" {
+                if el.tag_name == "jui:boundary" {
+                    self.emit_boundary(el, parent, anchor, env)?;
+                } else if el.tag_name == "slot" {
                     self.emit_slot(el, parent, anchor, env)?;
                 } else if is_component_tag(&el.tag_name) {
                     self.emit_component_element(el, parent, anchor, env)?;
@@ -610,6 +615,9 @@ impl<'a> CodeGenerator<'a> {
             }
             MarkupNode::EachBlock(each_node) => {
                 self.emit_each_block(each_node, parent, anchor, env)?;
+            }
+            MarkupNode::AwaitBlock(await_node) => {
+                self.emit_await_block(await_node, parent, anchor, env)?;
             }
             MarkupNode::KeyBlock(key_node) => {
                 self.emit_key_block(key_node, parent, anchor, env)?;
@@ -1906,6 +1914,186 @@ impl<'a> CodeGenerator<'a> {
             self.line("}");
         } else {
             self.line("}");
+        }
+        self.indent -= 1;
+        self.line(");");
+        Ok(())
+    }
+
+    fn emit_await_block(
+        &mut self,
+        await_node: &AwaitBlockNode,
+        parent: &str,
+        anchor: Option<&str>,
+        env: &mut RewriteEnv,
+    ) -> Result<(), CompileError> {
+        self.src_comment(await_node.line);
+        let id = self.next_id();
+        let anchor_var = format!("__anchor_{id}");
+        self.line(&format!("AnchorNode {anchor_var} = Dom.createAnchor();"));
+        self.emit_attach(parent, &anchor_var, anchor);
+
+        let future_expr = rewrite_expression(&await_node.future, env)?;
+        let p_var = format!("__p_{id}");
+        let a_var = format!("__a_{id}");
+
+        self.line("Dom.mountAwait(");
+        self.indent += 1;
+        self.line(&format!("{parent},"));
+        self.line(&format!("{anchor_var},"));
+        self.line(&format!("() -> ({future_expr}),"));
+
+        // Pending branch
+        if let Some(pending_body) = &await_node.pending_body {
+            self.line(&format!("({p_var}, {a_var}) -> {{"));
+            self.indent += 1;
+            let mut pending_env = env.clone();
+            self.emit_markup_list(pending_body, &p_var, Some(&a_var), &mut pending_env)?;
+            self.indent -= 1;
+            self.line("},");
+        } else {
+            self.line("null,");
+        }
+
+        // Then branch
+        if let Some(then_body) = &await_node.then_body {
+            let tp = format!("__tp_{id}");
+            let ta = format!("__ta_{id}");
+            let tv = format!("__await_val_{id}");
+            self.line(&format!("({tp}, {ta}, {tv}) -> {{"));
+            self.indent += 1;
+            let mut then_env = env.clone();
+            if let Some(binding) = &await_node.then_binding {
+                then_env.plain_renames.insert(binding.clone(), tv.clone());
+            }
+            self.emit_markup_list(then_body, &tp, Some(&ta), &mut then_env)?;
+            self.indent -= 1;
+            self.line("},");
+        } else {
+            self.line("null,");
+        }
+
+        // Catch branch
+        if let Some(catch_body) = &await_node.catch_body {
+            let cp = format!("__cp_{id}");
+            let ca = format!("__ca_{id}");
+            let ce = format!("__await_err_{id}");
+            self.line(&format!("({cp}, {ca}, {ce}) -> {{"));
+            self.indent += 1;
+            let mut catch_env = env.clone();
+            if let Some(binding) = &await_node.catch_binding {
+                catch_env.plain_renames.insert(binding.clone(), ce.clone());
+            }
+            self.emit_markup_list(catch_body, &cp, Some(&ca), &mut catch_env)?;
+            self.indent -= 1;
+            self.line("}");
+        } else {
+            self.line("null");
+        }
+
+        self.indent -= 1;
+        self.line(");");
+        Ok(())
+    }
+
+    fn emit_boundary(
+        &mut self,
+        el: &ElementNode,
+        parent: &str,
+        anchor: Option<&str>,
+        env: &mut RewriteEnv,
+    ) -> Result<(), CompileError> {
+        self.src_comment(el.line);
+        let id = self.next_id();
+        let anchor_var = format!("__anchor_{id}");
+        self.line(&format!("AnchorNode {anchor_var} = Dom.createAnchor();"));
+        self.emit_attach(parent, &anchor_var, anchor);
+
+        let mut onerror_expr: Option<String> = None;
+        for attr in &el.attributes {
+            if attr.name == "onerror" {
+                let expr = match &attr.value {
+                    AttrValue::Expr(expr) => expr.trim().to_string(),
+                    AttrValue::BoolTrue => {
+                        return Err(CompileError::at(
+                            attr.line,
+                            1,
+                            "`onerror` on <jui:boundary> expects `(err, reset) -> ...`",
+                        ));
+                    }
+                    AttrValue::Static(val) => {
+                        return Err(CompileError::at(
+                            attr.line,
+                            1,
+                            format!("`onerror` expects an expression `{{...}}`, not `\"{val}\"`"),
+                        ));
+                    }
+                };
+                if !env.has_template_binding(&expr) && self.script.method_names.contains(&expr) {
+                    onerror_expr = Some(format!("this::{expr}"));
+                } else {
+                    onerror_expr = Some(rewrite_expression(&expr, env)?);
+                }
+            }
+        }
+
+        let mut failed_snippet: Option<&SnippetBlockNode> = None;
+        let mut primary_children: Vec<&MarkupNode> = Vec::new();
+        for child in &el.children {
+            if let MarkupNode::SnippetBlock(snippet) = child {
+                if snippet.name == "failed" {
+                    if failed_snippet.is_some() {
+                        return Err(CompileError::at(
+                            snippet.line,
+                            1,
+                            "<jui:boundary> may declare only one `failed` snippet",
+                        ));
+                    }
+                    failed_snippet = Some(snippet);
+                    continue;
+                }
+            }
+            primary_children.push(child);
+        }
+
+        let failed_var = if let Some(snippet) = failed_snippet {
+            if snippet.params.len() != 2 {
+                return Err(CompileError::at(
+                    snippet.line,
+                    1,
+                    format!(
+                        "<jui:boundary> `failed` snippet must declare two parameters (e.g. `Throwable err, Runnable reset`), got {}",
+                        snippet.params.len()
+                    ),
+                ));
+            }
+            Some(self.emit_snippet_declaration(snippet, parent, anchor, env)?)
+        } else {
+            None
+        };
+
+        let p_var = format!("__bp_{id}");
+        let a_var = format!("__ba_{id}");
+
+        self.line("Dom.mountBoundary(");
+        self.indent += 1;
+        self.line(&format!("{parent},"));
+        self.line(&format!("{anchor_var},"));
+        self.line(&format!("({p_var}, {a_var}) -> {{"));
+        self.indent += 1;
+        let mut primary_env = env.clone();
+        for child in primary_children {
+            self.emit_markup_node(child, &p_var, Some(&a_var), &mut primary_env)?;
+        }
+        self.indent -= 1;
+        self.line("},");
+        match onerror_expr {
+            Some(expr) => self.line(&format!("{expr},")),
+            None => self.line("null,"),
+        }
+        match failed_var {
+            Some(var) => self.line(&var),
+            None => self.line("null"),
         }
         self.indent -= 1;
         self.line(");");

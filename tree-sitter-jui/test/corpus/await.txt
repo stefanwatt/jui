@@ -1,0 +1,115 @@
+==================
+Await block full and shorthand forms
+==================
+
+<div>
+    {#await future}
+        <p>Loading</p>
+    {:then value}
+        <p>{value}</p>
+    {:catch err}
+        <p>{err.getMessage()}</p>
+    {/await}
+    {#await load() then item}
+        <p>{item}</p>
+    {:catch err}
+        <p>{err}</p>
+    {/await}
+    {#await future}
+        <p>Pending</p>
+    {:then value}
+        <p>{value}</p>
+    {/await}
+    {#await future catch err}
+        <p>{err}</p>
+    {/await}
+</div>
+
+---
+
+(document
+  (element
+    (start_tag
+      (tag_name))
+    (await_block
+      (await_start
+        (raw_expression))
+      (element
+        (start_tag
+          (tag_name))
+        (text)
+        (end_tag
+          (tag_name)))
+      (await_then_clause
+        (identifier)
+        (element
+          (start_tag
+            (tag_name))
+          (interpolation
+            (raw_expression))
+          (end_tag
+            (tag_name))))
+      (await_catch_clause
+        (identifier)
+        (element
+          (start_tag
+            (tag_name))
+          (interpolation
+            (raw_expression))
+          (end_tag
+            (tag_name))))
+      (await_end))
+    (await_block
+      (await_start
+        (raw_expression)
+        (identifier))
+      (element
+        (start_tag
+          (tag_name))
+        (interpolation
+          (raw_expression))
+        (end_tag
+          (tag_name)))
+      (await_catch_clause
+        (identifier)
+        (element
+          (start_tag
+            (tag_name))
+          (interpolation
+            (raw_expression))
+          (end_tag
+            (tag_name))))
+      (await_end))
+    (await_block
+      (await_start
+        (raw_expression))
+      (element
+        (start_tag
+          (tag_name))
+        (text)
+        (end_tag
+          (tag_name)))
+      (await_then_clause
+        (identifier)
+        (element
+          (start_tag
+            (tag_name))
+          (interpolation
+            (raw_expression))
+          (end_tag
+            (tag_name))))
+      (await_end))
+    (await_block
+      (await_start
+        (raw_expression)
+        (identifier))
+      (element
+        (start_tag
+          (tag_name))
+        (interpolation
+          (raw_expression))
+        (end_tag
+          (tag_name)))
+      (await_end))
+    (end_tag
+      (tag_name))))

@@ -9,6 +9,7 @@ import dev.jui.signal.Signal;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -19,6 +20,7 @@ public final class App {
     private static final AtomicInteger NEXT_TASK_ID = new AtomicInteger(1);
 
     private static volatile Owner rootOwner;
+    private static volatile Consumer<Runnable> dispatcherOverride;
 
     private App() {}
 
@@ -70,9 +72,37 @@ public final class App {
      */
     public static void dispatch(Runnable task) {
         Objects.requireNonNull(task, "task");
+        Consumer<Runnable> override = dispatcherOverride;
+        if (override != null) {
+            override.accept(task);
+            return;
+        }
         int taskId = NEXT_TASK_ID.getAndIncrement();
         DISPATCH_TASKS.put(taskId, task);
-        NativeHost.dispatchMain(taskId);
+        try {
+            NativeHost.dispatchMain(taskId);
+        } catch (LinkageError | IllegalArgumentException noNativeHost) {
+            // Headless/unit contexts without a native library execute the task inline as if the
+            // GPUI main thread had drained it.
+            DISPATCH_TASKS.remove(taskId);
+            Signal.batch(task);
+            Dom.flush();
+        }
+    }
+
+    /**
+     * Test/custom-host hook: routes {@link #dispatch(Runnable)} calls to {@code dispatcher} instead
+     * of the native GPUI main-thread queue. Pass {@code null} to restore native dispatch.
+     */
+    public static void setDispatcher(Consumer<Runnable> dispatcher) {
+        dispatcherOverride = dispatcher;
+    }
+
+    /**
+     * Restores native {@link #dispatch(Runnable)} behavior.
+     */
+    public static void clearDispatcher() {
+        dispatcherOverride = null;
     }
 
     /**

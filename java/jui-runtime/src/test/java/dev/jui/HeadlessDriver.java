@@ -5,6 +5,7 @@ import dev.jui.component.MountHandle;
 import dev.jui.dom.Dom;
 import dev.jui.dom.EventRegistry;
 import dev.jui.ffi.CommandSink;
+import dev.jui.signal.Signal;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
@@ -13,6 +14,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
 /**
  * Headless line-protocol driver used by the Rust E2E harness.
@@ -52,6 +55,8 @@ public final class HeadlessDriver {
         System.setOut(System.err);
 
         CapturingSink sink = new CapturingSink();
+        Queue<Runnable> dispatched = new ConcurrentLinkedQueue<>();
+        App.setDispatcher(dispatched::add);
         MountHandle rootHandle;
         try {
             if (args.length < 1) {
@@ -59,6 +64,7 @@ public final class HeadlessDriver {
             }
             String entryFqn = args[0];
             Dom.resetForTesting(sink);
+            App.setDispatcher(dispatched::add);
             Class<?> cls = Class.forName(entryFqn);
             Object instance = cls.getDeclaredConstructor().newInstance();
             if (!(instance instanceof Component component)) {
@@ -66,6 +72,7 @@ public final class HeadlessDriver {
             }
             rootHandle = Dom.mountTracked(Dom.root(), null, (parent, anchor) -> component.mount(parent, anchor));
             Dom.flush();
+            drainDispatched(dispatched);
         } catch (Throwable t) {
             t.printStackTrace(System.err);
             protocol.println("ERROR " + HEX.formatHex(t.toString().getBytes(StandardCharsets.UTF_8)));
@@ -93,8 +100,8 @@ public final class HeadlessDriver {
                     if (trimmed.equals("DISPOSE")) {
                         rootHandle.unmount();
                         Dom.flush();
-                    } else if (trimmed.equals("COUNT")) {
-                        // Query-only command; no DOM mutation.
+                    } else if (trimmed.equals("COUNT") || trimmed.equals("PUMP")) {
+                        // Query-only command; PUMP also drains any queued App.dispatch tasks below.
                     } else if (trimmed.startsWith("CLICK ")) {
                         int cbId = Integer.parseInt(trimmed.substring("CLICK ".length()).trim());
                         EventRegistry.dispatch(cbId, EventRegistry.EVENT_CLICK, "");
@@ -154,6 +161,7 @@ public final class HeadlessDriver {
                     } else {
                         throw new IllegalArgumentException("unknown command: " + trimmed);
                     }
+                    drainDispatched(dispatched);
                     emitBatches(protocol, sink);
                     protocol.println("OK " + EventRegistry.registeredCount());
                     protocol.flush();
@@ -196,6 +204,18 @@ public final class HeadlessDriver {
             out.append(ch);
         }
         return out.toString();
+    }
+
+    private static void drainDispatched(Queue<Runnable> dispatched) {
+        int guard = 0;
+        Runnable task;
+        while ((task = dispatched.poll()) != null) {
+            if (++guard > 10_000) {
+                throw new IllegalStateException("Infinite App.dispatch loop detected in headless driver");
+            }
+            Signal.batch(task);
+            Dom.flush();
+        }
     }
 
     private static void emitBatches(PrintStream protocol, CapturingSink sink) {

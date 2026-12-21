@@ -20,6 +20,7 @@ module.exports = grammar({
     $._render_callee,
     $._render_arg,
     $._const_expr,
+    $._await_expr,
     $._script_raw_text,
     $._style_raw_text,
     $.text,
@@ -35,6 +36,7 @@ module.exports = grammar({
       $.element,
       $.if_block,
       $.each_block,
+      $.await_block,
       $.key_block,
       $.snippet_block,
       $.render_tag,
@@ -207,6 +209,43 @@ module.exports = grammar({
 
     each_end: $ => seq(
       '{/each',
+      '}',
+    ),
+
+    await_block: $ => seq(
+      $.await_start,
+      repeat($._node),
+      optional($.await_then_clause),
+      optional($.await_catch_clause),
+      $.await_end,
+    ),
+
+    await_start: $ => seq(
+      '{#await',
+      field('future', alias($._await_expr, $.raw_expression)),
+      optional(choice(
+        seq('then', field('then_binding', $.identifier)),
+        seq('catch', field('catch_binding', $.identifier)),
+      )),
+      '}',
+    ),
+
+    await_then_clause: $ => seq(
+      '{:then',
+      field('binding', $.identifier),
+      '}',
+      repeat($._node),
+    ),
+
+    await_catch_clause: $ => seq(
+      '{:catch',
+      field('binding', $.identifier),
+      '}',
+      repeat($._node),
+    ),
+
+    await_end: $ => seq(
+      '{/await',
       '}',
     ),
 

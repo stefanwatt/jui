@@ -143,6 +143,8 @@ pub fn build_shadow_java(component_name: &str, jui_source: &str) -> ShadowDoc {
         ("dev.jui.context.ContextKey", "dev.jui.context.*"),
         ("dev.jui.signal.Signal", "dev.jui.signal.*"),
         ("dev.jui.signal.Binding", "dev.jui.signal.*"),
+        ("dev.jui.signal.ErrorHandler", "dev.jui.signal.*"),
+        ("dev.jui.signal.Resource", "dev.jui.signal.*"),
         ("dev.jui.signal.ReactiveList", "dev.jui.signal.*"),
         ("dev.jui.signal.ReactiveMap", "dev.jui.signal.*"),
         ("dev.jui.signal.ReactiveSet", "dev.jui.signal.*"),
@@ -195,6 +197,9 @@ pub fn build_shadow_java(component_name: &str, jui_source: &str) -> ShadowDoc {
     // 5. Emit rune helper stubs + `mount` stub at the bottom of the class.
     builder.push_synthetic_line(
         "    @Override public void mount(dev.jui.dom.Element parent, dev.jui.dom.Node anchor) {}",
+    );
+    builder.push_synthetic_line(
+        "    private static <T> T __jui_unwrapFuture(java.util.concurrent.CompletionStage<T> stage) { return null; }",
     );
     builder.push_synthetic_line("    private static <T> T $state(T initial) { return initial; }");
     builder.push_synthetic_line("    private static <T> T $derived(T value) { return value; }");
@@ -755,6 +760,10 @@ fn walk_node(
             emit_key_block(builder, node, jui_source, line_index, indent);
         }
 
+        "await_block" => {
+            emit_await_block(builder, node, jui_source, line_index, indent);
+        }
+
         "snippet_block" => {
             emit_snippet_block(builder, node, jui_source, line_index, indent);
         }
@@ -941,6 +950,152 @@ fn emit_each_block(
         }
         builder.push_synthetic_line(&format!("{pad}}}"));
     }
+}
+
+fn emit_await_block(
+    builder: &mut ShadowBuilder,
+    node: Node<'_>,
+    jui_source: &str,
+    line_index: &LineIndex,
+    indent: usize,
+) {
+    let pad = "    ".repeat(indent);
+    let inner_pad = "    ".repeat(indent + 1);
+    let branch_pad = "    ".repeat(indent + 2);
+    let await_start = find_child_by_kind(node, "await_start");
+    let future_node = await_start.and_then(|s| s.child_by_field_name("future"));
+    let shorthand_then = await_start.and_then(|s| s.child_by_field_name("then_binding"));
+    let shorthand_catch = await_start.and_then(|s| s.child_by_field_name("catch_binding"));
+    let id = builder.next_id();
+    let await_var = format!("__await{id}");
+
+    if let Some(future) = future_node {
+        let prefix = format!("{pad}{{ var {await_var} = __jui_unwrapFuture(");
+        builder.push_mapped_expr(
+            jui_source,
+            line_index,
+            future.start_byte(),
+            future.end_byte(),
+            &prefix,
+            ");",
+        );
+    } else {
+        builder.push_synthetic_line(&format!(
+            "{pad}{{ var {await_var} = __jui_unwrapFuture((java.util.concurrent.CompletionStage<Object>) null);"
+        ));
+    }
+
+    let mut top_nodes: Vec<Node<'_>> = Vec::new();
+    let mut explicit_then: Option<(Option<Node<'_>>, Vec<Node<'_>>)> = None;
+    let mut explicit_catch: Option<(Option<Node<'_>>, Vec<Node<'_>>)> = None;
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "await_start" | "await_end" => {}
+            "await_then_clause" | "await_catch_clause" => {
+                let binding = child.child_by_field_name("binding");
+                let mut body = Vec::new();
+                let mut c2 = child.walk();
+                for sub in child.children(&mut c2) {
+                    if binding.map(|b| b.id() == sub.id()).unwrap_or(false) {
+                        continue;
+                    }
+                    if matches!(sub.kind(), "{" | "}" ) {
+                        continue;
+                    }
+                    body.push(sub);
+                }
+                if child.kind() == "await_then_clause" {
+                    explicit_then = Some((binding, body));
+                } else {
+                    explicit_catch = Some((binding, body));
+                }
+            }
+            _ => top_nodes.push(child),
+        }
+    }
+
+    let (pending_nodes, then_binding, then_nodes, catch_binding, catch_nodes) =
+        if let Some(binding) = shorthand_then {
+            let catch = explicit_catch.or_else(|| shorthand_catch.map(|b| (Some(b), top_nodes.clone())));
+            (
+                None,
+                Some(binding),
+                Some(top_nodes),
+                catch.as_ref().and_then(|(b, _)| *b),
+                catch.map(|(_, nodes)| nodes),
+            )
+        } else if let Some(binding) = shorthand_catch {
+            (
+                None,
+                explicit_then.as_ref().and_then(|(b, _)| *b),
+                explicit_then.map(|(_, nodes)| nodes),
+                Some(binding),
+                Some(top_nodes),
+            )
+        } else {
+            (
+                Some(top_nodes),
+                explicit_then.as_ref().and_then(|(b, _)| *b),
+                explicit_then.map(|(_, nodes)| nodes),
+                explicit_catch.as_ref().and_then(|(b, _)| *b),
+                explicit_catch.map(|(_, nodes)| nodes),
+            )
+        };
+
+    if let Some(pending) = pending_nodes {
+        builder.push_synthetic_line(&format!("{inner_pad}if (true) {{"));
+        for child in &pending {
+            walk_node(builder, *child, jui_source, line_index, indent + 2);
+        }
+        builder.push_synthetic_line(&format!("{inner_pad}}}"));
+    }
+
+    if let Some(then_body) = then_nodes {
+        builder.push_synthetic_line(&format!("{inner_pad}if (true) {{"));
+        if let Some(binding) = then_binding {
+            let parts = vec![
+                ShadowPart::Text(format!("{branch_pad}var ")),
+                ShadowPart::Mapped {
+                    start: binding.start_byte(),
+                    end: binding.end_byte(),
+                },
+                ShadowPart::Text(format!(" = {await_var};")),
+            ];
+            builder.push_piecewise_line(jui_source, line_index, &parts);
+        }
+        for child in &then_body {
+            walk_node(builder, *child, jui_source, line_index, indent + 2);
+        }
+        builder.push_synthetic_line(&format!("{inner_pad}}}"));
+    }
+
+    if let Some(catch_body) = catch_nodes {
+        builder.push_synthetic_line(&format!("{inner_pad}if (true) {{"));
+        match catch_binding {
+            Some(binding) => {
+                let parts = vec![
+                    ShadowPart::Text(format!("{branch_pad}Throwable ")),
+                    ShadowPart::Mapped {
+                        start: binding.start_byte(),
+                        end: binding.end_byte(),
+                    },
+                    ShadowPart::Text(" = null;".to_string()),
+                ];
+                builder.push_piecewise_line(jui_source, line_index, &parts);
+            }
+            None => {
+                builder.push_synthetic_line(&format!("{branch_pad}Throwable __err{id} = null;"));
+            }
+        }
+        for child in &catch_body {
+            walk_node(builder, *child, jui_source, line_index, indent + 2);
+        }
+        builder.push_synthetic_line(&format!("{inner_pad}}}"));
+    }
+
+    builder.push_synthetic_line(&format!("{pad}}}"));
 }
 
 fn emit_key_block(
@@ -1520,6 +1675,10 @@ fn emit_attribute_expr(
     let id = builder.next_id();
 
     let (prefix, suffix) = match attr_name {
+        "onerror" => (
+            format!("{pad}dev.jui.signal.ErrorHandler __h{id} = "),
+            ";",
+        ),
         "oninput" | "onchange" => (
             format!("{pad}java.util.function.Consumer<InputEvent> __h{id} = "),
             ";",
@@ -2077,6 +2236,101 @@ mod tests {
             .expect("bind target should map into shadow Java");
         assert_eq!(slice_at(&doc.java_source, sl, sc, 5), "draft");
         assert_eq!(doc.shadow_to_jui(sl, sc), Some((bind_line, bind_col)));
+    }
+
+    #[test]
+    fn projects_await_blocks_with_inferred_then_and_catch_types() {
+        let src = r#"<script>
+    package demo;
+    import java.util.concurrent.CompletableFuture;
+    CompletableFuture<Task> future = $state(CompletableFuture.completedFuture(null));
+</script>
+{#await future}
+    <p>Loading...</p>
+{:then value}
+    <span>{value.title()}</span>
+{:catch err}
+    <span>{err.getMessage()}</span>
+{/await}
+"#;
+        let doc = build_shadow_java("AwaitShadow", src);
+        let java = &doc.java_source;
+        assert!(java.contains("import dev.jui.signal.Resource;"), "{java}");
+        assert!(java.contains("private static <T> T __jui_unwrapFuture("), "{java}");
+        assert!(java.contains("var __await"), "missing await var projection:\n{java}");
+        assert!(java.contains("__jui_unwrapFuture(future);"), "{java}");
+        assert!(java.contains("var value = __await"), "missing inferred then binding:\n{java}");
+        assert!(java.contains("Throwable err = null;"), "missing catch binding:\n{java}");
+
+        let expr_line = src
+            .lines()
+            .position(|l| l.contains("value.title()"))
+            .unwrap() as u32;
+        let expr_col = src
+            .lines()
+            .nth(expr_line as usize)
+            .unwrap()
+            .find("value.title()")
+            .unwrap() as u32;
+        let (sl, sc) = doc
+            .jui_to_shadow(expr_line, expr_col)
+            .expect("then body expression maps");
+        assert_eq!(slice_at(&java, sl, sc, "value.title()".len()), "value.title()");
+        assert_eq!(doc.shadow_to_jui(sl, sc), Some((expr_line, expr_col)));
+
+        let catch_line = src
+            .lines()
+            .position(|l| l.contains("err.getMessage()"))
+            .unwrap() as u32;
+        let catch_col = src
+            .lines()
+            .nth(catch_line as usize)
+            .unwrap()
+            .find("err.getMessage()")
+            .unwrap() as u32;
+        let (csl, csc) = doc
+            .jui_to_shadow(catch_line, catch_col)
+            .expect("catch body expression maps");
+        assert_eq!(slice_at(&java, csl, csc, "err.getMessage()".len()), "err.getMessage()");
+        assert_eq!(doc.shadow_to_jui(csl, csc), Some((catch_line, catch_col)));
+
+        let shorthand = r#"{#await future then item}
+    <span>{item.title()}</span>
+{/await}
+"#;
+        let short_doc = build_shadow_java("AwaitShort", shorthand);
+        assert!(short_doc.java_source.contains("var item = __await"));
+        assert!(!short_doc.java_source.contains("if (true) {\n        Object"), "shorthand omits pending branch");
+    }
+
+    #[test]
+    fn projects_boundary_onerror_and_failed_snippet() {
+        let src = r#"<script>
+    package demo;
+    int errors = $state(0);
+    void onError(Throwable err, Runnable reset) {
+        errors++;
+    }
+</script>
+<jui:boundary onerror={(err, reset) -> onError(err, reset)}>
+    <RiskyView />
+    {#snippet failed(Throwable err, Runnable reset)}
+        <p>{err.getMessage()}</p>
+        <button onclick={reset}>Retry</button>
+    {/snippet}
+</jui:boundary>
+"#;
+        let doc = build_shadow_java("BoundaryShadow", src);
+        let java = &doc.java_source;
+        assert!(java.contains("import dev.jui.signal.ErrorHandler;"), "{java}");
+        assert!(java.contains("dev.jui.signal.ErrorHandler __h"), "{java}");
+        assert!(
+            java.contains("(err, reset) -> onError(err, reset)"),
+            "onerror lambda types must be inferred:\n{java}"
+        );
+        assert!(java.contains("Snippet2<Throwable, Runnable> failed = null;"), "{java}");
+        assert!(java.contains("Throwable err = null;"), "{java}");
+        assert!(java.contains("Runnable reset = null;"), "{java}");
     }
 
 }

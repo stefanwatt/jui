@@ -10,6 +10,7 @@ enum TokenType {
     RENDER_CALLEE,
     RENDER_ARG,
     CONST_EXPR,
+    AWAIT_EXPR,
     SCRIPT_RAW_TEXT,
     STYLE_RAW_TEXT,
     TEXT,
@@ -278,6 +279,31 @@ static bool scan_expression(TSLexer *lexer, enum TokenType mode) {
             continue;
         }
 
+        // For await-block: stop before top-level `then` / `catch` keywords after whitespace.
+        if (mode == AWAIT_EXPR && has_content && preceded_by_ws &&
+            brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 &&
+            (c == 't' || c == 'c')) {
+            const char *kw = (c == 't') ? "then" : "catch";
+            size_t kw_len = (c == 't') ? 4 : 5;
+            size_t matched = 0;
+            while (matched < kw_len && !lexer->eof(lexer) &&
+                   lexer->lookahead == (int32_t)kw[matched]) {
+                advance(lexer);
+                matched++;
+            }
+            if (matched == kw_len && !is_ident_char(lexer->lookahead)) {
+                // Do not update mark_end: token ends right after the future expression.
+                return true;
+            }
+            while (!lexer->eof(lexer) && is_ident_char(lexer->lookahead)) {
+                advance(lexer);
+            }
+            has_content = true;
+            preceded_by_ws = false;
+            lexer->mark_end(lexer);
+            continue;
+        }
+
         preceded_by_ws = false;
 
         if (is_ident_start(c)) {
@@ -424,6 +450,10 @@ bool tree_sitter_jui_external_scanner_scan(
 
     if (valid_symbols[CONST_EXPR]) {
         return scan_expression(lexer, CONST_EXPR);
+    }
+
+    if (valid_symbols[AWAIT_EXPR]) {
+        return scan_expression(lexer, AWAIT_EXPR);
     }
 
     if (valid_symbols[RAW_EXPRESSION]) {

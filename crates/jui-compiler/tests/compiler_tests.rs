@@ -925,3 +925,109 @@ fn rejects_non_writable_bind_targets_at_compile_time() {
         "unexpected error: {bad_this}"
     );
 }
+
+#[test]
+fn compiles_await_blocks_all_forms_and_rewrites_bindings() {
+    let src = r#"
+<script>
+    package demo;
+    import java.util.concurrent.CompletableFuture;
+    CompletableFuture<String> future = $state(CompletableFuture.completedFuture("ok"));
+</script>
+<div>
+    {#await future}
+        <p class="pending">Loading...</p>
+    {:then value}
+        <p class="then">{value}</p>
+    {:catch err}
+        <p class="catch">{err.getMessage()}</p>
+    {/await}
+    {#await future then item}
+        <p class="omit-pending">{item}</p>
+    {:catch err}
+        <p>{err.getMessage()}</p>
+    {/await}
+    {#await future}
+        <p class="omit-catch">Loading...</p>
+    {:then value}
+        <p>{value}</p>
+    {/await}
+</div>
+"#;
+    let out = compile_component("AwaitDemo", src).expect("await blocks should compile");
+    let java = &out.java_source;
+    assert!(java.contains("import dev.jui.signal.Resource;"), "{java}");
+    assert!(java.contains("import dev.jui.signal.ErrorHandler;"), "{java}");
+    assert_eq!(java.matches("Dom.mountAwait(").count(), 3, "{java}");
+    assert!(java.contains("() -> (this.future.get()),"), "{java}");
+    assert!(java.contains("String.valueOf(__await_val_"), "then binding not rewritten:\n{java}");
+    assert!(java.contains("__await_err_"), "catch binding not rewritten:\n{java}");
+    assert!(java.contains(".getMessage()"), "catch expression not rewritten:\n{java}");
+
+    let shorthand = r#"
+<script>
+    package demo;
+    import java.util.concurrent.CompletableFuture;
+    CompletableFuture<String> future = $state(CompletableFuture.completedFuture("ok"));
+</script>
+{#await future then item}
+    <p>{item}</p>
+{:catch err}
+    <p>{err.getMessage()}</p>
+{/await}
+"#;
+    let out = compile_component("AwaitShorthand", shorthand)
+        .expect("shorthand await should compile");
+    let java = &out.java_source;
+    let idx = java.find("Dom.mountAwait(").expect("mountAwait call");
+    let after_future = java[idx..]
+        .find("() -> (this.future.get()),")
+        .map(|p| &java[idx + p..])
+        .expect("future supplier");
+    assert_eq!(
+        after_future.lines().nth(1).map(str::trim),
+        Some("null,"),
+        "shorthand `then` omits pending branch:\n{java}"
+    );
+}
+
+#[test]
+fn compiles_jui_boundary_onerror_and_failed_snippet() {
+    let src = r#"
+<script>
+    package demo;
+    int errors = $state(0);
+    void onError(Throwable err, Runnable reset) {
+        errors++;
+    }
+</script>
+<jui:boundary onerror={(err, reset) -> onError(err, reset)}>
+    <RiskyView />
+    {#snippet failed(Throwable err, Runnable reset)}
+        <div class="failed">
+            <p>{err.getMessage()}</p>
+            <button onclick={reset}>Retry</button>
+        </div>
+    {/snippet}
+</jui:boundary>
+"#;
+    let out = compile_component("BoundaryDemo", src).expect("jui:boundary should compile");
+    let java = &out.java_source;
+    assert!(java.contains("Dom.mountBoundary("), "{java}");
+    assert!(
+        java.contains("Snippet2<Throwable, Runnable> __snippet_failed ="),
+        "missing failed snippet declaration:\n{java}"
+    );
+    assert!(
+        java.contains("(err, reset) -> onError(err, reset)"),
+        "onerror lambda not preserved:\n{java}"
+    );
+    assert!(
+        java.contains("Runnable __cb = __snip_reset.get();"),
+        "failed snippet reset handler not rewritten to supplier:\n{java}"
+    );
+    assert!(
+        java.contains("new RiskyView(new RiskyView.Props())"),
+        "boundary primary child not mounted:\n{java}"
+    );
+}

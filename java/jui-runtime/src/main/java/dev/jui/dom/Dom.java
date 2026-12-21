@@ -1,9 +1,12 @@
 package dev.jui.dom;
 
+import dev.jui.App;
 import dev.jui.component.Slot;
+import dev.jui.component.Snippet2;
 import dev.jui.ffi.CommandBuffer;
 import dev.jui.ffi.CommandSink;
 import dev.jui.ffi.NativeHost;
+import dev.jui.signal.ErrorHandler;
 import dev.jui.signal.Owner;
 import dev.jui.signal.Signal;
 import dev.jui.signal.State;
@@ -17,6 +20,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CompletionStage;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -383,6 +389,262 @@ public final class Dom {
                 return null;
             });
         }));
+    }
+
+    private static final String AWAIT_PENDING = "pending";
+    private static final String AWAIT_THEN = "then";
+    private static final String AWAIT_CATCH = "catch";
+
+    private record AwaitBranchKey(long token, String kind) {}
+
+    /**
+     * Reactive {@code {#await futureExpr} ... {:then value} ... {:catch err} ... {/await}} block.
+     *
+     * <p>Evaluates {@code futureSupplier} inside a render effect and uses a monotonic token so
+     * stale settlements from replaced futures are ignored. Already-completed
+     * {@link CompletableFuture} instances are resolved synchronously so {@code {:then}} or
+     * {@code {:catch}} mounts immediately without ever mounting {@code {:pending}}.
+     */
+    public static <T> void mountAwait(
+            Element parent,
+            Node anchor,
+            Supplier<? extends CompletionStage<T>> futureSupplier,
+            BiConsumer<Element, Node> pendingBranch,
+            TriConsumer<Element, Node, T> thenBranch,
+            TriConsumer<Element, Node, Throwable> catchBranch
+    ) {
+        Signal.checkUiThread();
+        Objects.requireNonNull(parent, "parent");
+        Objects.requireNonNull(futureSupplier, "futureSupplier");
+
+        Owner enclosingOwner = Signal.currentOwner();
+        Owner hostOwner = enclosingOwner != null ? enclosingOwner.createChild() : Signal.createChildOwner();
+        BranchManager<AwaitBranchKey> branches = new BranchManager<>(parent, anchor, hostOwner);
+        final long[] tokenRef = new long[1];
+
+        hostOwner.runWith(() -> Signal.renderEffect(() -> {
+            long token = ++tokenRef[0];
+            CompletionStage<T> stage = futureSupplier.get();
+
+            if (stage == null) {
+                Signal.untracked(() -> {
+                    branches.mount(new AwaitBranchKey(token, AWAIT_PENDING), pendingBranch);
+                    return null;
+                });
+                return;
+            }
+
+            if (stage instanceof CompletableFuture<?> cf && cf.isDone()) {
+                T value = null;
+                Throwable error = null;
+                if (cf.isCompletedExceptionally()) {
+                    try {
+                        cf.join();
+                    } catch (Throwable t) {
+                        error = unwrapCompletion(t);
+                    }
+                    if (error == null) {
+                        error = unwrapCompletion(cf.exceptionNow());
+                    }
+                } else {
+                    @SuppressWarnings("unchecked")
+                    T resolved = (T) cf.resultNow();
+                    value = resolved;
+                }
+                final T settledValue = value;
+                final Throwable settledError = error;
+                Signal.untracked(() -> {
+                    mountAwaitSettled(branches, token, settledValue, settledError, thenBranch, catchBranch);
+                    return null;
+                });
+                return;
+            }
+
+            Signal.untracked(() -> {
+                branches.mount(new AwaitBranchKey(token, AWAIT_PENDING), pendingBranch);
+                return null;
+            });
+
+            stage.whenComplete((value, failure) -> {
+                App.dispatch(() -> {
+                    if (tokenRef[0] != token || hostOwner.isDisposed()) {
+                        return;
+                    }
+                    Signal.untracked(() -> {
+                        if (failure != null) {
+                            mountAwaitSettled(
+                                    branches, token, null, unwrapCompletion(failure), thenBranch, catchBranch);
+                        } else {
+                            mountAwaitSettled(branches, token, value, null, thenBranch, catchBranch);
+                        }
+                        return null;
+                    });
+                });
+            });
+        }));
+    }
+
+    private static <T> void mountAwaitSettled(
+            BranchManager<AwaitBranchKey> branches,
+            long token,
+            T value,
+            Throwable error,
+            TriConsumer<Element, Node, T> thenBranch,
+            TriConsumer<Element, Node, Throwable> catchBranch
+    ) {
+        if (error != null) {
+            ErrorAwareMounter catchMounter = catchBranch == null
+                    ? null
+                    : (p, a) -> catchBranch.accept(p, a, error);
+            branches.mount(
+                    new AwaitBranchKey(token, AWAIT_CATCH),
+                    catchMounter == null ? null : catchMounter::mount);
+        } else {
+            ErrorAwareMounter thenMounter = thenBranch == null
+                    ? null
+                    : (p, a) -> thenBranch.accept(p, a, value);
+            branches.mount(
+                    new AwaitBranchKey(token, AWAIT_THEN),
+                    thenMounter == null ? null : thenMounter::mount);
+        }
+    }
+
+    @FunctionalInterface
+    private interface ErrorAwareMounter {
+        void mount(Element parent, Node anchor);
+    }
+
+    private static Throwable unwrapCompletion(Throwable err) {
+        Throwable current = err;
+        while (current instanceof CompletionException && current.getCause() != null) {
+            current = current.getCause();
+        }
+        return current;
+    }
+
+    /**
+     * Error boundary mount ({@code <jui:boundary onerror={...}> ... {#snippet failed(...)} ... {/snippet} ...}).
+     *
+     * <p>Attaches an {@link ErrorHandler} to the boundary {@link Owner}. Synchronous mount failures
+     * and reactive-effect failures walk the owner chain to the nearest boundary, dispose the failed
+     * subtree DOM/effects/listeners, invoke {@code onError}, and mount the {@code failed} snippet.
+     * Errors inside the fallback propagate to the parent boundary to prevent infinite loops.
+     */
+    public static void mountBoundary(
+            Element parent,
+            Node anchor,
+            BiConsumer<Element, Node> children,
+            ErrorHandler onError,
+            Snippet2<Throwable, Runnable> failed
+    ) {
+        Signal.checkUiThread();
+        Objects.requireNonNull(parent, "parent");
+        Objects.requireNonNull(children, "children");
+
+        Owner enclosingOwner = Signal.currentOwner();
+        Owner hostOwner = enclosingOwner != null ? enclosingOwner.createChild() : Signal.createChildOwner();
+        new BoundaryRunner(parent, anchor, hostOwner, children, onError, failed);
+    }
+
+    private static final class BoundaryRunner {
+        private final Owner hostOwner;
+        private final BranchManager<String> branches;
+        private final BiConsumer<Element, Node> children;
+        private final ErrorHandler onError;
+        private final Snippet2<Throwable, Runnable> failed;
+        private final Runnable reset = this::doReset;
+        private boolean showingFailed;
+
+        BoundaryRunner(
+                Element parent,
+                Node anchor,
+                Owner hostOwner,
+                BiConsumer<Element, Node> children,
+                ErrorHandler onError,
+                Snippet2<Throwable, Runnable> failed
+        ) {
+            this.hostOwner = hostOwner;
+            this.children = children;
+            this.onError = onError;
+            this.failed = failed;
+            this.branches = new BranchManager<>(parent, anchor, hostOwner);
+            hostOwner.onCleanup(() -> hostOwner.setErrorHandler(null));
+            installHandler();
+            mountPrimary();
+        }
+
+        private void installHandler() {
+            hostOwner.setErrorHandler((error, ignoredReset) -> handleError(error));
+        }
+
+        private void mountPrimary() {
+            if (hostOwner.isDisposed()) {
+                return;
+            }
+            showingFailed = false;
+            installHandler();
+            branches.mount("primary", (p, a) -> children.accept(p, a));
+        }
+
+        private void handleError(Throwable error) {
+            if (showingFailed) {
+                if (!hostOwner.reportErrorToParent(error)) {
+                    rethrowBoundary(error);
+                }
+                return;
+            }
+
+            branches.clearActive();
+            showingFailed = true;
+            // Clear our handler while the fallback branch is active so errors inside `failed`
+            // propagate to the parent boundary instead of looping back here.
+            hostOwner.setErrorHandler(null);
+
+            if (onError != null) {
+                try {
+                    onError.handle(error, reset);
+                } catch (Throwable handlerError) {
+                    if (hostOwner.reportErrorToParent(handlerError)) {
+                        return;
+                    }
+                    rethrowBoundary(handlerError);
+                }
+            }
+
+            if (!showingFailed || hostOwner.isDisposed()) {
+                return;
+            }
+
+            branches.mount("failed", (p, a) -> {
+                if (failed != null) {
+                    failed.mount(p, a, () -> error, () -> reset);
+                }
+            });
+        }
+
+        private void doReset() {
+            Signal.checkUiThread();
+            if (!showingFailed) {
+                return;
+            }
+            branches.clearActive();
+            showingFailed = false;
+            if (hostOwner.isDisposed()) {
+                return;
+            }
+            installHandler();
+            branches.mount("primary", (p, a) -> children.accept(p, a));
+        }
+
+        private static void rethrowBoundary(Throwable error) {
+            if (error instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            if (error instanceof Error err) {
+                throw err;
+            }
+            throw new RuntimeException(error);
+        }
     }
 
     /**

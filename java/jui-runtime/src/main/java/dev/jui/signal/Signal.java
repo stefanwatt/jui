@@ -3,6 +3,7 @@ package dev.jui.signal;
 import java.util.Objects;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -176,6 +177,21 @@ public final class Signal {
     }
 
     /**
+     * Creates a ref-counted external subscription bridge.
+     *
+     * <p>The returned {@code subscribe} runnable is called inside a reactive effect/derived read
+     * to register a dependency on the subscription. When the first reactive observer starts
+     * tracking it, {@code start} is invoked with an {@code update} callback; calling that callback
+     * bumps the subscription's version and schedules dependent effects. When the last observer
+     * detaches, the cleanup runnable returned by {@code start} is invoked at the end of the current
+     * reactive flush/batch so transient re-tracks do not churn the underlying resource.
+     */
+    public static Runnable createSubscriber(Function<Runnable, Runnable> start) {
+        SubscriberSource source = new SubscriberSource(start);
+        return source::subscribe;
+    }
+
+    /**
      * Returns {@code true} when an active reactive observer (effect or derived) is currently tracking reads.
      */
     public static boolean tracking() {
@@ -259,6 +275,13 @@ public final class Signal {
      */
     public static void checkUiThread() {
         ReactiveRuntime.checkUiThread();
+    }
+
+    /**
+     * Returns {@code true} when called on the bound UI thread, or when no UI thread is bound.
+     */
+    public static boolean isUiThread() {
+        return ReactiveRuntime.isUiThread();
     }
 
     /**
