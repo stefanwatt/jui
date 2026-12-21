@@ -19,6 +19,10 @@ pub const OP_SET_ATTR: u8 = 0x08;
 pub const OP_REGISTER_EVENT: u8 = 0x09;
 pub const OP_UNREGISTER_EVENT: u8 = 0x0A;
 pub const OP_REGISTER_CSS_RULE: u8 = 0x0B;
+pub const OP_CREATE_ANCHOR: u8 = 0x0C;
+pub const OP_REMOVE_ATTR: u8 = 0x0D;
+pub const OP_CLEAR_CHILDREN: u8 = 0x0E;
+pub const OP_CLEAR_CSS_RULES: u8 = 0x0F;
 
 /// Decoded DOM mutation command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +73,17 @@ pub enum Command {
         selector: String,
         props: String,
     },
+    CreateAnchor {
+        node_id: u32,
+    },
+    RemoveAttr {
+        node_id: u32,
+        key: String,
+    },
+    ClearChildren {
+        parent_id: u32,
+    },
+    ClearCssRules,
 }
 
 /// Errors encountered while decoding a binary command buffer.
@@ -248,6 +263,20 @@ pub fn decode_commands(buf: &[u8]) -> Result<Vec<Command>, DecodeError> {
                 let props = reader.read_str_u32()?;
                 Command::RegisterCssRule { selector, props }
             }
+            OP_CREATE_ANCHOR => {
+                let node_id = reader.read_u32()?;
+                Command::CreateAnchor { node_id }
+            }
+            OP_REMOVE_ATTR => {
+                let node_id = reader.read_u32()?;
+                let key = reader.read_str_u16()?;
+                Command::RemoveAttr { node_id, key }
+            }
+            OP_CLEAR_CHILDREN => {
+                let parent_id = reader.read_u32()?;
+                Command::ClearChildren { parent_id }
+            }
+            OP_CLEAR_CSS_RULES => Command::ClearCssRules,
             other => {
                 return Err(DecodeError::UnknownOpcode {
                     offset: op_offset,
@@ -276,7 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_all_eleven_opcodes() {
+    fn decode_all_fifteen_opcodes() {
         let mut buf = Vec::new();
 
         // 0x01 CREATE_ELEMENT
@@ -336,8 +365,24 @@ mod tests {
         push_str_u16(&mut buf, ".btn.jui-abc123:hover");
         push_str_u32(&mut buf, "background-color: #45475a; padding: 8px 14px;");
 
+        // 0x0C CREATE_ANCHOR
+        buf.push(OP_CREATE_ANCHOR);
+        buf.extend_from_slice(&7u32.to_le_bytes());
+
+        // 0x0D REMOVE_ATTR
+        buf.push(OP_REMOVE_ATTR);
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        push_str_u16(&mut buf, "title");
+
+        // 0x0E CLEAR_CHILDREN
+        buf.push(OP_CLEAR_CHILDREN);
+        buf.extend_from_slice(&1u32.to_le_bytes());
+
+        // 0x0F CLEAR_CSS_RULES
+        buf.push(OP_CLEAR_CSS_RULES);
+
         let cmds = decode_commands(&buf).expect("should decode cleanly");
-        assert_eq!(cmds.len(), 11);
+        assert_eq!(cmds.len(), 15);
         assert_eq!(
             cmds[0],
             Command::CreateElement {
@@ -412,6 +457,16 @@ mod tests {
                 props: "background-color: #45475a; padding: 8px 14px;".into()
             }
         );
+        assert_eq!(cmds[11], Command::CreateAnchor { node_id: 7 });
+        assert_eq!(
+            cmds[12],
+            Command::RemoveAttr {
+                node_id: 1,
+                key: "title".into()
+            }
+        );
+        assert_eq!(cmds[13], Command::ClearChildren { parent_id: 1 });
+        assert_eq!(cmds[14], Command::ClearCssRules);
     }
 
     #[test]

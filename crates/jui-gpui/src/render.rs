@@ -138,6 +138,7 @@ impl RootView {
                     Some(text.clone().into_any_element())
                 }
             }
+            NodeKind::Anchor => None,
             NodeKind::Element(el) => self.render_element(node_id, el, cx),
         }
     }
@@ -199,6 +200,9 @@ impl RootView {
                         if !t.is_empty() {
                             pending_text.push_str(t);
                         }
+                    }
+                    NodeKind::Anchor => {
+                        // Structural anchors render nothing and must not split adjacent text.
                     }
                     NodeKind::Element(_) => {
                         if !pending_text.is_empty() {

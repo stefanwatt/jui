@@ -1,10 +1,10 @@
 package dev.jui;
 
 import dev.jui.component.Component;
+import dev.jui.dom.AnchorNode;
 import dev.jui.dom.Dom;
 import dev.jui.dom.Element;
 import dev.jui.dom.Node;
-import dev.jui.dom.TextNode;
 import dev.jui.signal.Owner;
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -125,8 +125,8 @@ public final class DevRunner {
      */
     public static final class DevSession {
         private Element hostParent;
-        private TextNode errorAnchor;
-        private TextNode appAnchor;
+        private AnchorNode errorAnchor;
+        private AnchorNode appAnchor;
         private Owner errorOwner;
         private Owner appOwner;
         private URLClassLoader activeClassLoader;

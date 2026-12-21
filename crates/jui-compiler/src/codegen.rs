@@ -9,6 +9,7 @@ use crate::script::{is_lambda_or_method_ref, rewrite_expression, rewrite_method}
 const RUNTIME_IMPORTS: &[&str] = &[
     "import dev.jui.component.Component;",
     "import dev.jui.component.Slot;",
+    "import dev.jui.dom.AnchorNode;",
     "import dev.jui.dom.Dom;",
     "import dev.jui.dom.Element;",
     "import dev.jui.dom.InputEvent;",
@@ -666,7 +667,7 @@ impl<'a> CodeGenerator<'a> {
         self.src_comment(if_node.line);
         let id = self.next_id();
         let anchor_var = format!("__anchor_{id}");
-        self.line(&format!("TextNode {anchor_var} = Dom.createAnchor();"));
+        self.line(&format!("AnchorNode {anchor_var} = Dom.createAnchor();"));
         self.emit_attach(parent, &anchor_var, anchor);
 
         self.emit_if_chain(
@@ -755,7 +756,7 @@ impl<'a> CodeGenerator<'a> {
         self.src_comment(each_node.line);
         let id = self.next_id();
         let anchor_var = format!("__anchor_{id}");
-        self.line(&format!("TextNode {anchor_var} = Dom.createAnchor();"));
+        self.line(&format!("AnchorNode {anchor_var} = Dom.createAnchor();"));
         self.emit_attach(parent, &anchor_var, anchor);
 
         let iterable_rewritten = rewrite_expression(&each_node.iterable, env)?;

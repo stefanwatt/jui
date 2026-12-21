@@ -5,7 +5,7 @@ import java.util.Arrays;
 import java.util.Objects;
 
 /**
- * Little-endian binary command buffer encoder implementing the JUI v0.1 DOM mutation protocol (opcodes 0x01..0x0B).
+ * Little-endian binary command buffer encoder implementing the JUI v0.2 DOM mutation protocol (opcodes 0x01..0x0F).
  */
 public final class CommandBuffer {
     public static final byte OP_CREATE_ELEMENT = 0x01;
@@ -19,6 +19,10 @@ public final class CommandBuffer {
     public static final byte OP_REGISTER_EVENT = 0x09;
     public static final byte OP_UNREGISTER_EVENT = 0x0A;
     public static final byte OP_REGISTER_CSS_RULE = 0x0B;
+    public static final byte OP_CREATE_ANCHOR = 0x0C;
+    public static final byte OP_REMOVE_ATTR = 0x0D;
+    public static final byte OP_CLEAR_CHILDREN = 0x0E;
+    public static final byte OP_CLEAR_CSS_RULES = 0x0F;
 
     private static final int INITIAL_CAPACITY = 4096;
 
@@ -165,6 +169,46 @@ public final class CommandBuffer {
         writeBytes(selBytes);
         writeU32(propsBytes.length);
         writeBytes(propsBytes);
+    }
+
+    /**
+     * 0x0C CREATE_ANCHOR: node_id: u32
+     */
+    public void createAnchor(int nodeId) {
+        ensureCapacity(1 + 4);
+        writeU8(OP_CREATE_ANCHOR);
+        writeU32(nodeId);
+    }
+
+    /**
+     * 0x0D REMOVE_ATTR: node_id: u32, key_len: u16, key_utf8: [u8; key_len]
+     */
+    public void removeAttr(int nodeId, String key) {
+        Objects.requireNonNull(key, "key");
+        byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
+        checkU16Length(keyBytes.length, "key");
+        ensureCapacity(1 + 4 + 2 + keyBytes.length);
+        writeU8(OP_REMOVE_ATTR);
+        writeU32(nodeId);
+        writeU16(keyBytes.length);
+        writeBytes(keyBytes);
+    }
+
+    /**
+     * 0x0E CLEAR_CHILDREN: parent_id: u32
+     */
+    public void clearChildren(int parentId) {
+        ensureCapacity(1 + 4);
+        writeU8(OP_CLEAR_CHILDREN);
+        writeU32(parentId);
+    }
+
+    /**
+     * 0x0F CLEAR_CSS_RULES: no payload
+     */
+    public void clearCssRules() {
+        ensureCapacity(1);
+        writeU8(OP_CLEAR_CSS_RULES);
     }
 
     public int size() {

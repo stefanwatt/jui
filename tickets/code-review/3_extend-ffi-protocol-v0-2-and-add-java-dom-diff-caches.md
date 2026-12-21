@@ -33,3 +33,13 @@ The v0.1 FFI protocol (`SPEC.md` §3, opcodes `0x01`..`0x0B`) lacks attribute re
 ## Notes
 
 - Unblocks #4 (style caching / focus), #6 (`style:` null removal), #10 (`jui dev` CSS rule GC), and #12 (`BranchManager` anchors).
+
+### Implementation summary
+
+- Added protocol v0.2 opcodes `0x0C CREATE_ANCHOR`, `0x0D REMOVE_ATTR`, `0x0E CLEAR_CHILDREN`, and `0x0F CLEAR_CSS_RULES` across `SPEC.md` §3/§5, `CommandBuffer.java`, `protocol.rs`, `dom.rs`, and `render.rs`.
+- Added `NodeKind::Anchor` (renders nothing, preserves adjacent text coalescing), `DomArena::remove_attr` (lowercased key), `clear_children`, and `clear_css_rules`.
+- Added `AnchorNode` to the sealed `Node` hierarchy; `Dom.createAnchor()` now returns `AnchorNode` and emits `CREATE_ANCHOR`. Updated codegen imports/anchors to `AnchorNode`, plus `DevRunner` and tests.
+- Added `Element.removeAttr`, `Dom.clearCssRules`, null-valued `setAttr` -> `removeAttr`, and `Element.syncAttrFromNative`.
+- Added diff caches: `TextNode.lastText`, `Element.lastClass`/`lastAttrs` (normalized keys); input/textarea `value` updates always emit so controlled resets to `""` reliably clear the native input.
+- Tests: Rust protocol/dom unit tests for all 4 new opcodes; Java `RuntimeTest` byte-layout/decoder tests for all 4 opcodes, diff-cache tests, and controlled `<input>`/`<textarea>` reset edge cases.
+- Verification: `javac --release 25` runtime/test compile + `dev.jui.RuntimeTest`: 16 passed, 0 failed. Isolated `cargo test --workspace` (unique target dir to avoid shared-target collisions with parallel worktrees): all suites passed (0 failed).
