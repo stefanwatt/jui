@@ -14,6 +14,7 @@ pub struct CssSelector {
     pub tag: Option<String>,
     pub classes: Vec<String>,
     pub hover: bool,
+    pub focus: bool,
 }
 
 impl CssSelector {
@@ -31,6 +32,7 @@ impl CssSelector {
         }
 
         let mut hover = false;
+        let mut focus = false;
         let mut tag: Option<String> = None;
         let mut classes: Vec<String> = Vec::new();
 
@@ -48,6 +50,8 @@ impl CssSelector {
             let pseudo = &after[..pseudo_end];
             if pseudo.eq_ignore_ascii_case("hover") {
                 hover = true;
+            } else if pseudo.eq_ignore_ascii_case("focus") {
+                focus = true;
             }
             rest = &after[pseudo_end..];
         }
@@ -82,10 +86,12 @@ impl CssSelector {
             tag,
             classes,
             hover,
+            focus,
         })
     }
 
-    /// Returns `true` if this selector matches the given HTML tag and element class list.
+    /// Returns `true` if this selector matches the given HTML tag and element class list
+    /// (ignoring dynamic pseudo-class state such as `:hover` / `:focus`).
     pub fn matches(&self, tag: &str, element_classes: &[String]) -> bool {
         if let Some(ref sel_tag) = self.tag {
             if !sel_tag.eq_ignore_ascii_case(tag) {
@@ -96,6 +102,17 @@ impl CssSelector {
             if !element_classes.iter().any(|c| c == req_cls) {
                 return false;
             }
+        }
+        true
+    }
+
+    /// Matches including dynamic pseudo-class requirements.
+    pub fn matches_state(&self, tag: &str, element_classes: &[String], is_focused: bool) -> bool {
+        if !self.matches(tag, element_classes) {
+            return false;
+        }
+        if self.focus && !is_focused {
+            return false;
         }
         true
     }
@@ -456,7 +473,7 @@ pub fn resolve_element_style(
     classes: &[String],
     inline_style: Option<&str>,
     css_rules: &[CssRule],
-    is_focused_input: bool,
+    is_focused: bool,
 ) -> ResolvedStyle {
     let mut resolved = ResolvedStyle::default();
 
@@ -466,22 +483,27 @@ pub fn resolve_element_style(
     // 2. Matching registered CSS rules
     for rule in css_rules {
         for sel in &rule.selectors {
-            if sel.matches(tag, classes) {
-                let target = if sel.hover {
-                    &mut resolved.hover
-                } else {
-                    &mut resolved.base
-                };
-                for decl in &rule.declarations {
-                    apply_css_declaration(target, &decl.property, &decl.value);
-                }
+            if !sel.matches_state(tag, classes, is_focused) {
+                continue;
+            }
+            let target = if sel.hover {
+                &mut resolved.hover
+            } else {
+                &mut resolved.base
+            };
+            for decl in &rule.declarations {
+                apply_css_declaration(target, &decl.property, &decl.value);
             }
         }
     }
 
     // 3. Tailwind utility classes
     for class in classes {
-        if let Some(hover_cls) = class.strip_prefix("hover:") {
+        if let Some(focus_cls) = class.strip_prefix("focus:") {
+            if is_focused {
+                apply_tailwind_class(&mut resolved.base, focus_cls);
+            }
+        } else if let Some(hover_cls) = class.strip_prefix("hover:") {
             apply_tailwind_class(&mut resolved.hover, hover_cls);
         } else {
             apply_tailwind_class(&mut resolved.base, class);
@@ -495,8 +517,8 @@ pub fn resolve_element_style(
         }
     }
 
-    // Focus ring for focused `<input>`
-    if is_focused_input {
+    // Default focus ring for focused form controls.
+    if is_focused && matches!(tag, "input" | "textarea" | "select") {
         resolved.base.border_color = Some(rgb(0x89b4fa));
         if resolved.base.border_top.is_none() {
             resolved.base.set_border_all(px(1.5).into());
@@ -1618,4 +1640,57 @@ mod tests {
         assert_eq!(resolved.base.text_color, Some(rgb(0xff00aa)));
         assert_eq!(resolved.base.padding_top, Some(px(10.0).into()));
     }
+    #[test]
+    fn css_focus_selector_tailwind_focus_and_scroll_min_size_utilities() {
+        let sel_focus = CssSelector::parse(".btn.jui-1:focus").unwrap();
+        assert!(sel_focus.focus);
+        assert!(!sel_focus.hover);
+        assert!(sel_focus.matches("button", &["btn".into(), "jui-1".into()]));
+        assert!(!sel_focus.matches_state("button", &["btn".into(), "jui-1".into()], false));
+        assert!(sel_focus.matches_state("button", &["btn".into(), "jui-1".into()], true));
+
+        let rules = vec![
+            CssRule::parse(".btn.jui-1", "background-color: #313244;"),
+            CssRule::parse(".btn.jui-1:focus", "background-color: #89b4fa; border-color: #b4befe;"),
+            CssRule::parse(".btn.jui-1:hover", "background-color: #45475a;"),
+            CssRule::parse(".btn.jui-1:hover:focus", "background-color: #f38ba8;"),
+        ];
+        let classes = vec!["btn".into(), "jui-1".into()];
+
+        let unfocused = resolve_element_style("button", &classes, None, &rules, false);
+        assert_eq!(unfocused.base.bg, Some(rgb(0x313244)));
+        assert_eq!(unfocused.hover.bg, Some(rgb(0x45475a)));
+
+        let focused = resolve_element_style("button", &classes, None, &rules, true);
+        assert_eq!(focused.base.bg, Some(rgb(0x89b4fa)));
+        assert_eq!(focused.base.border_color, Some(rgb(0xb4befe)));
+        assert_eq!(focused.hover.bg, Some(rgb(0xf38ba8)));
+
+        // Tailwind focus: variant and min-h-0 / min-w-0 / overflow utilities.
+        let tw: Vec<String> =
+            "flex flex-col min-h-0 min-w-0 h-64 overflow-y-auto bg-slate-800 focus:bg-blue-500"
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+        let unfocused_tw = resolve_element_style("div", &tw, None, &[], false);
+        assert_eq!(unfocused_tw.base.min_height, Some(px(0.0).into()));
+        assert_eq!(unfocused_tw.base.min_width, Some(px(0.0).into()));
+        assert_eq!(unfocused_tw.base.overflow_y, Some(Overflow::Scroll));
+        assert_eq!(unfocused_tw.base.bg, Some(rgb(0x1e293b)));
+
+        let focused_tw = resolve_element_style("div", &tw, None, &[], true);
+        assert_eq!(focused_tw.base.bg, Some(rgb(0x3b82f6)));
+
+        // CSS overflow-y: auto maps to Overflow::Scroll.
+        let rules_overflow = vec![CssRule::parse(".list", "overflow-y: auto;")];
+        let resolved = resolve_element_style(
+            "div",
+            &["list".into()],
+            None,
+            &rules_overflow,
+            false,
+        );
+        assert_eq!(resolved.base.overflow_y, Some(Overflow::Scroll));
+    }
+
 }

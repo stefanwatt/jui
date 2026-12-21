@@ -6,6 +6,9 @@ use std::fmt;
 pub const EVENT_CLICK: u8 = 1;
 pub const EVENT_INPUT: u8 = 2;
 pub const EVENT_KEYDOWN: u8 = 3;
+pub const EVENT_FOCUS: u8 = 4;
+pub const EVENT_BLUR: u8 = 5;
+pub const EVENT_KEYUP: u8 = 6;
 
 /// Command opcodes.
 pub const OP_CREATE_ELEMENT: u8 = 0x01;

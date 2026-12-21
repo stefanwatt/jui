@@ -41,7 +41,9 @@ const HTML_ELEMENTS: &[(&str, &str)] = &[
     ("h2", "Heading level 2"),
     ("h3", "Heading level 3"),
     ("button", "Clickable button element"),
-    ("input", "Single-line focusable text input (`value`, `oninput`, `placeholder`)"),
+    ("input", "Single-line focusable text input (`value`, `oninput`, `onkeydown`, `onkeyup`, `onfocus`, `onblur`, `placeholder`)"),
+    ("textarea", "Multi-line focusable text input (`value`, `oninput`, `placeholder`)"),
+    ("select", "Focusable selection control"),
     ("section", "Semantic section container"),
     ("header", "Semantic header container"),
     ("main", "Semantic main content container"),
@@ -54,8 +56,13 @@ const BUILTIN_ATTRS: &[(&str, &str, &str, u32)] = &[
     ("class", "class=\"$1\"", "Space-separated Tailwind utilities and scoped CSS classes", KIND_PROPERTY),
     ("style", "style=\"$1\"", "Inline CSS declarations", KIND_PROPERTY),
     ("onclick", "onclick={() -> $1}", "Click event handler (`Runnable`)", KIND_EVENT),
+    ("onfocus", "onfocus={() -> $1}", "Focus event handler (`Runnable`)", KIND_EVENT),
+    ("onblur", "onblur={() -> $1}", "Blur event handler (`Runnable`)", KIND_EVENT),
     ("oninput", "oninput={(e) -> $1}", "Input change handler (`Consumer<InputEvent>`)", KIND_EVENT),
     ("onkeydown", "onkeydown={(e) -> $1}", "Key press handler (`Consumer<KeyEvent>`)", KIND_EVENT),
+    ("onkeyup", "onkeyup={(e) -> $1}", "Key release handler (`Consumer<KeyEvent>`)", KIND_EVENT),
+    ("tabindex", "tabindex={$1}", "Focus order (`0` or positive integer; negative disables Tab focus)", KIND_PROPERTY),
+    ("disabled", "disabled", "Disables input and focus for this element", KIND_PROPERTY),
     ("value", "value={$1}", "Controlled `<input>` value expression", KIND_PROPERTY),
     ("placeholder", "placeholder=\"$1\"", "Placeholder text shown when `<input>` is empty", KIND_PROPERTY),
 ];
@@ -64,6 +71,11 @@ const TAILWIND_CLASSES: &[(&str, &str)] = &[
     ("flex", "display: flex"),
     ("flex-col", "flex-direction: column"),
     ("flex-row", "flex-direction: row"),
+    ("flex-1", "flex: 1 1 0%"),
+    ("shrink", "flex-shrink: 1"),
+    ("shrink-0", "flex-shrink: 0"),
+    ("min-h-0", "min-height: 0px (allow flex children to shrink)"),
+    ("min-w-0", "min-width: 0px (allow flex children to shrink)"),
     ("items-center", "align-items: center"),
     ("items-start", "align-items: flex-start"),
     ("items-end", "align-items: flex-end"),
@@ -101,6 +113,12 @@ const TAILWIND_CLASSES: &[(&str, &str)] = &[
     ("rounded-xl", "border-radius: 12px"),
     ("border", "border-width: 1px"),
     ("cursor-pointer", "cursor: pointer"),
+    ("overflow-hidden", "overflow: hidden"),
+    ("overflow-auto", "overflow: auto"),
+    ("overflow-y-auto", "overflow-y: auto (scrollable container)"),
+    ("overflow-y-scroll", "overflow-y: scroll (scrollable container)"),
+    ("overflow-x-auto", "overflow-x: auto (scrollable container)"),
+    ("overflow-x-scroll", "overflow-x: scroll (scrollable container)"),
 ];
 
 const CSS_PROPERTIES: &[(&str, &str)] = &[
@@ -116,6 +134,11 @@ const CSS_PROPERTIES: &[(&str, &str)] = &[
     ("gap", "Flex gap in px (e.g. `12px`)"),
     ("width", "Element width (e.g. `240px` or `100%`)"),
     ("height", "Element height (e.g. `40px` or `100%`)"),
+    ("min-width", "Minimum element width (e.g. `0px`)"),
+    ("min-height", "Minimum element height (e.g. `0px`)"),
+    ("overflow", "Overflow behavior (`hidden`, `auto`, `scroll`)"),
+    ("overflow-y", "Vertical overflow behavior (`hidden`, `auto`, `scroll`)"),
+    ("overflow-x", "Horizontal overflow behavior (`hidden`, `auto`, `scroll`)"),
 ];
 
 pub fn completions(
@@ -242,6 +265,7 @@ pub fn completions(
                 items.push(snippet_item(prop, &format!("{prop}: $1;"), desc, KIND_PROPERTY));
             }
             items.push(plain_item(":hover", "Hover pseudo-class state in GPUI", KIND_KEYWORD));
+            items.push(plain_item(":focus", "Focus pseudo-class state in GPUI", KIND_KEYWORD));
         }
         CursorContext::InMarkupText => {
             items.push(snippet_item(
@@ -704,4 +728,52 @@ fn doc_symbol(name: &str, detail: &str, kind: u32, line: u32, col: u32) -> Value
         "range": range,
         "selectionRange": range,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::DocumentState;
+
+    fn completions_at(text: &str, line: u32, character: u32) -> Vec<Value> {
+        let doc = DocumentState::new("file:///test/Test.jui".to_string(), None, text.to_string(), 1);
+        let result = completions(&doc, &[], None, None, line, character);
+        result["items"].as_array().cloned().unwrap_or_default()
+    }
+
+    fn has_label(items: &[Value], label: &str) -> bool {
+        items.iter().any(|item| item["label"].as_str() == Some(label))
+    }
+
+    #[test]
+    fn completions_include_focus_blur_keyup_and_focus_style() {
+        let attr_text = "<button \n</button>";
+        // Offset 8 is just after `<button `.
+        let doc = DocumentState::new(
+            "file:///test/Test.jui".to_string(),
+            None,
+            attr_text.to_string(),
+            1,
+        );
+        let offset = attr_text.find("button ").unwrap() + "button ".len();
+        let items = completions(&doc, &[], None, None, 0, offset as u32);
+        let items = items["items"].as_array().cloned().unwrap_or_default();
+        assert!(has_label(&items, "onfocus"), "onfocus completion expected");
+        assert!(has_label(&items, "onblur"), "onblur completion expected");
+        assert!(has_label(&items, "onkeydown"), "onkeydown completion expected");
+        assert!(has_label(&items, "onkeyup"), "onkeyup completion expected");
+        assert!(has_label(&items, "tabindex"), "tabindex completion expected");
+
+        let style_text = "<style>\n\n</style>";
+        let style_items = completions_at(style_text, 1, 0);
+        assert!(has_label(&style_items, ":hover"));
+        assert!(has_label(&style_items, ":focus"));
+
+        let class_text = r#"<div class=""></div>"#;
+        let class_offset = r#"<div class=""#.len() as u32;
+        let class_items = completions_at(class_text, 0, class_offset);
+        assert!(has_label(&class_items, "min-h-0"));
+        assert!(has_label(&class_items, "min-w-0"));
+        assert!(has_label(&class_items, "overflow-y-auto"));
+    }
 }
