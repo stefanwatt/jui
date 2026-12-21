@@ -511,6 +511,15 @@ pub fn resolve_element_style_with_state(
     // 1. Default tag styles
     apply_default_tag_style(tag, &mut resolved.base, &mut resolved.hover);
 
+    // Default focus ring for focused form controls (applied before CSS/Tailwind/inline so
+    // `:focus` rules, `focus:*` utilities, and inline `style` can override it).
+    if is_focused && !is_disabled && matches!(tag, "input" | "textarea" | "select" | "checkbox") {
+        resolved.base.border_color = Some(rgb(0x89b4fa));
+        if resolved.base.border_top.is_none() {
+            resolved.base.set_border_all(px(1.5).into());
+        }
+    }
+
     // 2. Matching registered CSS rules
     for rule in css_rules {
         for sel in &rule.selectors {
@@ -549,14 +558,6 @@ pub fn resolve_element_style_with_state(
     if let Some(inline) = inline_style {
         for decl in parse_declarations(inline) {
             apply_css_declaration(&mut resolved.base, &decl.property, &decl.value);
-        }
-    }
-
-    // Default focus ring for focused form controls.
-    if is_focused && !is_disabled && matches!(tag, "input" | "textarea" | "select" | "checkbox") {
-        resolved.base.border_color = Some(rgb(0x89b4fa));
-        if resolved.base.border_top.is_none() {
-            resolved.base.set_border_all(px(1.5).into());
         }
     }
 

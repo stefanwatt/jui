@@ -210,8 +210,9 @@ impl DomArena {
     }
 
     /// Finds a keyboard event callback starting at the focused node and bubbling to the
-    /// virtual root. When nothing is focused, checks the root/document listeners or the
-    /// first listener in DOM pre-order so global shortcuts keep working.
+    /// virtual root. When nothing is focused, checks the virtual root and its direct
+    /// non-disabled root wrapper child(ren) so global shortcuts work without hijacking
+    /// keystrokes into unfocused nested controls.
     pub fn find_key_event_callback(&self, focused: Option<u32>, event_type: u8) -> Option<u32> {
         if let Some(id) = focused {
             if self.contains(id) {
@@ -221,22 +222,11 @@ impl DomArena {
         if let Some(cb) = self.find_event_callback_bubbling(ROOT_NODE_ID, event_type) {
             return Some(cb);
         }
-        self.find_callback_preorder(ROOT_NODE_ID, event_type)
-    }
-
-    fn find_callback_preorder(&self, node_id: u32, event_type: u8) -> Option<u32> {
-        let DomNode {
-            kind: NodeKind::Element(el),
-            ..
-        } = self.nodes.get(&node_id)?
-        else {
-            return None;
-        };
-        if let Some(&cb) = el.events.get(&event_type) {
-            return Some(cb);
-        }
-        for &child_id in &el.children {
-            if let Some(cb) = self.find_callback_preorder(child_id, event_type) {
+        for &child_id in self.root_children() {
+            if self.is_disabled(child_id) {
+                continue;
+            }
+            if let Some(cb) = self.get_event_callback(child_id, event_type) {
                 return Some(cb);
             }
         }

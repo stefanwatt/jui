@@ -26,18 +26,28 @@ public record KeyEvent(String key, boolean ctrl, boolean shift, boolean alt, boo
         if (payload == null) {
             return new KeyEvent("");
         }
-        String[] parts = payload.split("\\|", -1);
-        if (parts.length == 5
-                && isBooleanToken(parts[1])
-                && isBooleanToken(parts[2])
-                && isBooleanToken(parts[3])
-                && isBooleanToken(parts[4])) {
-            return new KeyEvent(
-                    parts[0],
-                    parseBooleanToken(parts[1]),
-                    parseBooleanToken(parts[2]),
-                    parseBooleanToken(parts[3]),
-                    parseBooleanToken(parts[4]));
+        // Parse the 4 trailing `|`-delimited modifier flags from the right so literal `|`
+        // keys (encoded as `||0|1|0|0`) preserve `key == "|"`.
+        int p4 = payload.lastIndexOf('|');
+        int p3 = p4 > 0 ? payload.lastIndexOf('|', p4 - 1) : -1;
+        int p2 = p3 > 0 ? payload.lastIndexOf('|', p3 - 1) : -1;
+        int p1 = p2 > 0 ? payload.lastIndexOf('|', p2 - 1) : -1;
+        if (p1 >= 0) {
+            String tCtrl = payload.substring(p1 + 1, p2);
+            String tShift = payload.substring(p2 + 1, p3);
+            String tAlt = payload.substring(p3 + 1, p4);
+            String tMeta = payload.substring(p4 + 1);
+            if (isBooleanToken(tCtrl)
+                    && isBooleanToken(tShift)
+                    && isBooleanToken(tAlt)
+                    && isBooleanToken(tMeta)) {
+                return new KeyEvent(
+                        payload.substring(0, p1),
+                        parseBooleanToken(tCtrl),
+                        parseBooleanToken(tShift),
+                        parseBooleanToken(tAlt),
+                        parseBooleanToken(tMeta));
+            }
         }
         return new KeyEvent(payload);
     }

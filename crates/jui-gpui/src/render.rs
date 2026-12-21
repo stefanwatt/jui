@@ -169,7 +169,7 @@ impl RootView {
     }
 
     fn is_disabled(&self, node_id: u32) -> bool {
-        self.dom.get_attr(node_id, "disabled").is_some()
+        self.dom.is_disabled(node_id)
     }
 
     fn is_checkbox_node(&self, node_id: u32) -> bool {
@@ -281,9 +281,9 @@ impl RootView {
                 }
             }
         }
-        // Clear focus if the focused node was removed.
+        // Clear focus if the focused node was removed or became non-focusable (e.g. disabled).
         if let Some(id) = self.focused_node_id {
-            if !self.dom.contains(id) {
+            if !self.dom.is_focusable(id) {
                 self.focused_node_id = None;
             }
         }
@@ -292,7 +292,7 @@ impl RootView {
         self.text_inputs.retain(|id, _| self.dom.contains(*id));
         self.hovered_nodes.retain(|id| self.dom.contains(*id));
         if let Some(open_id) = self.open_select {
-            if !self.dom.contains(open_id) {
+            if !self.dom.contains(open_id) || self.is_disabled(open_id) {
                 self.open_select = None;
             }
         }
@@ -666,12 +666,13 @@ impl RootView {
         };
 
         let mut box_el = div().id(ElementId::Integer(node_id as u64));
-        box_el = resolved.base.apply_to(box_el);
         let mut geometry = StyleBlock::default();
         geometry.display = Some(Display::Flex);
         geometry.align_items = Some(AlignItems::Center);
         geometry.justify_content = Some(JustifyContent::Center);
-        geometry.cursor = Some(CursorStyle::PointingHand);
+        if !disabled {
+            geometry.cursor = Some(CursorStyle::PointingHand);
+        }
         if tag.as_deref() == Some("input") {
             geometry.min_width = Some(px(0.0).into());
             geometry.min_height = Some(px(0.0).into());
@@ -685,6 +686,10 @@ impl RootView {
             geometry.height = Some(Length::Definite(px(18.0).into()));
         }
         box_el = geometry.apply_to(box_el);
+        box_el = resolved.base.apply_to(box_el);
+        if checked && !disabled {
+            box_el = box_el.bg(rgb(0x89b4fa));
+        }
 
         if !resolved.hover.is_empty() {
             let hover_block = resolved.hover;
@@ -981,7 +986,11 @@ fn attach_interaction(
                     }
                     this.focus_handle.focus(window, cx);
                 }
-                let down_cb = this.dom.get_event_callback(node_id, EVENT_MOUSEDOWN);
+                let down_cb = if disabled {
+                    None
+                } else {
+                    this.dom.get_event_callback(node_id, EVENT_MOUSEDOWN)
+                };
                 (pending, down_cb, this.on_event, this.bridge.clone())
             });
             invoke_pending_events(&view, &bridge, on_event, pending, cx);
@@ -999,7 +1008,7 @@ fn attach_interaction(
         });
     }
 
-    if has_mouseup {
+    if has_mouseup && !disabled {
         let view = cx.entity().clone();
         container = container.on_mouse_up(MouseButton::Left, move |_event, _window, cx| {
             let (up_cb, on_event, bridge) = {
@@ -1367,7 +1376,10 @@ fn handle_key_down(view: &Entity<RootView>, event: &KeyDownEvent, cx: &mut App) 
                             let old_state = state.clone();
                             let mut text_changed = false;
 
-                            if (ctrl || meta) && !alt {
+                            if (ctrl || meta)
+                                && !alt
+                                && matches!(key_lower.as_str(), "a" | "c" | "x" | "v")
+                            {
                                 match key_lower.as_str() {
                                     "a" => {
                                         state.select_all(&value);

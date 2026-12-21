@@ -140,6 +140,7 @@ pub fn build_shadow_java(component_name: &str, jui_source: &str) -> ShadowDoc {
         ("dev.jui.component.Snippet4", "dev.jui.component.*"),
         ("dev.jui.context.Context", "dev.jui.context.*"),
         ("dev.jui.context.ContextKey", "dev.jui.context.*"),
+        ("dev.jui.signal.Signal", "dev.jui.signal.*"),
         ("dev.jui.signal.ReactiveList", "dev.jui.signal.*"),
         ("dev.jui.signal.ReactiveMap", "dev.jui.signal.*"),
         ("dev.jui.signal.ReactiveSet", "dev.jui.signal.*"),

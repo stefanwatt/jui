@@ -37,10 +37,10 @@ public final class App {
                     width,
                     height,
                     () -> {
-                        rootOwner = Signal.createRoot(owner -> {
+                        rootOwner = Dom.mountTracked(Dom.root(), null, (parent, anchor) -> {
                             Component root = rootFactory.get();
                             if (root != null) {
-                                root.mount(Dom.root(), null);
+                                root.mount(parent, anchor);
                             }
                         });
                         Dom.flush();

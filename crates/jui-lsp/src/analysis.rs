@@ -480,12 +480,19 @@ fn classify_from_ts_node(leaf: Node<'_>, text: &str, byte_offset: usize) -> Opti
             "attribute" => {
                 if let Some(name_node) = node.child_by_field_name("name") {
                     let name = text[name_node.byte_range()].to_string();
-                    if name.starts_with("class:")
-                        && node.child_by_field_name("value").is_none()
-                        && byte_offset >= name_node.start_byte() + "class:".len()
-                        && byte_offset <= name_node.end_byte()
-                    {
-                        shorthand_class_expr = true;
+                    if let Some(prefix_len) = if name.starts_with("class:") {
+                        Some("class:".len())
+                    } else if name.starts_with("style:") {
+                        Some("style:".len())
+                    } else {
+                        None
+                    } {
+                        if node.child_by_field_name("value").is_none()
+                            && byte_offset >= name_node.start_byte() + prefix_len
+                            && byte_offset <= name_node.end_byte()
+                        {
+                            shorthand_class_expr = true;
+                        }
                     }
                     attr_name = Some(name);
                 }
@@ -500,8 +507,11 @@ fn classify_from_ts_node(leaf: Node<'_>, text: &str, byte_offset: usize) -> Opti
                 }
             }
             "each_block" => {
-                if !in_each_else {
-                    if let Some(start) = find_child_of_kind(node, "each_start") {
+                if in_each_else {
+                    // This each_block owns the else_clause we walked out of; skip its bindings
+                    // and reset the flag so enclosing outer each_blocks remain visible.
+                    in_each_else = false;
+                } else if let Some(start) = find_child_of_kind(node, "each_start") {
                         let iterable = start
                             .child_by_field_name("iterable")
                             .map(|n| text[n.byte_range()].trim().to_string())
@@ -524,7 +534,6 @@ fn classify_from_ts_node(leaf: Node<'_>, text: &str, byte_offset: usize) -> Opti
                             });
                         }
                     }
-                }
             }
             "else_clause" => {
                 if node

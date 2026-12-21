@@ -93,10 +93,14 @@ public final class Element extends Node {
     }
 
     private boolean alwaysEmitAttr(String cacheKey) {
-        // Native keystrokes mutate `<input>`/`<textarea>` value directly on the Rust side, so
-        // always emit controlled value updates (especially resets to "") rather than relying
-        // on a cache that may no longer match the native attribute.
-        return "value".equals(cacheKey) && ("input".equals(tag) || "textarea".equals(tag));
+        // Native interactions mutate `<input>`/`<textarea>`/`<select>` value and checkbox
+        // `checked` directly on the Rust side, so always emit controlled updates rather than
+        // relying on a cache that may no longer match the native attribute.
+        if ("value".equals(cacheKey)
+                && ("input".equals(tag) || "textarea".equals(tag) || "select".equals(tag))) {
+            return true;
+        }
+        return "checked".equals(cacheKey) && ("input".equals(tag) || "checkbox".equals(tag));
     }
 
     private static String normalizeAttrKey(String key) {
@@ -270,7 +274,11 @@ public final class Element extends Node {
         if (handler == null) {
             Dom.emitUnregisterEvent(id(), EventRegistry.EVENT_MOUSEDOWN);
         } else {
-            mouseDownCallbackId = EventRegistry.registerMouseDown(handler);
+            mouseDownCallbackId = EventRegistry.registerMouseDown(() -> {
+                if (!isDisabledAttr()) {
+                    handler.run();
+                }
+            });
             Dom.emitRegisterEvent(id(), EventRegistry.EVENT_MOUSEDOWN, mouseDownCallbackId);
         }
         return this;
@@ -284,7 +292,11 @@ public final class Element extends Node {
         if (handler == null) {
             Dom.emitUnregisterEvent(id(), EventRegistry.EVENT_MOUSEUP);
         } else {
-            mouseUpCallbackId = EventRegistry.registerMouseUp(handler);
+            mouseUpCallbackId = EventRegistry.registerMouseUp(() -> {
+                if (!isDisabledAttr()) {
+                    handler.run();
+                }
+            });
             Dom.emitRegisterEvent(id(), EventRegistry.EVENT_MOUSEUP, mouseUpCallbackId);
         }
         return this;

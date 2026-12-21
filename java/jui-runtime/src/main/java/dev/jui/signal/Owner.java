@@ -117,6 +117,7 @@ public final class Owner implements Runnable, MountHandle {
             parent.children.remove(this);
         }
         disposeChildrenAndCleanups();
+        context = null;
     }
 
     /**
@@ -141,6 +142,7 @@ public final class Owner implements Runnable, MountHandle {
      */
     void clearChildrenAndCleanups() {
         disposeChildrenAndCleanups();
+        context = null;
     }
 
     private void disposeChildrenAndCleanups() {

@@ -201,7 +201,7 @@ pub fn completions(
             ));
             items.push(snippet_item(
                 "#key",
-                "#key ${1:value}\n\t$2\n{/key}",
+                "#key ${1:value}}\n\t$2\n{/key}",
                 "Reactive key block (remounts when key changes)",
                 KIND_SNIPPET,
             ));

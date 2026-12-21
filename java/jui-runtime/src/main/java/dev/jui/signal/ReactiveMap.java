@@ -125,6 +125,9 @@ public final class ReactiveMap<K, V> extends AbstractMap<K, V> {
         Signal.batch(() -> {
             boolean existed = values.containsKey(key);
             previous[0] = existed ? values.get(key) : null;
+            if (existed && Objects.equals(previous[0], value)) {
+                return;
+            }
             values.put(key, value);
             if (existed) {
                 State<Object> sig = keySignals.get(key);
@@ -136,8 +139,8 @@ public final class ReactiveMap<K, V> extends AbstractMap<K, V> {
             } else {
                 keySignals.put(key, Signal.state(value));
                 size.set(values.size());
+                version.update(v -> v + 1L);
             }
-            version.update(v -> v + 1L);
         });
         return (V) previous[0];
     }
@@ -268,9 +271,7 @@ public final class ReactiveMap<K, V> extends AbstractMap<K, V> {
 
         @Override
         public V setValue(V value) {
-            V previous = ReactiveMap.this.get(key);
-            ReactiveMap.this.put(key, value);
-            return previous;
+            return ReactiveMap.this.put(key, value);
         }
 
         @Override
@@ -356,11 +357,10 @@ public final class ReactiveMap<K, V> extends AbstractMap<K, V> {
             if (!(o instanceof Map.Entry<?, ?> entry)) {
                 return false;
             }
-            version.get();
             if (!values.containsKey(entry.getKey())) {
                 return false;
             }
-            if (!Objects.equals(get(entry.getKey()), entry.getValue())) {
+            if (!Objects.equals(values.get(entry.getKey()), entry.getValue())) {
                 return false;
             }
             ReactiveMap.this.remove(entry.getKey());

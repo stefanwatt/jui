@@ -1,10 +1,12 @@
 package dev.jui.signal;
 
 import java.util.AbstractSet;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
@@ -145,8 +147,6 @@ public final class ReactiveSet<T> extends AbstractSet<T> {
                 State<Boolean> sig = presence.remove(o);
                 if (sig != null) {
                     sig.set(false);
-                } else {
-                    version.get();
                 }
                 changed[0] = true;
                 bump(true, elements.size());
@@ -280,28 +280,38 @@ public final class ReactiveSet<T> extends AbstractSet<T> {
     }
 
     private final class Itr implements Iterator<T> {
-        private final Iterator<T> delegate = elements.iterator();
+        private final List<T> snapshot;
+        private int cursor;
         private T last;
+        private boolean hasLast;
+
+        Itr() {
+            version.get();
+            this.snapshot = new ArrayList<>(elements);
+        }
 
         @Override
         public boolean hasNext() {
-            version.get();
-            return delegate.hasNext();
+            return cursor < snapshot.size();
         }
 
         @Override
         public T next() {
-            version.get();
-            if (!delegate.hasNext()) {
+            if (cursor >= snapshot.size()) {
                 throw new NoSuchElementException();
             }
-            last = delegate.next();
+            last = snapshot.get(cursor++);
+            hasLast = true;
             return last;
         }
 
         @Override
         public void remove() {
+            if (!hasLast) {
+                throw new IllegalStateException();
+            }
             ReactiveSet.this.remove(last);
+            hasLast = false;
         }
     }
 }
